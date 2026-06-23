@@ -1,0 +1,125 @@
+trading:
+  symbol: XAUUSD
+  timeframe: H1
+  risk_percent: 0.5
+  min_confidence: 7
+  max_daily_loss: 3.0
+  max_open_positions: 3
+  check_interval: 3600
+model:
+  path: ./models/mistral-7b-instruct-v0.2.Q4_K_M.gguf
+  n_gpu_layers: 0
+  n_ctx: 2048
+  n_threads: 8
+  n_batch: 512
+  temperature: 0.1
+  max_tokens: 500
+  analysis_max_tokens: 240
+  explain_max_tokens: 100
+  compact_prompt: true
+  use_few_shot: false
+mt5:
+  login: 0
+  password: ""
+  server: YourBroker-Demo
+  magic_number: 98765
+  auto_connect: false
+risk:
+  max_risk_per_trade: 2.0
+  max_daily_loss: 5.0
+  max_total_drawdown: 20.0
+  max_concurrent_trades: 3
+  min_model_confidence: 7
+  atr_sl_multiplier: 1.5
+  atr_tp_multiplier: 3.0
+  max_spread_pips: 3.0
+upgrades:
+  enhanced_prompt: true
+  session_filter: true
+  news_filter: true
+  trailing_stop: true
+  breakeven: true
+  partial_close: true
+  ensemble: false
+  mtf_enabled: true
+  mtf_min_confluence: 50
+notifications:
+  enabled: false
+  telegram_token: ''
+  telegram_chat_id: ''
+  email_enabled: false
+  smtp_host: ''
+  smtp_port: 587
+  smtp_user: ''
+  smtp_password: ''
+  email_to: ''
+  sound_enabled: true
+scheduler:
+  daily_report_enabled: false
+  daily_report_hour: 22
+  daily_report_minute: 0
+security:
+  use_keyring: true
+backup:
+  enabled: true
+  hour: 0
+  minute: 0
+health:
+  interval_sec: 300
+backtesting:
+  initial_capital: 1000.0
+  bars_history: 5000
+  future_bars: 10
+  profit_threshold: 0.002
+  step: 5
+  start_idx: 50
+  walk_forward: false
+  window_days: 30
+  test_days: 7
+logging:
+  level: INFO
+  trading_log: ./logs/trading.log
+  errors_log: ./logs/errors.log
+web:
+  host: 127.0.0.1
+  port: 8080
+  threaded: true
+performance:
+  threading_enabled: true
+  max_workers: 4
+  mtf_workers: 4
+learning:
+  enabled: true
+  max_patterns: 100
+  min_occurrences: 3
+  min_confidence: 0.55
+historical_analysis:
+  bars_12m: 8760
+  bars_24m: 17520
+news_intelligence:
+  enabled: true
+  auto_start: true
+  interval_minutes: 10
+  gold_only: false
+  max_news_items: 12
+  max_tokens: 280
+  compact_prompt: true
+  context_margin: 48
+  temperature: 0.15
+  knowledge:
+    max_analyses: 200
+    max_rules: 80
+    max_predictions: 300
+    horizon_hours: 10
+intelligence_engine:
+  enabled: true
+  auto_trade: false
+  min_confidence: 0.55
+  pause_on_poor_performance: true
+  min_win_rate: 0.35
+  min_trades_for_pause: 5
+  performance_window: 20
+  knowledge:
+    max_patterns: 200
+    min_occurrences: 3
+    min_confidence: 0.55

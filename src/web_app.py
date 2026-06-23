@@ -1,0 +1,1761 @@
+"""
+web_app.py
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+واجهة ويب HTML — لوحة تحكم منظومة التداول الذكي
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+"""
+
+from src.io_encoding import ensure_utf8_stdio
+
+ensure_utf8_stdio()
+
+import json
+import os
+from datetime import datetime
+from pathlib import Path
+from typing import Optional
+
+import pandas as pd
+import yaml
+from flask import Flask, jsonify, render_template, request
+from loguru import logger
+
+from src.trading_bot import BacktestJob, TradingBot
+from src.analysis_pipeline import AnalysisJob
+from src.historical_analyzer import HistoricalAnalysisJob
+from src.live_feed import get_live_feed
+from src.news_analyzer import get_news_analysis_job
+
+ROOT = Path(__file__).parent.parent
+
+# ─── حالة التطبيق ─────────────────────────────────────────
+_state = {
+    "mt5_connected": False,
+    "model_loaded":  False,
+    "model":         None,
+    "config":        {},
+    "config_path":   "config.yaml",
+}
+
+_trading_bot = TradingBot()
+_backtest_job = BacktestJob()
+_analysis_job = AnalysisJob()
+_historical_job = HistoricalAnalysisJob()
+_news_job = get_news_analysis_job()
+_chart_overlays: list = []
+
+
+def _should_auto_execute_analysis() -> bool:
+    """تنفيذ الصفقة بعد التحليل عند تفعيل intelligence_engine.auto_trade."""
+    return bool(_state.get("config", {}).get("intelligence_engine", {}).get("auto_trade", False))
+
+
+def _analysis_dry_run() -> bool:
+    """وضع التنفيذ: تجريبي إلا إذا كان البوت يعمل بوضع live."""
+    if not _trading_bot.is_running():
+        return True
+    return _trading_bot.get_status().get("mode") != "live"
+
+
+def _start_analysis_job(mode: str = "full") -> tuple[bool, str]:
+    if mode == "full":
+        mode = "parallel"
+    return _analysis_job.start(
+        _state["config"],
+        _ensure_mt5,
+        _get_model,
+        should_auto_execute=_should_auto_execute_analysis,
+        is_dry_run=_analysis_dry_run,
+        mode=mode,
+    )
+
+
+def _on_reanalysis_trigger(ctx: dict) -> None:
+    """إطلاق إعادة تحليل عند تغيّر البيانات."""
+    if _analysis_job.is_running():
+        return
+    reason = ctx.get("reason", "بيانات جديدة")
+    try:
+        from src.ops_log import get_ops_log
+        get_ops_log().log(f"إعادة تحليل: {reason}", category="analysis", source="reanalysis_watcher")
+    except Exception:
+        pass
+    _start_analysis_job(mode="parallel")
+
+
+def _load_config(path: str) -> dict:
+    cfg_path = ROOT / path
+    if not cfg_path.exists():
+        return {}
+    with open(cfg_path, "r", encoding="utf-8") as f:
+        return yaml.safe_load(f) or {}
+
+
+def _save_config() -> tuple[bool, str]:
+    """حفظ الإعدادات الحالية إلى ملف config.yaml."""
+    cfg_path = ROOT / _state["config_path"]
+    try:
+        with open(cfg_path, "w", encoding="utf-8") as f:
+            yaml.dump(
+                _state["config"],
+                f,
+                allow_unicode=True,
+                default_flow_style=False,
+                sort_keys=False,
+            )
+        return True, ""
+    except OSError as e:
+        logger.error(f"فشل حفظ الإعدادات: {e}")
+        return False, str(e)
+
+
+def _disconnect_mt5() -> None:
+    """قطع الاتصال بـ MT5 وتحديث الحالة."""
+    get_live_feed().stop()
+    if _state["mt5_connected"]:
+        from src.data_fetcher import shutdown_mt5
+        shutdown_mt5()
+        _state["mt5_connected"] = False
+
+
+def _sync_live_feed() -> None:
+    """مزامنة خيوط التحديث الحي مع إعدادات التداول وحالة الاتصال."""
+    cfg = _state["config"].get("trading", {})
+    web_cfg = _state["config"].get("web", {})
+    feed = get_live_feed()
+    feed.configure(
+        symbol=cfg.get("symbol", "XAUUSD"),
+        timeframe=cfg.get("timeframe", "H1"),
+        is_connected=lambda: _state["mt5_connected"],
+        account_interval=web_cfg.get("live_account_interval_sec", 1.0),
+        chart_interval=web_cfg.get("live_chart_interval_sec", 1.0),
+    )
+    if _state["mt5_connected"]:
+        feed.start()
+    else:
+        feed.stop()
+
+
+def _normalize_symbol(symbol: str) -> str:
+    """تنظيف رمز التداول."""
+    return str(symbol or "").strip().upper().replace(" ", "")
+
+
+def _validate_mt5_symbol(symbol: str) -> tuple[bool, str]:
+    """التحقق من توفر الرمز في MT5."""
+    import MetaTrader5 as mt5
+
+    sym = _normalize_symbol(symbol)
+    if not sym:
+        return False, "رمز التداول مطلوب"
+    if len(sym) < 3 or len(sym) > 20:
+        return False, "صيغة الرمز غير صالحة"
+
+    if not mt5.symbol_select(sym, True):
+        return False, f"الرمز '{sym}' غير متاح على المنصة — تحقق من الاسم في MT5"
+    return True, sym
+
+
+def _connect_mt5_with_credentials(
+    login: int, password: str, server: str,
+) -> tuple[bool, str, Optional[dict]]:
+    """محاولة الاتصال بـ MT5 ببيانات محددة."""
+    import MetaTrader5 as mt5
+
+    _disconnect_mt5()
+
+    from src.data_fetcher import get_account_info, initialize_mt5
+
+    if not initialize_mt5(login=login, password=password or _get_mt5_password(), server=server):
+        err = mt5.last_error()
+        msg = f"فشل الاتصال — كود: {err[0]}, {err[1]}" if err else "فشل الاتصال بـ MetaTrader 5"
+        return False, msg, None
+
+    try:
+        account = get_account_info()
+        _state["mt5_connected"] = True
+        _sync_live_feed()
+        return True, "تم الاتصال بنجاح", account
+    except Exception as e:
+        _disconnect_mt5()
+        return False, str(e), None
+
+
+def _get_mt5_password() -> str:
+    """استرجاع كلمة مرور MT5 من config أو keyring."""
+    from src.credentials import get_mt5_password
+    cfg = _state["config"].get("mt5", {})
+    use_keyring = _state["config"].get("security", {}).get("use_keyring", True)
+    return get_mt5_password(cfg.get("password", ""), use_keyring=use_keyring)
+
+
+def _has_mt5_password() -> bool:
+    """هل كلمة مرور MT5 محفوظة مسبقاً؟"""
+    from src.credentials import has_mt5_password
+    cfg = _state["config"].get("mt5", {})
+    use_keyring = _state["config"].get("security", {}).get("use_keyring", True)
+    return has_mt5_password(cfg.get("password", ""), use_keyring=use_keyring)
+
+
+def _auto_connect_mt5() -> None:
+    """اتصال تلقائي بـ MT5 عند التشغيل إذا كان مفعّلاً في الإعدادات."""
+    mt5_cfg = _state["config"].get("mt5", {})
+    if not mt5_cfg.get("auto_connect", True):
+        return
+    if not _has_mt5_password():
+        logger.info("تخطي الاتصال التلقائي — لا توجد كلمة مرور محفوظة")
+        return
+    ok, err = _ensure_mt5()
+    if ok:
+        logger.info("✅ اتصال MT5 تلقائي ناجح")
+    else:
+        logger.warning(f"⚠️ فشل الاتصال التلقائي بـ MT5: {err or 'غير معروف'}")
+
+
+def _ensure_mt5() -> tuple[bool, str]:
+    """الاتصال بـ MT5 إن لم يكن متصلاً."""
+    if _state["mt5_connected"]:
+        return True, ""
+
+    from src.data_fetcher import initialize_mt5
+    cfg = _state["config"].get("mt5", {})
+    ok = initialize_mt5(
+        login=cfg.get("login", 0),
+        password=_get_mt5_password(),
+        server=cfg.get("server", ""),
+    )
+    _state["mt5_connected"] = ok
+    if ok:
+        _sync_live_feed()
+    return ok, "" if ok else "فشل الاتصال بـ MetaTrader 5"
+
+
+def _get_gold_price() -> Optional[float]:
+    """سعر الذهب الحالي من MT5 إن أمكن."""
+    try:
+        ok, _ = _ensure_mt5()
+        if not ok:
+            return None
+        from src.data_fetcher import fetch_live_tick
+        symbol = _state["config"].get("trading", {}).get("symbol", "XAUUSD")
+        tick = fetch_live_tick(symbol)
+        bid = tick.get("bid") if tick else None
+        ask = tick.get("ask") if tick else None
+        if bid and ask:
+            return (float(bid) + float(ask)) / 2
+        if bid:
+            return float(bid)
+    except Exception:
+        pass
+    return None
+
+
+def _start_news_scheduler() -> None:
+    """تشغيل مجدول تحليل الأخبار إذا كان مفعّلاً."""
+    news_cfg = _state["config"].get("news_intelligence", {})
+    if not news_cfg.get("enabled", True):
+        return
+    if not news_cfg.get("auto_start", True):
+        return
+    ok, msg = _news_job.start_scheduler(
+        _state["config"], _get_model, _get_gold_price,
+    )
+    if ok:
+        logger.info(f"📰 {msg}")
+    else:
+        logger.warning(f"📰 فشل تشغيل مجدول الأخبار: {msg}")
+
+
+def _start_self_learning_scheduler() -> None:
+    """تشغيل مُجدوِل التعلّم الذاتي إذا كان محرّك الذكاء مفعّلاً."""
+    ie = _state["config"].get("intelligence_engine", {})
+    if not ie.get("enabled", True):
+        return
+    try:
+        from src.self_learning import get_self_learning_engine
+        engine = get_self_learning_engine(_state["config"])
+        engine.start_scheduler(interval_minutes=int(ie.get("self_learning_interval_min", 30)))
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"🧠 فشل تشغيل التعلّم الذاتي: {e}")
+
+
+def _get_model():
+    """تحميل النموذج عند الطلب (lazy loading)."""
+    if _state["model_loaded"] and _state["model"]:
+        return _state["model"], None
+
+    from src.trading_llm import TradingLLM
+    model_cfg = _state["config"].get("model", {})
+    path = model_cfg.get("path", "./models/model.gguf")
+    full_path = ROOT / path if not os.path.isabs(path) else Path(path)
+
+    if not full_path.exists():
+        return None, f"ملف النموذج غير موجود: {full_path}"
+
+    try:
+        _state["model"] = TradingLLM(
+            model_path          = str(full_path),
+            n_gpu_layers        = model_cfg.get("n_gpu_layers", 0),
+            n_ctx               = model_cfg.get("n_ctx", 4096),
+            n_threads           = model_cfg.get("n_threads", 8),
+            n_batch             = model_cfg.get("n_batch", 512),
+            temperature         = model_cfg.get("temperature", 0.1),
+            max_tokens          = model_cfg.get("max_tokens", 300),
+            analysis_max_tokens = model_cfg.get("analysis_max_tokens"),
+            explain_max_tokens  = model_cfg.get("explain_max_tokens", 100),
+            use_few_shot        = model_cfg.get("use_few_shot", False),
+        )
+        _state["model_loaded"] = True
+        return _state["model"], None
+    except Exception as e:
+        return None, str(e)
+
+
+def _df_to_records(df: pd.DataFrame, limit: int = 100) -> list:
+    """تحويل DataFrame لقائمة JSON."""
+    subset = df.tail(limit).copy()
+    subset.index = subset.index.astype(str)
+    records = subset.reset_index().rename(columns={"index": "datetime"})
+    return json.loads(records.to_json(orient="records", date_format="iso"))
+
+
+def _read_log_tail(path: str, lines: int = 80) -> list:
+    """قراءة آخر أسطر من ملف السجل."""
+    log_path = ROOT / path
+    if not log_path.exists():
+        return []
+    try:
+        with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+            return f.readlines()[-lines:]
+    except OSError:
+        return []
+
+
+def _list_backtest_results() -> list:
+    """قائمة نتائج الاختبار الخلفي."""
+    results_dir = ROOT / "data" / "backtest_results"
+    if not results_dir.exists():
+        return []
+
+    files = sorted(results_dir.glob("backtest_*.json"), reverse=True)
+    items = []
+    for f in files[:10]:
+        try:
+            with open(f, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            data["filename"] = f.name
+            if "html_report" not in data:
+                ts = f.stem.replace("backtest_", "")
+                html = results_dir / f"report_{ts}.html"
+                if html.exists():
+                    data["html_report"] = html.name
+            items.append(data)
+        except (json.JSONDecodeError, OSError):
+            continue
+    return items
+
+
+def _get_system_health() -> dict:
+    """حالة النظام والنواقص."""
+    cfg = _state["config"]
+    model_path = cfg.get("model", {}).get("path", "")
+    full_model = ROOT / model_path if model_path and not os.path.isabs(model_path) else Path(model_path or "")
+    results_dir = ROOT / "data" / "backtest_results"
+    logs_dir = ROOT / "logs"
+
+    checks = [
+        {
+            "id": "mt5",
+            "title": "اتصال MT5",
+            "status": "ok" if _state["mt5_connected"] else "warn",
+            "detail": "متصل" if _state["mt5_connected"] else "غير متصل — افتح MT5 واضغط اتصال",
+        },
+        {
+            "id": "model",
+            "title": "نموذج GGUF",
+            "status": "ok" if full_model.exists() else "err",
+            "detail": str(full_model) if full_model.exists() else f"الملف غير موجود: {full_model}",
+        },
+        {
+            "id": "model_loaded",
+            "title": "تحميل النموذج",
+            "status": "ok" if _state["model_loaded"] else ("warn" if full_model.exists() else "err"),
+            "detail": "محمّل في الذاكرة" if _state["model_loaded"] else "يُحمّل عند أول تحليل",
+        },
+        {
+            "id": "backtest",
+            "title": "نتائج Backtest",
+            "status": "ok" if results_dir.exists() and list(results_dir.glob("backtest_*.json")) else "warn",
+            "detail": f"{len(list(results_dir.glob('backtest_*.json'))) if results_dir.exists() else 0} نتيجة محفوظة",
+        },
+        {
+            "id": "logs",
+            "title": "سجلات النظام",
+            "status": "ok" if logs_dir.exists() else "warn",
+            "detail": "مجلد logs موجود" if logs_dir.exists() else "مجلد logs غير موجود",
+        },
+        {
+            "id": "trading_bot",
+            "title": "بوت التداول",
+            "status": "ok" if _trading_bot.is_running() else "info",
+            "detail": f"يعمل ({_trading_bot.state.get('mode')})" if _trading_bot.is_running() else "متوقف",
+        },
+        {
+            "id": "config",
+            "title": "ملف الإعدادات",
+            "status": "ok" if (ROOT / _state["config_path"]).exists() else "err",
+            "detail": _state["config_path"],
+        },
+    ]
+
+    missing = [c for c in checks if c["status"] in ("err", "warn")]
+    return {
+        "checks": checks,
+        "ready": len([c for c in checks if c["status"] == "err"]) == 0,
+        "missing_count": len(missing),
+        "missing": missing,
+    }
+
+
+def _factor_contributions(logic: list) -> list:
+    """تحويل منطق القرار إلى نسب مساهمة لكل عامل (تطبيع الأوزان المطلقة)."""
+    if not logic:
+        return []
+    items = []
+    total = 0.0
+    for rule in logic:
+        w = rule.get("weight")
+        try:
+            w = abs(float(w)) if w is not None else 0.0
+        except (TypeError, ValueError):
+            w = 0.0
+        if w > 0:
+            items.append({"factor": rule.get("rule", ""), "weight": w,
+                          "detail": str(rule.get("value", ""))[:120]})
+            total += w
+    if total <= 0:
+        return [{"factor": r.get("rule", ""), "contribution_pct": round(100 / len(logic), 1),
+                 "detail": str(r.get("value", ""))[:120]} for r in logic]
+    for it in items:
+        it["contribution_pct"] = round(it.pop("weight") / total * 100, 1)
+    items.sort(key=lambda d: d["contribution_pct"], reverse=True)
+    return items
+
+
+def _latest_news_direction() -> Optional[dict]:
+    """آخر اتجاه إخباري متوقّع من سجلّ تحليل الأخبار."""
+    try:
+        path = ROOT / "data" / "last_news_analysis.json"
+        if not path.exists():
+            return None
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return {
+            "direction": data.get("direction"),
+            "label": data.get("direction_label"),
+            "confidence": data.get("confidence"),
+            "horizon_hours": data.get("horizon_hours"),
+            "summary": str(data.get("summary", ""))[:160],
+        }
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def create_app(config_path: str = "config.yaml") -> Flask:
+    """إنشاء تطبيق Flask."""
+    _state["config_path"] = config_path
+    _state["config"] = _load_config(config_path)
+    _sync_live_feed()
+    _auto_connect_mt5()
+    _start_news_scheduler()
+    _start_self_learning_scheduler()
+
+    app = Flask(
+        __name__,
+        template_folder=str(ROOT / "templates"),
+        static_folder=str(ROOT / "static"),
+    )
+    app.config["TEMPLATES_AUTO_RELOAD"] = True
+
+    # ─── الصفحة الرئيسية ─────────────────────────────────
+    @app.route("/")
+    def index():
+        return render_template("dashboard.html")
+
+    # ─── API: حالة النظام ────────────────────────────────
+    @app.route("/api/status")
+    def api_status():
+        cfg = _state["config"]
+        model_path = cfg.get("model", {}).get("path", "")
+        full_model = ROOT / model_path if model_path and not os.path.isabs(model_path) else Path(model_path or "")
+
+        mt5_ok, mt5_err = _ensure_mt5() if request.args.get("connect") else (False, "")
+
+        account = None
+        if _state["mt5_connected"]:
+            try:
+                from src.data_fetcher import get_account_info
+                account = get_account_info()
+            except Exception as e:
+                mt5_err = str(e)
+                _state["mt5_connected"] = False
+
+        bot = _trading_bot.get_status()
+        bt_job = _backtest_job.get_status()
+
+        return jsonify({
+            "mt5_connected":  _state["mt5_connected"],
+            "mt5_error":      mt5_err,
+            "model_loaded":   _state["model_loaded"],
+            "model_exists":   full_model.exists() if str(full_model) else False,
+            "model_path":     str(full_model),
+            "symbol":         cfg.get("trading", {}).get("symbol", "XAUUSD"),
+            "timeframe":      cfg.get("trading", {}).get("timeframe", "H1"),
+            "version":        "1.0.0",
+            "account":        account,
+            "server_time":    datetime.now().isoformat(),
+            "trading_bot":    bot,
+            "backtest_job":   bt_job,
+        })
+
+    # ─── API: تحديث حي (خيوط خلفية منفصلة) ───────────────
+    @app.route("/api/live/account")
+    def api_live_account():
+        return jsonify(get_live_feed().get_account_snapshot())
+
+    @app.route("/api/live/chart")
+    def api_live_chart():
+        tf = request.args.get("timeframe")
+        return jsonify(get_live_feed().get_chart_snapshot(timeframe=tf))
+
+    # ─── API: الإعدادات ──────────────────────────────────
+    @app.route("/api/config")
+    def api_config():
+        return jsonify(_state["config"])
+
+    @app.route("/api/config", methods=["POST"])
+    def api_config_save():
+        body = request.get_json(silent=True)
+        if not body or not isinstance(body, dict):
+            return jsonify({"success": False, "message": "بيانات غير صالحة"}), 400
+        _state["config"] = body
+        ok, err = _save_config()
+        if not ok:
+            return jsonify({"success": False, "message": err}), 500
+        _disconnect_mt5()
+        return jsonify({"success": True, "message": "تم حفظ الإعدادات"})
+
+    # ─── API: إعدادات MT5 ────────────────────────────────
+    @app.route("/api/mt5/settings", methods=["GET"])
+    def api_mt5_settings_get():
+        mt5_cfg = _state["config"].get("mt5", {})
+        trading = _state["config"].get("trading", {})
+        return jsonify({
+            "login":          mt5_cfg.get("login", 0) or "",
+            "server":         mt5_cfg.get("server", ""),
+            "password_saved": _has_mt5_password(),
+            "symbol":         trading.get("symbol", "XAUUSD"),
+            "timeframe":      trading.get("timeframe", "H1"),
+        })
+
+    @app.route("/api/mt5/settings", methods=["POST"])
+    def api_mt5_settings_save():
+        body = request.get_json(silent=True) or {}
+        try:
+            login = int(body.get("login") or 0)
+        except (TypeError, ValueError):
+            return jsonify({"success": False, "message": "رقم الحساب غير صالح"}), 400
+
+        server = str(body.get("server", "")).strip()
+        password = str(body.get("password", ""))
+        cfg = _state["config"]
+        trading_cfg = cfg.get("trading", {})
+        symbol = _normalize_symbol(body.get("symbol", ""))
+        timeframe = str(body.get("timeframe", trading_cfg.get("timeframe", "H1"))).strip().upper()
+
+        from src.data_fetcher import TIMEFRAME_MAP
+        if timeframe not in TIMEFRAME_MAP:
+            return jsonify({
+                "success": False,
+                "message": f"إطار زمني غير مدعوم: {timeframe}. الخيارات: {', '.join(TIMEFRAME_MAP)}",
+            }), 400
+
+        if login and not server:
+            return jsonify({"success": False, "message": "اسم السيرفر مطلوب"}), 400
+        if not symbol:
+            return jsonify({"success": False, "message": "رمز التداول مطلوب"}), 400
+
+        cfg = _state["config"]
+        mt5_cfg = cfg.setdefault("mt5", {})
+        trading_cfg = cfg.setdefault("trading", {})
+        mt5_cfg["login"] = login
+        mt5_cfg["server"] = server
+        trading_cfg["symbol"] = symbol
+        trading_cfg["timeframe"] = timeframe
+        if password:
+            mt5_cfg["password"] = password
+            if _state["config"].get("security", {}).get("use_keyring", True):
+                from src.credentials import set_mt5_password
+                set_mt5_password(password)
+        elif not _has_mt5_password():
+            return jsonify({"success": False, "message": "كلمة المرور مطلوبة"}), 400
+
+        ok, err = _save_config()
+        if not ok:
+            return jsonify({"success": False, "message": f"فشل الحفظ: {err}"}), 500
+
+        _disconnect_mt5()
+        connect_msg = ""
+        if mt5_cfg.get("auto_connect", True):
+            connected, connect_err = _ensure_mt5()
+            connect_msg = " — تم الاتصال تلقائياً" if connected else f" — فشل الاتصال: {connect_err or 'غير معروف'}"
+        return jsonify({
+            "success": True,
+            "message": f"تم حفظ الإعدادات — الرمز: {symbol} | الإطار: {timeframe}{connect_msg}",
+            "symbol": symbol,
+            "timeframe": timeframe,
+            "mt5_connected": _state["mt5_connected"],
+        })
+
+    @app.route("/api/mt5/test", methods=["POST"])
+    def api_mt5_test():
+        body = request.get_json(silent=True) or {}
+        try:
+            login = int(body.get("login") or 0)
+        except (TypeError, ValueError):
+            return jsonify({"success": False, "message": "رقم الحساب غير صالح"}), 400
+
+        server = str(body.get("server", "")).strip()
+        password = str(body.get("password", ""))
+
+        if not login:
+            return jsonify({"success": False, "message": "رقم الحساب مطلوب"}), 400
+        if not server:
+            return jsonify({"success": False, "message": "اسم السيرفر مطلوب"}), 400
+
+        if not password:
+            password = _get_mt5_password()
+        if not password:
+            return jsonify({"success": False, "message": "كلمة المرور مطلوبة"}), 400
+
+        ok, msg, account = _connect_mt5_with_credentials(login, password, server)
+        if not ok:
+            return jsonify({"success": False, "message": msg}), 503
+
+        symbol = _normalize_symbol(
+            body.get("symbol") or _state["config"].get("trading", {}).get("symbol", "XAUUSD")
+        )
+        sym_ok, sym_msg = _validate_mt5_symbol(symbol)
+        if sym_ok:
+            trading_cfg = _state["config"].setdefault("trading", {})
+            trading_cfg["symbol"] = sym_msg
+            _save_config()
+            sym_note = f" | الرمز: {sym_msg} ✓"
+        else:
+            sym_note = f" | تحذير الرمز: {sym_msg}"
+
+        return jsonify({
+            "success": True,
+            "message": msg + sym_note,
+            "account": account,
+            "symbol": symbol,
+            "symbol_valid": sym_ok,
+            "symbol_message": sym_msg,
+        })
+
+    # ─── API: بيانات السوق ───────────────────────────────
+    @app.route("/api/market")
+    def api_market():
+        ok, err = _ensure_mt5()
+        if not ok:
+            return jsonify({"error": err or "MT5 غير متصل"}), 503
+
+        from src.data_fetcher import fetch_historical_data, fetch_live_tick, validate_data_quality
+        from src.indicators import add_technical_indicators, get_market_condition, get_market_session, enrich_advanced_indicators
+        from src.market_intelligence import build_indicator_panel
+        from src.economic_calendar import EconomicCalendar
+
+        cfg     = _state["config"]
+        trading = cfg.get("trading", {})
+        symbol  = request.args.get("symbol", trading.get("symbol", "XAUUSD"))
+        tf      = request.args.get("timeframe", trading.get("timeframe", "H1"))
+        bars    = int(request.args.get("bars", 500))
+
+        try:
+            df = fetch_historical_data(symbol, tf, bars=bars)
+            quality_ok = validate_data_quality(df, min_bars=50)
+            df = add_technical_indicators(df)
+            df = enrich_advanced_indicators(df)
+            row = df.iloc[-1]
+            tick = fetch_live_tick(symbol)
+
+            indicator_cols = [
+                "EMA_9", "EMA_21", "EMA_50", "SMA_200", "RSI",
+                "MACD", "MACD_Signal", "MACD_Hist", "ATR",
+                "BB_Upper", "BB_Lower", "BB_Pos", "BB_Width",
+                "Stoch_K", "Stoch_D", "Volume_Ratio", "Trend",
+                "Support", "Resistance", "ADX", "CCI", "MFI",
+                "OBV", "Momentum", "Volatility", "Liquidity_Flow", "Trend_Strength",
+            ]
+            indicators = {col: round(float(row[col]), 4) for col in indicator_cols if col in row}
+            indicator_panel = build_indicator_panel(row, df)
+
+            chart_cols = [
+                "open", "high", "low", "close", "tick_volume",
+                "EMA_9", "EMA_21", "EMA_50", "BB_Upper", "BB_Lower",
+                "RSI", "MACD_Hist",
+            ]
+            chart_df = df[[c for c in chart_cols if c in df.columns]].tail(300)
+
+            market_levels = []
+            if "Support" in row and pd.notna(row["Support"]):
+                market_levels.append({"type": "level", "price": float(row["Support"]), "label": "Support", "color": "#22c55e"})
+            if "Resistance" in row and pd.notna(row["Resistance"]):
+                market_levels.append({"type": "level", "price": float(row["Resistance"]), "label": "Resistance", "color": "#ef4444"})
+
+            return jsonify({
+                "symbol":           symbol,
+                "timeframe":        tf,
+                "session":          get_market_session(),
+                "next_event":       EconomicCalendar().next_event_countdown(),
+                "data_quality_ok":  quality_ok,
+                "market_condition": get_market_condition(df),
+                "candle_count":     len(df),
+                "latest": {
+                    "datetime": str(df.index[-1]),
+                    "open":     float(row["open"]),
+                    "high":     float(row["high"]),
+                    "low":      float(row["low"]),
+                    "close":    float(row["close"]),
+                    "volume":   int(row["tick_volume"]),
+                },
+                "tick":     tick,
+                "indicators": indicators,
+                "indicator_panel": indicator_panel,
+                "candles":  _df_to_records(chart_df, limit=300),
+                "overlays": market_levels + _chart_overlays,
+                "market_levels": market_levels,
+                "table":    _df_to_records(df[["open","high","low","close","tick_volume","RSI","ATR"]].tail(30), 30),
+            })
+        except Exception as e:
+            logger.error(f"خطأ في جلب بيانات السوق: {e}")
+            return jsonify({"error": str(e)}), 500
+
+    # ─── API: تحليل LLM (مسار متقدم) ─────────────────────
+    @app.route("/api/analyze/start", methods=["POST"])
+    def api_analyze_start():
+        global _chart_overlays
+        body = request.get_json(silent=True) or {}
+        mode = body.get("mode", "parallel")
+        if mode == "full":
+            mode = "parallel"
+        if _analysis_job.is_running():
+            return jsonify({"success": False, "message": "تحليل قيد التشغيل"}), 409
+        ok, msg = _start_analysis_job(mode=mode)
+        if ok:
+            return jsonify({"success": True, "message": msg, "mode": mode})
+        return jsonify({"success": False, "message": msg}), 400
+
+    @app.route("/api/analyze/status")
+    def api_analyze_status():
+        global _chart_overlays
+        st = _analysis_job.get_status()
+        if st.get("chart_overlays"):
+            _chart_overlays = st["chart_overlays"]
+        return jsonify(st)
+
+    @app.route("/api/intelligence/status")
+    def api_intelligence_status():
+        """حالة محرك ATIE وقاعدة المعرفة التكيفية."""
+        try:
+            from src.adaptive_knowledge import AdaptiveKnowledgeStore
+            from src.atie_runner import check_atie_trading_allowed
+            ie = _state["config"].get("intelligence_engine", {})
+            ak = AdaptiveKnowledgeStore(config=ie.get("knowledge", {}))
+            allowed, pause_reason = check_atie_trading_allowed(_state["config"])
+            st = _analysis_job.get_status()
+            return jsonify({
+                "enabled": ie.get("enabled", True),
+                "auto_trade": ie.get("auto_trade", False),
+                "trading_allowed": allowed,
+                "pause_reason": pause_reason if not allowed else "",
+                "knowledge": ak.get_status(),
+                "last_atie_report": st.get("atie_report"),
+                "last_trade_result": st.get("trade_result"),
+            })
+        except Exception as e:
+            return jsonify({"error": str(e)}), 500
+
+    @app.route("/api/intelligence/knowledge")
+    def api_intelligence_knowledge():
+        """قائمة الأنماط والقواعد من المعرفة التكيفية."""
+        try:
+            from src.adaptive_knowledge import AdaptiveKnowledgeStore
+            ie = _state["config"].get("intelligence_engine", {})
+            ak = AdaptiveKnowledgeStore(config=ie.get("knowledge", {}))
+            return jsonify({
+                "patterns": ak.get_all_patterns(limit=30),
+                "rules": ak._data.get("learned_rules", [])[:20],
+                "statistical_relations": ak._data.get("statistical_relations", [])[:15],
+                "behavioral_relations": ak._data.get("behavioral_relations", [])[:15],
+            })
+        except Exception as e:
+            return jsonify({"error": str(e)}), 500
+
+    @app.route("/api/learning/status")
+    def api_learning_status():
+        """حالة محرّك التعلّم الذاتي ودقّته التاريخية."""
+        try:
+            from src.self_learning import get_self_learning_engine
+            return jsonify(get_self_learning_engine(_state["config"]).get_status())
+        except Exception as e:  # noqa: BLE001
+            return jsonify({"error": str(e)}), 500
+
+    @app.route("/api/learning/review", methods=["POST"])
+    def api_learning_review():
+        """تشغيل دورة مراجعة/تعلّم ذاتي يدوياً."""
+        try:
+            from src.self_learning import get_self_learning_engine
+            return jsonify(get_self_learning_engine(_state["config"]).review())
+        except Exception as e:  # noqa: BLE001
+            return jsonify({"error": str(e)}), 500
+
+    @app.route("/api/quant/analysis")
+    def api_quant_analysis():
+        """نتائج محرّك التحليل الكمّي المتقدّم من آخر تحليل."""
+        st = _analysis_job.get_status()
+        quant = st.get("quant_report")
+        if not quant:
+            sig = st.get("signal") or {}
+            quant = sig.get("_quant")
+        if not quant:
+            return jsonify({"enabled": False, "reason": "لا يوجد تحليل كمّي بعد — شغّل التحليل"})
+        return jsonify(quant)
+
+    @app.route("/api/transparency")
+    def api_transparency():
+        """لوحة الشفافية: ماذا تعلّم النظام / ماذا فهم / لماذا اتُّخذ القرار."""
+        try:
+            from src.adaptive_knowledge import AdaptiveKnowledgeStore
+            ie = _state["config"].get("intelligence_engine", {})
+            ak = AdaptiveKnowledgeStore(config=ie.get("knowledge", {}))
+            st = _analysis_job.get_status()
+            signal = st.get("signal") or {}
+            quant = st.get("quant_report") or signal.get("_quant") or {}
+            atie = st.get("atie_report") or {}
+
+            # ─── 1. ماذا تعلّم النظام ───
+            ak_status = ak.get_status()
+            recent_rules = ak._data.get("learned_rules", [])[-8:]
+            recent_patterns = ak.get_all_patterns(limit=8)
+            news_kb = {}
+            try:
+                from src.news_knowledge import NewsKnowledgeBase
+                nk = NewsKnowledgeBase(config=_state["config"].get("news_intelligence", {}).get("knowledge", {}))
+                news_kb = nk.get_status() if hasattr(nk, "get_status") else {}
+            except Exception:  # noqa: BLE001
+                news_kb = {}
+
+            what_learned = {
+                "knowledge_stats": ak_status,
+                "recently_learned_rules": [r.get("rule", "") for r in recent_rules],
+                "discovered_patterns": [
+                    {"name": p.get("name"), "success_rate": p.get("success_rate"),
+                     "occurrences": p.get("occurrences"), "confidence": p.get("confidence")}
+                    for p in recent_patterns
+                ],
+                "news_knowledge": news_kb,
+            }
+
+            # ─── 2. ماذا فهم النظام ───
+            candle_layer = (atie.get("1_candlestick_analysis") or {}) if isinstance(atie, dict) else {}
+            what_understood = {
+                "market_condition": st.get("market_condition"),
+                "session": st.get("session"),
+                "regime": quant.get("regime") if quant else None,
+                "volatility": quant.get("volatility") if quant else None,
+                "mtf": st.get("mtf_data", {}).get("consensus") if isinstance(st.get("mtf_data"), dict) else None,
+                "candles": {
+                    "bias": candle_layer.get("bias"),
+                    "rejection": candle_layer.get("rejection_zone"),
+                    "reading": candle_layer.get("reading") or candle_layer.get("summary"),
+                } if candle_layer else None,
+                "news_direction": _latest_news_direction(),
+                "conditional_probabilities": quant.get("conditional_probability") if quant else None,
+            }
+
+            # ─── 3. لماذا اتُّخذ القرار ───
+            logic = st.get("decision_logic", [])
+            contributions = _factor_contributions(logic)
+            why_decision = {
+                "final_signal": signal.get("signal"),
+                "confidence": signal.get("adjusted_confidence") or signal.get("confidence"),
+                "quant_direction": quant.get("quant_direction") if quant else None,
+                "quant_confirms": signal.get("quant_confirms"),
+                "final_probability": quant.get("final_probability") if quant else None,
+                "signal_quality": quant.get("signal_quality") if quant else None,
+                "bayesian": quant.get("bayesian") if quant else None,
+                "monte_carlo": quant.get("monte_carlo") if quant else None,
+                "decision_logic": logic,
+                "factor_contributions": contributions,
+                "atie_reasons": atie.get("15_reasons_behind_decision", []) if isinstance(atie, dict) else [],
+                "fusion_flags": {
+                    "atie_boost": signal.get("atie_boost"),
+                    "atie_override": signal.get("atie_override"),
+                    "atie_conflict": signal.get("atie_conflict"),
+                },
+            }
+
+            return jsonify({
+                "what_learned": what_learned,
+                "what_understood": what_understood,
+                "why_decision": why_decision,
+                "generated_at": st.get("finished_at") or st.get("started_at"),
+            })
+        except Exception as e:
+            return jsonify({"error": str(e)}), 500
+
+    @app.route("/api/analyze", methods=["POST"])
+    def api_analyze():
+        """تحليل فوري — يبدأ المسار المتقدم وينتظر الاكتمال."""
+        global _chart_overlays
+        if _analysis_job.is_running():
+            return jsonify({"error": "تحليل قيد التشغيل"}), 409
+        ok, msg = _start_analysis_job()
+        if not ok:
+            return jsonify({"error": msg}), 400
+        import time as _time
+        for _ in range(120):
+            st = _analysis_job.get_status()
+            if not st["running"]:
+                break
+            _time.sleep(0.5)
+        st = _analysis_job.get_status()
+        if st.get("error"):
+            return jsonify({"error": st["error"]}), 500
+        if st.get("chart_overlays"):
+            _chart_overlays = st["chart_overlays"]
+        return jsonify({
+            "signal": st.get("signal"),
+            "market_condition": st.get("market_condition"),
+            "prompt_preview": st.get("prompt_preview", ""),
+            "prompt_length": st.get("prompt_length", 0),
+            "workflow": {
+                "stages": st.get("stages", []),
+                "data_sources": st.get("data_sources", []),
+                "extracted_info": st.get("extracted_info", {}),
+                "model_understanding": st.get("model_understanding", {}),
+                "reasoning_steps": st.get("reasoning_steps", []),
+                "decision_logic": st.get("decision_logic", []),
+            },
+        })
+
+    # ─── API: الصفقات المفتوحة ───────────────────────────
+    @app.route("/api/positions")
+    def api_positions():
+        ok, err = _ensure_mt5()
+        if not ok:
+            return jsonify({"error": err, "positions": []}), 503
+
+        from src.data_fetcher import get_open_positions
+        symbol = request.args.get("symbol")
+        df = get_open_positions(symbol)
+
+        if df.empty:
+            return jsonify({"positions": [], "count": 0, "total_profit": 0})
+
+        df["time"] = df["time"].astype(str)
+        positions = json.loads(df.to_json(orient="records"))
+        total_profit = sum(p.get("profit", 0) for p in positions)
+        return jsonify({
+            "positions": positions,
+            "count":     len(positions),
+            "total_profit": round(total_profit, 2),
+        })
+
+    @app.route("/api/positions/close", methods=["POST"])
+    def api_close_position():
+        ok, err = _ensure_mt5()
+        if not ok:
+            return jsonify({"success": False, "message": err}), 503
+
+        body = request.get_json(silent=True) or {}
+        ticket = body.get("ticket")
+        close_all = body.get("close_all", False)
+        filter_type = str(body.get("filter", "all")).lower()
+
+        from src.executor import MT5TradeExecutor
+        from src.risk_manager import RiskConfig, RiskManager
+        from src.trade_memory import TradeMemoryEngine
+        from src.notifier import TradingNotifier
+
+        cfg = _state["config"]
+        mt5_cfg = cfg.get("mt5", {})
+        risk_cfg = cfg.get("risk", {})
+        executor = MT5TradeExecutor(
+            symbol=cfg.get("trading", {}).get("symbol", "XAUUSD"),
+            magic_number=mt5_cfg.get("magic_number", 98765),
+            risk_manager=RiskManager(RiskConfig(
+                max_risk_per_trade=risk_cfg.get("max_risk_per_trade", 2.0),
+                max_daily_loss=risk_cfg.get("max_daily_loss", 5.0),
+                max_total_drawdown=risk_cfg.get("max_total_drawdown", 20.0),
+                max_concurrent_trades=risk_cfg.get("max_concurrent_trades", 3),
+                min_model_confidence=risk_cfg.get("min_model_confidence", 7),
+            )),
+            dry_run=False,
+            # حفظ الإغلاق في trade_memory.db وتفعيل التعلّم (إصلاح P1)
+            trade_memory=TradeMemoryEngine(),
+            notifier=TradingNotifier(cfg.get("notifications", {})),
+        )
+
+        if close_all or filter_type in ("all", "winners", "losers"):
+            if filter_type not in ("all", "winners", "losers"):
+                filter_type = "all"
+            labels = {"all": "جميع", "winners": "الرابحة", "losers": "الخاسرة"}
+            # only_magic=False ليطابق الإغلاق ما يعرضه الجدول (إصلاح P2)
+            closed = executor.close_positions(filter_type, only_magic=False)
+            return jsonify({
+                "success": True,
+                "message": f"تم إغلاق {closed} صفقة ({labels[filter_type]})",
+                "closed": closed,
+                "filter": filter_type,
+            })
+
+        if not ticket:
+            return jsonify({"success": False, "message": "رقم التذكرة مطلوب"}), 400
+
+        result = executor.close_position(int(ticket))
+        if result.get("success"):
+            return jsonify(result)
+        return jsonify(result), 400
+
+    def _build_dashboard_executor():
+        """بناء Executor للواجهة مزوّد بالذاكرة والإشعارات (للتعديل/الفتح اليدوي)."""
+        from src.executor import MT5TradeExecutor
+        from src.risk_manager import RiskConfig, RiskManager
+        from src.trade_memory import TradeMemoryEngine
+        from src.notifier import TradingNotifier
+        cfg = _state["config"]
+        mt5_cfg = cfg.get("mt5", {})
+        risk_cfg = cfg.get("risk", {})
+        return MT5TradeExecutor(
+            symbol=cfg.get("trading", {}).get("symbol", "XAUUSD"),
+            magic_number=mt5_cfg.get("magic_number", 98765),
+            risk_manager=RiskManager(RiskConfig(
+                max_risk_per_trade=risk_cfg.get("max_risk_per_trade", 2.0),
+                max_daily_loss=risk_cfg.get("max_daily_loss", 5.0),
+                max_total_drawdown=risk_cfg.get("max_total_drawdown", 20.0),
+                max_concurrent_trades=risk_cfg.get("max_concurrent_trades", 3),
+                min_model_confidence=risk_cfg.get("min_model_confidence", 7),
+            )),
+            dry_run=False,
+            trade_memory=TradeMemoryEngine(),
+            notifier=TradingNotifier(cfg.get("notifications", {})),
+        )
+
+    @app.route("/api/positions/modify", methods=["POST"])
+    def api_modify_position():
+        ok, err = _ensure_mt5()
+        if not ok:
+            return jsonify({"success": False, "message": err}), 503
+        body = request.get_json(silent=True) or {}
+        ticket = body.get("ticket")
+        if not ticket:
+            return jsonify({"success": False, "message": "رقم التذكرة مطلوب"}), 400
+        sl = body.get("sl")
+        tp = body.get("tp")
+        try:
+            executor = _build_dashboard_executor()
+            result = executor.modify_position(
+                int(ticket),
+                sl=float(sl) if sl not in (None, "") else None,
+                tp=float(tp) if tp not in (None, "") else None,
+            )
+            return jsonify(result) if result.get("success") else (jsonify(result), 400)
+        except Exception as e:  # noqa: BLE001
+            return jsonify({"success": False, "message": str(e)}), 500
+
+    @app.route("/api/positions/open", methods=["POST"])
+    def api_open_position():
+        ok, err = _ensure_mt5()
+        if not ok:
+            return jsonify({"success": False, "message": err}), 503
+        body = request.get_json(silent=True) or {}
+        side = str(body.get("side", "")).upper()
+        if side not in ("BUY", "SELL"):
+            return jsonify({"success": False, "message": "الاتجاه يجب أن يكون BUY أو SELL"}), 400
+        vol = body.get("volume")
+        sl = body.get("sl")
+        tp = body.get("tp")
+        try:
+            executor = _build_dashboard_executor()
+            result = executor.open_manual_trade(
+                side,
+                volume=float(vol) if vol not in (None, "") else None,
+                sl=float(sl) if sl not in (None, "") else None,
+                tp=float(tp) if tp not in (None, "") else None,
+                risk_percent=_state["config"].get("trading", {}).get("risk_percent", 0.5),
+            )
+            return jsonify(result) if result.get("success") else (jsonify(result), 400)
+        except Exception as e:  # noqa: BLE001
+            return jsonify({"success": False, "message": str(e)}), 500
+
+    # ─── API: نتائج Backtest ─────────────────────────────
+    @app.route("/api/backtests")
+    def api_backtests():
+        return jsonify({"results": _list_backtest_results()})
+
+    @app.route("/api/backtests/<filename>")
+    def api_backtest_trades(filename: str):
+        trades_path = ROOT / "data" / "backtest_results" / filename.replace("backtest_", "trades_")
+        if not trades_path.exists():
+            return jsonify({"error": "ملف غير موجود"}), 404
+        with open(trades_path, "r", encoding="utf-8") as f:
+            return jsonify({"trades": json.load(f)})
+
+    @app.route("/api/backtests/reports/<filename>")
+    def api_backtest_report(filename: str):
+        """عرض تقرير HTML للاختبار الخلفي."""
+        safe = Path(filename).name
+        report_path = ROOT / "data" / "backtest_results" / safe
+        if not report_path.exists() or not safe.endswith(".html"):
+            return jsonify({"error": "التقرير غير موجود"}), 404
+        return open(report_path, "r", encoding="utf-8").read(), 200, {"Content-Type": "text/html; charset=utf-8"}
+
+    @app.route("/api/backtests/run", methods=["POST"])
+    def api_backtest_run():
+        if _backtest_job.is_running():
+            return jsonify({"success": False, "message": "Backtest قيد التشغيل"}), 409
+        body = request.get_json(silent=True) or {}
+        bars = body.get("bars")
+        capital = body.get("capital")
+        walk_forward = body.get("walk_forward", False)
+        ok, msg = _backtest_job.start(_state["config"], bars=bars, capital=capital, walk_forward=walk_forward)
+        if ok:
+            return jsonify({"success": True, "message": msg})
+        return jsonify({"success": False, "message": msg}), 400
+
+    @app.route("/api/backtests/status")
+    def api_backtest_status():
+        return jsonify(_backtest_job.get_status())
+
+    @app.route("/api/trading/status")
+    def api_trading_status():
+        return jsonify(_trading_bot.get_status())
+
+    @app.route("/api/trading/start", methods=["POST"])
+    def api_trading_start():
+        body = request.get_json(silent=True) or {}
+        mode = body.get("mode", "demo")
+        if _trading_bot.is_running():
+            return jsonify({"success": False, "message": "البوت يعمل بالفعل"}), 409
+        if mode == "live" and not body.get("confirm"):
+            return jsonify({
+                "success": False,
+                "message": "التداول الحقيقي يتطلب confirm: true",
+                "requires_confirm": True,
+            }), 400
+        # مشاركة نموذج اللوحة مع البوت لتفادي تحميل نسخة ثانية (سبب نفاد الذاكرة)
+        shared_model, _merr = _get_model()
+        ok, msg = _trading_bot.start(_state["config"], dry_run=(mode != "live"), model=shared_model)
+        if ok:
+            return jsonify({"success": True, "message": msg, "mode": mode})
+        return jsonify({"success": False, "message": msg}), 400
+
+    @app.route("/api/trading/stop", methods=["POST"])
+    def api_trading_stop():
+        ok, msg = _trading_bot.stop()
+        return jsonify({"success": ok, "message": msg})
+
+    @app.route("/api/system/health")
+    def api_system_health():
+        return jsonify(_get_system_health())
+
+    # ─── API: مراقبة النموذج الحية ───────────────────────
+    @app.route("/api/monitor")
+    def api_monitor():
+        from src.system_monitor import get_system_metrics
+        from src.adaptive_knowledge import AdaptiveKnowledgeStore
+
+        model_path = _state["config"].get("model", {}).get("path", "")
+        full_model = ROOT / model_path if model_path and not os.path.isabs(model_path) else Path(model_path or "")
+        model_stats = {}
+        if _state["model_loaded"] and _state["model"]:
+            model_stats = _state["model"].get_performance_stats()
+        ie = _state["config"].get("intelligence_engine", {})
+        ak = AdaptiveKnowledgeStore(config=ie.get("knowledge", {}))
+        ak_st = ak.get_status()
+        ak_stats = ak_st.get("stats", {})
+        kb_status = {
+            "memory_size_kb": round(ak.path.stat().st_size / 1024, 1) if ak.path.exists() else 0,
+            "total_patterns": ak_st.get("total_patterns", 0),
+            "validated_patterns": ak_st.get("validated_patterns", 0),
+            "learning_status": "نشط" if ak_stats.get("total_analyses", 0) > 0 else "idle",
+            "stats": ak_stats,
+            "top_patterns": ak_st.get("top_patterns", []),
+        }
+        return jsonify(get_system_metrics(
+            model_loaded=_state["model_loaded"],
+            model_path=str(full_model),
+            model_stats=model_stats,
+            kb_status=kb_status,
+        ))
+
+    # ─── API: قاعدة المعرفة ──────────────────────────────
+    @app.route("/api/knowledge")
+    def api_knowledge():
+        from src.knowledge_base import KnowledgeBase
+        kb = KnowledgeBase()
+        return jsonify({
+            "status": kb.get_status(),
+            "patterns": kb.get_all_patterns(),
+        })
+
+    @app.route("/api/knowledge/learn", methods=["POST"])
+    def api_knowledge_learn():
+        from src.knowledge_base import KnowledgeBase
+        body = request.get_json(silent=True) or {}
+        kb = KnowledgeBase()
+        result = kb.learn_from_trade(body.get("trade", body), body.get("market_snapshot"))
+        return jsonify({"success": True, "result": result})
+
+    # ─── API: التحليل التاريخي ───────────────────────────
+    @app.route("/api/historical/run", methods=["POST"])
+    def api_historical_run():
+        if _historical_job.is_running():
+            return jsonify({"success": False, "message": "تحليل تاريخي قيد التشغيل"}), 409
+        ok, msg = _historical_job.start(_state["config"], _ensure_mt5)
+        if ok:
+            return jsonify({"success": True, "message": msg})
+        return jsonify({"success": False, "message": msg}), 400
+
+    @app.route("/api/historical/status")
+    def api_historical_status():
+        return jsonify(_historical_job.get_status())
+
+    @app.route("/api/historical/results")
+    def api_historical_results():
+        st = _historical_job.get_status()
+        return jsonify({
+            "periods": st.get("periods", {}),
+            "patterns": st.get("patterns", []),
+            "scenarios": st.get("scenarios", []),
+            "relationships": st.get("relationships", []),
+            "opportunities": st.get("opportunities", []),
+            "learned": st.get("learned", []),
+            "understood": st.get("understood", []),
+            "report_text": st.get("report_text", ""),
+            "chart_data": st.get("chart_data", {}),
+        })
+
+    # ─── API: نماذج GGUF ─────────────────────────────────
+    @app.route("/api/models/device")
+    def api_models_device():
+        from src.model_catalog import get_device_profile
+        return jsonify(get_device_profile())
+
+    @app.route("/api/models/catalog")
+    def api_models_catalog():
+        from src.model_catalog import get_catalog, get_device_profile
+        return jsonify({
+            "device": get_device_profile(),
+            "models": get_catalog(),
+        })
+
+    @app.route("/api/models/installed")
+    def api_models_installed():
+        from src.model_catalog import list_installed
+        return jsonify({"files": list_installed()})
+
+    @app.route("/api/models/download", methods=["POST"])
+    def api_models_download():
+        from src.model_catalog import start_download
+        body = request.get_json(silent=True) or {}
+        model_id = body.get("model_id")
+        if not model_id:
+            return jsonify({"success": False, "message": "model_id مطلوب"}), 400
+        ok, msg = start_download(model_id)
+        if ok:
+            return jsonify({"success": True, "message": msg})
+        return jsonify({"success": False, "message": msg}), 409
+
+    @app.route("/api/models/download/status")
+    def api_models_download_status():
+        from src.model_catalog import get_download_status
+        return jsonify(get_download_status())
+
+    @app.route("/api/models/activate", methods=["POST"])
+    def api_models_activate():
+        from src.model_catalog import set_active_model
+        body = request.get_json(silent=True) or {}
+        filename = body.get("filename")
+        if not filename:
+            return jsonify({"success": False, "message": "filename مطلوب"}), 400
+        ok, msg = set_active_model(filename, _state["config"], _save_config)
+        if ok:
+            _state["model_loaded"] = False
+            _state["model"] = None
+            return jsonify({"success": True, "message": msg})
+        return jsonify({"success": False, "message": msg}), 400
+
+    # ─── API: السجلات ────────────────────────────────────
+    @app.route("/api/logs")
+    def api_logs():
+        cfg = _state["config"].get("logging", {})
+        log_type = request.args.get("type", "trading")
+        path = cfg.get("errors_log" if log_type == "errors" else "trading_log", "./logs/trading.log")
+        return jsonify({
+            "type":  log_type,
+            "lines": _read_log_tail(path),
+        })
+
+    # ─── API: README ─────────────────────────────────────
+    @app.route("/api/readme")
+    def api_readme():
+        readme_path = ROOT / "README.md"
+        if not readme_path.exists():
+            return jsonify({"content": "", "error": "README غير موجود"})
+        with open(readme_path, "r", encoding="utf-8") as f:
+            content = f.read()
+        try:
+            import markdown
+            html = markdown.markdown(content, extensions=["tables", "fenced_code"])
+        except ImportError:
+            html = f"<pre>{content}</pre>"
+        return jsonify({"content": content, "html": html})
+
+    # ─── API: هيكل المشروع ───────────────────────────────
+    @app.route("/api/project")
+    def api_project():
+        modules = [
+            {"file": "data_fetcher.py",  "layer": "Data",       "desc": "استخراج بيانات MT5"},
+            {"file": "indicators.py",    "layer": "Feature",    "desc": "المؤشرات الفنية"},
+            {"file": "prompt_builder.py","layer": "Prompt",     "desc": "بناء نصوص LLM"},
+            {"file": "trading_llm.py",   "layer": "LLM",        "desc": "محرك GGUF"},
+            {"file": "risk_manager.py",  "layer": "Risk",       "desc": "إدارة المخاطر"},
+            {"file": "executor.py",      "layer": "Execution",  "desc": "تنفيذ الصفقات"},
+            {"file": "backtester.py",    "layer": "Backtest",   "desc": "الاختبار الخلفي"},
+            {"file": "mtf_analyzer.py",  "layer": "MTF",        "desc": "تحليل متعدد الإطارات"},
+            {"file": "trade_memory.py",  "layer": "Memory",     "desc": "ذاكرة الصفقات"},
+            {"file": "economic_calendar.py", "layer": "Calendar", "desc": "التقويم الاقتصادي"},
+            {"file": "ensemble_engine.py", "layer": "Ensemble", "desc": "تصويت النماذج"},
+            {"file": "notifier.py",      "layer": "Notify",     "desc": "إشعارات Telegram"},
+            {"file": "health_monitor.py","layer": "Health",     "desc": "مراقبة الصحة"},
+            {"file": "backup_manager.py","layer": "Backup",     "desc": "نسخ احتياطي"},
+            {"file": "analysis_pipeline.py", "layer": "Analysis", "desc": "مسار التحليل المتقدم"},
+            {"file": "knowledge_base.py", "layer": "Learning",  "desc": "التعلم المستمر"},
+            {"file": "historical_analyzer.py", "layer": "History", "desc": "التحليل التاريخي"},
+            {"file": "system_monitor.py", "layer": "Monitor",   "desc": "مراقبة النظام"},
+            {"file": "market_intelligence.py", "layer": "Intel", "desc": "ذكاء السوق"},
+            {"file": "web_app.py",       "layer": "Dashboard",  "desc": "واجهة الويب"},
+        ]
+        for m in modules:
+            m["exists"] = (ROOT / "src" / m["file"]).exists()
+        return jsonify({"modules": modules, "root": str(ROOT)})
+
+    # ─── API: الاتصال بـ MT5 ─────────────────────────────
+    @app.route("/api/connect", methods=["POST"])
+    def api_connect():
+        ok, err = _ensure_mt5()
+        if ok:
+            return jsonify({"success": True, "message": "تم الاتصال بـ MT5"})
+        return jsonify({"success": False, "message": err or "فشل الاتصال"}), 503
+
+    @app.route("/api/disconnect", methods=["POST"])
+    def api_disconnect():
+        _disconnect_mt5()
+        return jsonify({"success": True})
+
+    # ─── API: الترقيات الجديدة ───────────────────────────
+    @app.route("/api/memory/stats")
+    def api_memory_stats():
+        from src.trade_memory import TradeMemoryEngine
+        mem = TradeMemoryEngine()
+        return jsonify(mem.get_performance_stats())
+
+    @app.route("/api/memory/lessons")
+    def api_memory_lessons():
+        from src.trade_memory import TradeMemoryEngine
+        mem = TradeMemoryEngine()
+        return jsonify({
+            "lessons": mem.generate_dynamic_lessons(),
+            "stats": mem.get_performance_stats(),
+        })
+
+    @app.route("/api/memory/trades")
+    def api_memory_trades():
+        from src.trade_memory import TradeMemoryEngine
+        limit = int(request.args.get("limit", 20))
+        mem = TradeMemoryEngine()
+        return jsonify({"trades": mem.get_recent_trades(limit)})
+
+    @app.route("/api/memory/overview")
+    def api_memory_overview():
+        """دمج ذاكرة الصفقات + التعلم الذاتي (Adaptive Knowledge) للوحة الذاكرة."""
+        from src.trade_memory import TradeMemoryEngine
+        from src.adaptive_knowledge import AdaptiveKnowledgeStore
+        limit = int(request.args.get("limit", 30))
+        mem = TradeMemoryEngine()
+        ie = _state["config"].get("intelligence_engine", {})
+        ak = AdaptiveKnowledgeStore(config=ie.get("knowledge", {}))
+        ak_status = ak.get_status()
+        return jsonify({
+            "trade_memory": {
+                "lessons": mem.generate_dynamic_lessons(),
+                "stats": mem.get_performance_stats(),
+                "trades": mem.get_recent_trades(limit),
+                "open_trades": mem.get_all_open_trades(),
+            },
+            "adaptive_knowledge": {
+                "status": ak_status,
+                "patterns": ak.get_all_patterns(20),
+                "rules": ak._data.get("learned_rules", [])[:20],
+                "behavioral_relations": ak._data.get("behavioral_relations", [])[:10],
+            },
+        })
+
+    # ─── API: تحليل الأخبار والتأثير على الذهب ─────────
+    @app.route("/api/news/status")
+    def api_news_status():
+        try:
+            return jsonify(_news_job.get_status())
+        except Exception as e:
+            logger.error(f"news status: {e}")
+            return jsonify({"error": str(e), "running": False, "scheduler_active": False}), 500
+
+    @app.route("/api/news/sources")
+    def api_news_sources():
+        try:
+            from src.news_fetcher import NewsFetcher
+            fetcher = NewsFetcher()
+            return jsonify({
+                "sources": fetcher.get_sources_status(),
+                "configured": fetcher.sources,
+            })
+        except Exception as e:
+            return jsonify({"error": str(e), "sources": []}), 500
+
+    @app.route("/api/news/items")
+    def api_news_items():
+        try:
+            from src.news_fetcher import NewsFetcher
+            fetcher = NewsFetcher()
+            gold_only = request.args.get("gold_only", "false").lower() == "true"
+            limit = int(request.args.get("limit", 30))
+            items = fetcher.fetch_all(gold_only=gold_only, limit=limit)
+            return jsonify({"items": items, "count": len(items)})
+        except Exception as e:
+            return jsonify({"error": str(e), "items": [], "count": 0}), 500
+
+    @app.route("/api/news/analyze", methods=["POST"])
+    def api_news_analyze():
+        try:
+            ok, msg = _news_job.start_now(
+                _state["config"], _get_model, _get_gold_price,
+            )
+            if ok:
+                return jsonify({"success": True, "message": msg})
+            return jsonify({"success": False, "message": msg}), 409
+        except Exception as e:
+            logger.error(f"news analyze: {e}")
+            return jsonify({"success": False, "message": str(e)}), 500
+
+    @app.route("/api/news/scheduler/start", methods=["POST"])
+    def api_news_scheduler_start():
+        try:
+            ok, msg = _news_job.start_scheduler(
+                _state["config"], _get_model, _get_gold_price,
+            )
+            return jsonify({"success": ok, "message": msg})
+        except Exception as e:
+            logger.error(f"news scheduler start: {e}")
+            return jsonify({"success": False, "message": str(e)}), 500
+
+    @app.route("/api/news/scheduler/stop", methods=["POST"])
+    def api_news_scheduler_stop():
+        try:
+            ok, msg = _news_job.stop_scheduler()
+            return jsonify({"success": ok, "message": msg})
+        except Exception as e:
+            logger.error(f"news scheduler stop: {e}")
+            return jsonify({"success": False, "message": str(e)}), 500
+
+    @app.route("/api/news/knowledge")
+    def api_news_knowledge():
+        try:
+            from src.news_knowledge import NewsKnowledgeBase, make_historical_price_provider
+            news_cfg = _state["config"].get("news_intelligence", {})
+            kb = NewsKnowledgeBase(config=news_cfg.get("knowledge", {}))
+            if _state["mt5_connected"]:
+                price = _get_gold_price()
+                if price:
+                    sym = _state["config"].get("trading", {}).get("symbol", "XAUUSD")
+                    kb.validate_pending_predictions(price, price_at_time=make_historical_price_provider(sym))
+            return jsonify({
+                "status": kb.get_status(),
+                "rules": kb.get_all_rules(25),
+                "predictions": kb.get_predictions(20),
+                "recent_analyses": kb.get_recent_analyses(10),
+            })
+        except Exception as e:
+            logger.error(f"news knowledge: {e}")
+            return jsonify({"error": str(e), "status": {}, "rules": [], "predictions": []}), 500
+
+    @app.route("/api/calendar/today")
+    def api_calendar_today():
+        from src.economic_calendar import EconomicCalendar
+        cal = EconomicCalendar()
+        return jsonify({
+            "events": cal.get_todays_events(),
+            "upcoming": cal.get_upcoming_high_impact(30),
+            "next": cal.next_event_countdown(),
+            "prompt_text": cal.format_for_prompt(),
+        })
+
+    @app.route("/api/mtf/analysis")
+    def api_mtf_analysis():
+        ok, err = _ensure_mt5()
+        if not ok:
+            return jsonify({"error": err}), 503
+        from src.mtf_analyzer import MTFAnalyzer
+        symbol = request.args.get("symbol", _state["config"].get("trading", {}).get("symbol", "XAUUSD"))
+        mtf = MTFAnalyzer(symbol)
+        return jsonify(mtf.analyze_all_timeframes())
+
+    @app.route("/api/config/telegram", methods=["GET", "POST"])
+    def api_config_telegram():
+        if request.method == "GET":
+            n = _state["config"].get("notifications", {})
+            return jsonify({
+                "enabled": n.get("enabled", False),
+                "telegram_token": "***" if n.get("telegram_token") else "",
+                "telegram_chat_id": n.get("telegram_chat_id", ""),
+            })
+        body = request.get_json(silent=True) or {}
+        _state["config"].setdefault("notifications", {})
+        for key in ("enabled", "telegram_token", "telegram_chat_id"):
+            if key in body:
+                _state["config"]["notifications"][key] = body[key]
+        ok, msg = _save_config()
+        return jsonify({"success": ok, "message": msg or "تم الحفظ"})
+
+    @app.route("/api/performance/report")
+    def api_performance_report():
+        from src.trade_memory import TradeMemoryEngine
+        mem = TradeMemoryEngine()
+        stats = mem.get_performance_stats(100)
+        trades = mem.get_recent_trades(50)
+        open_trades = mem.get_all_open_trades()
+        equity = []
+        equity_note = ""
+        cum = 0
+        if trades:
+            for t in reversed(trades):
+                cum += t.get("profit_money", 0)
+                equity.append(cum)
+            equity_note = f"من {len(trades)} صفقة مغلقة"
+        else:
+            try:
+                from src.data_fetcher import get_account_info
+                bal = float(get_account_info().get("balance", 0) or 0)
+                equity = [bal, bal] if bal > 0 else [0, 0]
+                equity_note = (
+                    f"رصيد الحساب الحالي ({bal:.2f}) — لا صفقات مغلقة بعد"
+                    if bal > 0
+                    else "لا توجد صفقات مغلقة — شغّل تحليلاً مع التداول الآلي"
+                )
+            except Exception:
+                equity = [0, 0]
+                equity_note = "لا توجد صفقات مغلقة بعد"
+        if open_trades:
+            equity_note += f" | {len(open_trades)} صفقة مفتوحة"
+
+        profits = [t.get("profit_money", 0) for t in trades]
+        hist_bins = [(-float("inf"), -50), (-50, -20), (-20, 0), (0, 20), (20, 50), (50, float("inf"))]
+        hist_labels = ["< -50", "-50..-20", "-20..0", "0..20", "20..50", "> 50"]
+        profit_histogram = {lbl: 0 for lbl in hist_labels}
+        for p in profits:
+            for (lo, hi), lbl in zip(hist_bins, hist_labels):
+                if lo <= p < hi:
+                    profit_histogram[lbl] += 1
+                    break
+
+        hour_histogram = stats.get("hour_win_rates", {})
+
+        return jsonify({
+            "stats": stats,
+            "lessons": mem.generate_dynamic_lessons(),
+            "equity_curve": equity,
+            "equity_note": equity_note,
+            "open_trades_count": len(open_trades),
+            "recent_trades": trades[:20],
+            "session_win_rates": stats.get("session_win_rates", {}),
+            "best_hour": stats.get("best_hour"),
+            "worst_hour": stats.get("worst_hour"),
+            "profit_histogram": profit_histogram,
+            "hour_histogram": hour_histogram,
+            "monthly_breakdown": stats.get("monthly_breakdown", {}),
+        })
+
+    @app.route("/api/health/detailed")
+    def api_health_detailed():
+        from src.health_monitor import SystemHealthMonitor
+        from src.backup_manager import run_backup
+        mon = SystemHealthMonitor(
+            mt5_check=lambda: _state["mt5_connected"],
+            model_check=lambda: _state["model_loaded"],
+        )
+        return jsonify({
+            "health": mon.check_all(),
+            "system": _get_system_health(),
+        })
+
+    @app.route("/api/backup/run", methods=["POST"])
+    def api_backup_run():
+        from src.backup_manager import run_backup
+        files = run_backup(_state["config_path"])
+        return jsonify({"success": True, "files": files})
+
+    # ─── API: سجل الرسائل التشغيلية (Footer Console) ─────
+    @app.route("/api/ops/messages")
+    def api_ops_messages():
+        from src.ops_log import get_ops_log
+        since = request.args.get("since")
+        category = request.args.get("category")
+        search = request.args.get("search")
+        limit = min(int(request.args.get("limit", 500)), 2000)
+        return jsonify({
+            "messages": get_ops_log().get_messages(since=since, category=category, search=search, limit=limit),
+        })
+
+    @app.route("/api/ops/timeline")
+    def api_ops_timeline():
+        from src.ops_log import get_ops_log
+        limit = min(int(request.args.get("limit", 200)), 500)
+        return jsonify({"timeline": get_ops_log().get_timeline(limit=limit)})
+
+    @app.route("/api/ops/analyses")
+    def api_ops_analyses():
+        from src.ops_log import get_ops_log
+        limit = min(int(request.args.get("limit", 100)), 500)
+        return jsonify({"analyses": get_ops_log().get_analyses(limit=limit)})
+
+    @app.route("/api/ops/signals")
+    def api_ops_signals():
+        from src.ops_log import get_ops_log
+        limit = min(int(request.args.get("limit", 100)), 500)
+        return jsonify({"signals": get_ops_log().get_signals(limit=limit)})
+
+    @app.route("/api/ops/clear", methods=["POST"])
+    def api_ops_clear():
+        from src.ops_log import get_ops_log
+        body = request.get_json(silent=True) or {}
+        scope = body.get("scope", "messages")
+        count = get_ops_log().clear(scope=scope)
+        return jsonify({"success": True, "cleared": count})
+
+    @app.route("/api/ops/export")
+    def api_ops_export():
+        from src.ops_log import get_ops_log
+        return jsonify(get_ops_log().export_all())
+
+    @app.route("/api/ops/log", methods=["POST"])
+    def api_ops_log_client():
+        """تسجيل رسالة من الواجهة (مثل toast)."""
+        from src.ops_log import get_ops_log
+        body = request.get_json(silent=True) or {}
+        msg = body.get("message", "")
+        if not msg:
+            return jsonify({"success": False, "message": "رسالة فارغة"}), 400
+        entry = get_ops_log().log(
+            msg,
+            category=body.get("category", "information"),
+            source=body.get("source", "dashboard"),
+            detail=body.get("detail"),
+        )
+        return jsonify({"success": True, "entry": entry})
+
+    @app.route("/api/reanalysis/status")
+    def api_reanalysis_status():
+        from src.continuous_reanalysis import get_reanalysis_watcher
+        return jsonify(get_reanalysis_watcher().get_status())
+
+    @app.route("/api/reanalysis/toggle", methods=["POST"])
+    def api_reanalysis_toggle():
+        from src.continuous_reanalysis import get_reanalysis_watcher
+        body = request.get_json(silent=True) or {}
+        watcher = get_reanalysis_watcher()
+        if body.get("enabled", True):
+            watcher.configure(
+                _state["config"],
+                _ensure_mt5,
+                _on_reanalysis_trigger,
+                interval_sec=float(body.get("interval_sec", 30)),
+            )
+            watcher.start()
+            return jsonify({"success": True, "active": True})
+        watcher.stop()
+        return jsonify({"success": True, "active": False})
+
+    @app.route("/api/projection")
+    def api_projection():
+        st = _analysis_job.get_status()
+        proj = st.get("price_projection")
+        if not proj:
+            return jsonify({"enabled": False, "reason": "لا توجد توقعات — شغّل التحليل أولاً"})
+        return jsonify(proj)
+
+    @app.route("/api/projection/chart")
+    def api_projection_chart():
+        """بيانات مخطط التوقع: آخر 20 شمعة خام + الشموع المتوقعة (بدون مؤشرات)."""
+        ok, err = _ensure_mt5()
+        if not ok:
+            return jsonify({"error": err or "MT5 غير متصل"}), 503
+
+        from src.data_fetcher import fetch_historical_data
+        from src.price_projection import build_projection_chart_data
+        from src.analysis_pipeline import _load_last_analyze
+
+        cfg = _state["config"]
+        trading = cfg.get("trading", {})
+        symbol = request.args.get("symbol", trading.get("symbol", "XAUUSD"))
+        tf = request.args.get("timeframe", trading.get("timeframe", "H1"))
+
+        try:
+            st = _analysis_job.get_status()
+            proj = st.get("price_projection")
+            if not proj or not proj.get("enabled"):
+                saved = _load_last_analyze()
+                proj = (saved or {}).get("price_projection")
+            projected = (proj or {}).get("candles") or []
+            if not projected:
+                return jsonify({"error": "لا توجد توقعات — شغّل التحليل أولاً"}), 400
+
+            df = fetch_historical_data(symbol, tf, bars=50)
+            chart_data = build_projection_chart_data(df, projected, tf)
+            if not chart_data.get("historical"):
+                return jsonify({"error": "لا توجد شموع كافية من MT5"}), 400
+            return jsonify({
+                "enabled": True,
+                "chart_data": chart_data,
+                "candles": projected,
+                "confidence_score": (proj or {}).get("confidence_score"),
+                "current_price": (proj or {}).get("current_price"),
+            })
+        except Exception as e:
+            logger.error(f"projection chart: {e}")
+            return jsonify({"error": str(e)}), 500
+
+    return app
+
+
+def run_dashboard(config: dict, host: str = "127.0.0.1", port: int = 8080, config_path: str = "config.yaml"):
+    """تشغيل خادم لوحة التحكم."""
+    web_cfg = config.get("web", {})
+    host = web_cfg.get("host", host)
+    port = web_cfg.get("port", port)
+
+    app = create_app(config_path)
+    threaded = bool(web_cfg.get("threaded", True))
+    logger.info(f"🌐 لوحة التحكم: http://{host}:{port}")
+    app.run(host=host, port=port, debug=False, threaded=threaded)

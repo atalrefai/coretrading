@@ -1,0 +1,72 @@
+# ============================================================
+# LLM Trading System — Requirements
+# ============================================================
+# Python الموصى به: 3.11 أو 3.12 (أكثر توافقاً)
+#
+# Windows — إذا فشل تثبيت llama-cpp-python بسبب مسار طويل:
+#   .\install.ps1
+# أو يدوياً:
+#   $env:TMP="C:\tmp"; $env:TEMP="C:\tmp"
+#   pip install llama-cpp-python --no-cache-dir
+#   pip install -r requirements.txt
+#
+# GPU (NVIDIA CUDA):
+#   $env:CMAKE_ARGS="-DLLAMA_CUBLAS=on"
+#   pip install llama-cpp-python --force-reinstall --no-cache-dir
+# ============================================================
+
+# --- MT5 Integration ---
+MetaTrader5>=5.0.45
+
+# --- LLM Engine (GGUF) ---
+# على Windows ثبّته أولاً عبر install.ps1 إن لزم
+llama-cpp-python>=0.2.56
+
+# --- Data Processing ---
+pandas>=2.0.3
+numpy>=1.24.4
+scipy>=1.11.4
+
+# --- Machine Learning (للتقييم والإحصاء) ---
+scikit-learn>=1.3.0
+
+# --- Visualization & Reporting ---
+matplotlib>=3.7.3
+plotly>=5.17.0
+seaborn>=0.12.2
+kaleido>=0.2.1
+
+# --- Jupyter Support (للـ notebooks) ---
+jupyter>=1.0.0
+ipykernel>=6.25.0
+nbformat>=5.9.0
+
+# --- Configuration ---
+python-dotenv>=1.0.0
+pyyaml>=6.0.1
+
+# --- Logging & CLI ---
+loguru>=0.7.2
+rich>=13.6.0
+tqdm>=4.66.1
+click>=8.1.7
+
+# --- Utilities ---
+python-dateutil>=2.8.2
+pytz>=2023.3
+requests>=2.31.0
+aiohttp>=3.8.6
+psutil>=5.9.0
+
+# --- Web Dashboard ---
+flask>=3.0.0
+markdown>=3.5.0
+
+# --- Security & Scheduling ---
+keyring>=24.0.0
+schedule>=1.2.0
+pytest-asyncio>=0.21.1
+pytest-cov>=4.1.0
+
+# --- Type Checking ---
+mypy>=1.5.1
