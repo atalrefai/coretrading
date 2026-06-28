@@ -14,6 +14,7 @@ from src.indicators import (
     add_technical_indicators,
     detect_candle_patterns,
     find_support_resistance,
+    get_closed_candle_row,
 )
 
 
@@ -58,7 +59,7 @@ class MTFAnalyzer:
     def _analyze_single_timeframe(self, tf_name: str, bars: int) -> dict:
         df = fetch_historical_data(self.symbol, tf_name, bars=bars)
         df = add_technical_indicators(df)
-        row = df.iloc[-1]
+        row = get_closed_candle_row(df)
         levels = find_support_resistance(df)
         patterns = detect_candle_patterns(df)
         return {
@@ -69,6 +70,7 @@ class MTFAnalyzer:
             "key_levels": levels,
             "candle_pattern": patterns[-1] if patterns else "None",
             "close": round(float(row["close"]), 2),
+            "candle_closed": True,
         }
 
     @staticmethod

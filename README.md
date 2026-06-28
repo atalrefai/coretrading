@@ -1,326 +1,375 @@
-# 🤖 منظومة التداول الذكي بالذكاء الاصطناعي
-## LLM-Powered Gold Trading System (XAUUSD) — MT5 + GGUF
+# منظومة التداول الذكي المتكاملة — XAUUSD + MT5 + LLM + ML + ATIE
 
 <div align="center">
 
-![Python](https://img.shields.io/badge/Python-3.10%2B-blue?style=for-the-badge&logo=python)
+![Python](https://img.shields.io/badge/Python-3.11%2B-blue?style=for-the-badge&logo=python)
 ![MT5](https://img.shields.io/badge/MetaTrader5-Compatible-green?style=for-the-badge)
-![LLM](https://img.shields.io/badge/GGUF-LLM%20Powered-purple?style=for-the-badge)
-![License](https://img.shields.io/badge/License-MIT-yellow?style=for-the-badge)
-![Status](https://img.shields.io/badge/Status-Beta-orange?style=for-the-badge)
+![LLM](https://img.shields.io/badge/GGUF-LLM%20Local-purple?style=for-the-badge)
+![ML](https://img.shields.io/badge/ML%2BRL-Ensemble-orange?style=for-the-badge)
+![Vision](https://img.shields.io/badge/Chart%20Vision-OpenCV%2BCNN-red?style=for-the-badge)
 
-**منظومة تداول احترافية تجمع بين نماذج اللغة الكبيرة (LLM) ومنصة MetaTrader 5 لتداول الذهب آلياً**
+**منصة تداول احترافية متعددة المحركات تجمع بين نماذج اللغة الكبيرة (GGUF)، الذكاء الكمي (ATIE)، التعلم الآلي، التعلم المعزز، الرؤية الحاسوبية للشارت، وتحليل الأخبار — كلها محلياً على جهازك**
 
-[المتطلبات](#-متطلبات-التشغيل) • [التثبيت](#-التثبيت-خطوة-بخطوة) • [الاستخدام](#-الاستخدام) • [البنية التقنية](#-البنية-التقنية) • [التحذيرات](#️-تحذيرات-مهمة)
+[المتطلبات](#-متطلبات-التشغيل) • [التثبيت](#-التثبيت) • [الاستخدام](#-الاستخدام) • [البنية المعمارية](#-البنية-المعمارية) • [شرح الوحدات](#-شرح-الوحدات-بالتفصيل) • [الإعدادات](#-ملف-الإعدادات-configyaml) • [لوحة التحكم](#-لوحة-التحكم-dashboard)
 
 </div>
 
 ---
 
-## ⚠️ تحذيرات مهمة قبل البدء
+## ⚠️ تحذيرات مهمة
 
-> **🔴 تحذير المخاطر المالية:**
-> هذا النظام مخصص للأغراض التعليمية والبحثية. التداول في أسواق الفوركس والذهب ينطوي على مخاطر عالية جداً لخسارة رأس المال. لا يوجد أي نظام ذكاء اصطناعي يضمن الربح. **لا تستثمر أموالاً لا تستطيع تحمل خسارتها.**
+> **🔴 مخاطر مالية:** هذا النظام للأغراض التعليمية والبحثية. التداول في أسواق الفوركس والذهب ينطوي على مخاطر عالية جداً. لا يوجد نظام ذكاء اصطناعي يضمن الربح. **لا تستثمر أموالاً لا تستطيع تحمل خسارتها.**
 
-> **🟡 إلزامية الاختبار:**
-> يجب تشغيل Backtesting ثم التداول على حساب Demo لمدة 30 يوماً على الأقل قبل أي تداول حقيقي.
+> **🟡 إلزامية الاختبار:** Backtesting → Demo لمدة 30 يوماً على الأقل → Live بمبلغ صغير قبل أي تداول حقيقي.
+
+> **🟠 ليس نصيحة مالية:** هذا البرنامج أداة تقنية وليس توصية استثمارية.
 
 ---
 
 ## 📋 جدول المحتويات
 
-1. [نظرة عامة على المشروع](#-نظرة-عامة-على-المشروع)
-2. [البنية التقنية](#-البنية-التقنية)
-3. [هيكل الملفات](#-هيكل-الملفات)
-4. [متطلبات التشغيل](#-متطلبات-التشغيل)
-5. [التثبيت خطوة بخطوة](#-التثبيت-خطوة-بخطوة)
-6. [شرح الكود بالتفصيل](#-شرح-الكود-بالتفصيل)
+1. [نظرة عامة](#-نظرة-عامة)
+2. [الفكرة الجوهرية](#-الفكرة-الجوهرية)
+3. [البنية المعمارية](#-البنية-المعمارية)
+4. [هيكل المشروع](#-هيكل-المشروع)
+5. [متطلبات التشغيل](#-متطلبات-التشغيل)
+6. [التثبيت](#-التثبيت)
 7. [الاستخدام](#-الاستخدام)
-8. [استراتيجية التداول](#-استراتيجية-التداول)
-9. [إدارة المخاطر](#️-إدارة-المخاطر)
-10. [Backtesting والتقييم](#-backtesting-والتقييم)
-11. [النماذج المدعومة](#-النماذج-المدعومة-gguf)
-12. [الأخطاء الشائعة](#-الأخطاء-الشائعة)
-13. [خارطة الطريق](#️-خارطة-الطريق)
-14. [المساهمة](#-المساهمة)
+8. [شرح الوحدات بالتفصيل](#-شرح-الوحدات-بالتفصيل)
+9. [مسار اتخاذ القرار](#-مسار-اتخاذ-القرار)
+10. [ملف الإعدادات config.yaml](#-ملف-الإعدادات-configyaml)
+11. [لوحة التحكم Dashboard](#-لوحة-التحكم-dashboard)
+12. [واجهة API](#-واجهة-api)
+13. [ملفات البيانات](#-ملفات-البيانات)
+14. [الاختبارات](#-الاختبارات)
+15. [الأخطاء الشائعة](#-الأخطاء-الشائعة)
+16. [خارطة الطريق](#-خارطة-الطريق)
+17. [المساهمة والترخيص](#-المساهمة-والترخيص)
 
 ---
 
-## 🎯 نظرة عامة على المشروع
+## 🎯 نظرة عامة
 
 ### ما هو هذا المشروع؟
 
-هذا المشروع هو منظومة تداول آلية متكاملة تستخدم نماذج اللغة الكبيرة من نوع **GGUF** (تعمل محلياً على جهازك دون الحاجة لإنترنت أو API خارجي) لتحليل بيانات سوق الذهب (XAUUSD) واتخاذ قرارات التداول بشكل شبه آلي عبر منصة **MetaTrader 5**.
+منظومة تداول آلية متكاملة لسوق الذهب (XAUUSD) عبر **MetaTrader 5**، تجمع **سبعة محركات تحليل مستقلة** ثم تدمج إشاراتها في قرار موحد قابل للتفسير:
 
-### الفكرة الجوهرية
-
-```
-بيانات السوق → مؤشرات فنية → نص منظم (Prompt) → LLM يحلل → إشارة تداول → تنفيذ على MT5
-```
-
-بدلاً من استخدام نماذج ML التقليدية (Random Forest، LSTM، إلخ) التي تتطلب تدريباً معقداً، نستخدم قدرة LLM على **فهم السياق واتخاذ القرار** من خلال وصف حالة السوق بلغة طبيعية منظمة، مما يتيح:
-
-- **تفسير القرارات**: النموذج يشرح سبب توصيته
-- **المرونة**: تعديل استراتيجية التداول عبر تعديل الـ Prompt فقط
-- **التكيف**: استيعاب عوامل متعددة في آنٍ واحد
+| المحرك | الوحدة | الوظيفة |
+|--------|--------|---------|
+| **LLM** | `trading_llm.py` | نموذج GGUF محلي يحلل السوق بلغة طبيعية |
+| **ATIE** | `advanced_trading_intelligence.py` | محرك ذكاء كمي متعدد الطبقات (بدون LLM) |
+| **ML** | `ml_predictor.py` | Random Forest + Gradient Boosting + LSTM/CNN/Transformer |
+| **RL** | `ml_rl_agent.py` | تعلم معزز (Q-Learning / PPO / SAC) |
+| **Vision** | `chart_vision_engine.py` | تحليل بصري للشارت (OpenCV + CNN اختياري) |
+| **Quant** | `quant_analysis.py` | إحصاء متقدم، Monte Carlo، VaR، Hurst |
+| **News** | `news_analyzer.py` | تحليل أخبار اقتصادية وسياسية تؤثر على الذهب |
 
 ### المميزات الرئيسية
 
-| الميزة | التفصيل |
-|--------|---------|
-| 🏠 **يعمل محلياً بالكامل** | لا cloud، لا API keys، لا رسوم شهرية |
-| 🔍 **قابل للتفسير** | كل إشارة مع سبب مكتوب |
-| ⚡ **يدعم GPU** | تسريع عبر CUDA (NVIDIA) |
-| 📊 **Backtesting مدمج** | اختبر النموذج على بيانات تاريخية |
-| 🛡️ **إدارة مخاطر صارمة** | حساب حجم الصفقة تلقائياً |
-| 🔧 **قابل للتخصيص** | بدّل النموذج أو المؤشرات بسهولة |
+- **يعمل محلياً بالكامل** — لا cloud، لا API keys للـ LLM
+- **قابل للتفسير** — شجرة قرار عربية، أسباب مكتوبة، شفافية كاملة
+- **تعلم ذاتي** — يتعلم من الصفقات المغلقة والتنبؤات السابقة
+- **لوحة تحكم عربية RTL** — مراقبة حية، تحليل، تداول، backtest
+- **إدارة مخاطر صارمة** — حجم صفقة، خسارة يومية، trailing stop، breakeven
+- **Backtesting متعدد** — LLM، ATIE، ML، Vision بشكل مستقل
+- **أمان** — مصادقة لوحة التحكم، keyring لكلمة مرور MT5
 
 ---
 
-## 🏗️ البنية التقنية
-
-### مخطط المنظومة الكاملة
+## 💡 الفكرة الجوهرية
 
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│                        MT5 Platform                              │
-│                  (مصدر البيانات + منفذ الأوامر)                  │
-└────────────────┬──────────────────────────┬────────────────────┘
-                 │                          │
-         بيانات OHLCV                   تنفيذ أوامر
-         (السعر + الحجم)               (BUY/SELL/CLOSE)
-                 │                          │
-                 ▼                          ▲
-┌────────────────────────┐      ┌──────────────────────┐
-│   Data Extraction Layer │      │   Trade Executor      │
-│  fetch_historical_data  │      │   MT5TradeExecutor    │
-│  (MetaTrader5 Python)   │      │   (order_send)        │
-└──────────┬─────────────┘      └──────────▲────────────┘
-           │                               │
-           ▼                          إشارات منظمة
-┌────────────────────────┐         {signal, SL, TP, lot}
-│  Feature Engineering   │               │
-│  add_technical_        │               │
-│  indicators()          │               │
-│  - EMA 9/21/50/200     │               │
-│  - RSI 14              │               │
-│  - MACD 12/26/9        │               │
-│  - Bollinger Bands     │               │
-│  - ATR 14              │               │
-│  - Volume Ratio        │               │
-│  - Price Action        │               │
-└──────────┬─────────────┘               │
-           │                             │
-     بيانات مُهيأة                       │
-           │                             │
-           ▼                             │
-┌────────────────────────────────────────┴───────────┐
-│              Prompt Engineering Layer               │
-│             convert_to_text_prompt()                │
-│                                                     │
-│  "السعر: 2345.20 | RSI: 68.5 | MACD: صاعد..."     │
-│  "ما هي توصيتك؟ SIGNAL: BUY/SELL/HOLD"            │
-└───────────────────────┬────────────────────────────┘
-                        │
-                   نص منظم
-                        │
-                        ▼
-┌────────────────────────────────────────────────────┐
-│                  GGUF Model Engine                  │
-│               TradingLLM (llama.cpp)                │
-│                                                     │
-│  ┌─────────────┐         ┌──────────────────────┐  │
-│  │  LLM Model  │ ──────► │   Response Parser    │  │
-│  │  (محلي)    │         │  _parse_signal()     │  │
-│  └─────────────┘         └──────────────────────┘  │
-│                                                     │
-│  يدعم: Mistral, Llama2, Phi-2, Qwen, إلخ          │
-└───────────────────────┬────────────────────────────┘
-                        │
-              إشارة خام (نص)
-                        │
-                        ▼
-┌────────────────────────────────────────────────────┐
-│               Risk Management Layer                 │
-│                                                     │
-│  • حساب حجم الصفقة (Position Sizing)               │
-│  • فلترة الإشارات الضعيفة (Confidence < 7)         │
-│  • التحقق من الحدود اليومية للخسارة               │
-│  • حساب SL/TP تلقائياً إذا لم يحددها النموذج      │
-└────────────────────────────────────────────────────┘
+                    ┌─────────────────────────────────────────┐
+                    │           MetaTrader 5 (MT5)            │
+                    │     بيانات OHLCV + تنفيذ الأوامر         │
+                    └──────────────┬──────────────────────────┘
+                                   │
+          ┌────────────────────────┼────────────────────────┐
+          ▼                        ▼                        ▼
+   ┌─────────────┐         ┌─────────────┐         ┌─────────────┐
+   │  مؤشرات     │         │  أخبار RSS  │         │  DXY / GC   │
+   │  فنية       │         │  + تقويم    │         │  بيانات     │
+   │ indicators  │         │  اقتصادي    │         │  خارجية     │
+   └──────┬──────┘         └──────┬──────┘         └──────┬──────┘
+          │                       │                       │
+          └───────────────────────┼───────────────────────┘
+                                  ▼
+                    ┌─────────────────────────────┐
+                    │   7 محركات تحليل مستقلة    │
+                    │ LLM │ ATIE │ ML │ RL │    │
+                    │ Vision │ Quant │ News      │
+                    └──────────────┬──────────────┘
+                                   ▼
+                    ┌─────────────────────────────┐
+                    │      decision_engine.py      │
+                    │  دمج احتمالي + استقرار +    │
+                    │  جودة السوق + معايرة        │
+                    └──────────────┬──────────────┘
+                                   ▼
+                    ┌─────────────────────────────┐
+                    │      risk_manager.py         │
+                    │  فلترة + حجم صفقة + SL/TP   │
+                    └──────────────┬──────────────┘
+                                   ▼
+                    ┌─────────────────────────────┐
+                    │       executor.py            │
+                    │   تنفيذ على MT5 (BUY/SELL)  │
+                    └─────────────────────────────┘
 ```
 
-### طبقات النظام الخمس
-
-| الطبقة | الملف | المسؤولية |
-|--------|-------|-----------|
-| **Data Layer** | `data_fetcher.py` | استخراج البيانات من MT5 |
-| **Feature Layer** | `indicators.py` | حساب المؤشرات الفنية |
-| **LLM Layer** | `trading_llm.py` | تشغيل النموذج وتحليل السوق |
-| **Execution Layer** | `executor.py` | تنفيذ الأوامر على MT5 |
-| **Risk Layer** | `risk_manager.py` | إدارة المخاطر وحجم الصفقات |
+**الفرق عن أنظمة ML التقليدية:** بدلاً من نموذج واحد، يُدمج النظام آراء متعددة بأوزان قابلة للضبط، مع طبقة استقرار تمنع تقلب الإشارة، وطبقة شفافية تشرح كل قرار.
 
 ---
 
-## 📁 هيكل الملفات
+## 🏗️ البنية المعمارية
+
+### طبقات النظام
 
 ```
-llm-trading-system/
+┌──────────────────────────────────────────────────────────────────┐
+│                        طبقة العرض (Presentation)                  │
+│  web_app.py │ dashboard.html │ dashboard.js │ projection_history  │
+└────────────────────────────┬─────────────────────────────────────┘
+                             │
+┌────────────────────────────▼─────────────────────────────────────┐
+│                     طبقة التنسيق (Orchestration)                   │
+│  main.py │ analysis_pipeline.py │ analyze_runner.py │ trading_bot│
+└────────────────────────────┬─────────────────────────────────────┘
+                             │
+┌────────────────────────────▼─────────────────────────────────────┐
+│                      طبقة القرار (Decision)                       │
+│  decision_engine │ signal_fusion │ decision_mediator │ explainable│
+└────────────────────────────┬─────────────────────────────────────┘
+                             │
+┌────────────────────────────▼─────────────────────────────────────┐
+│                    طبقة المحركات (Engines)                         │
+│  trading_llm │ ATIE │ ml_predictor │ chart_vision │ quant │ news  │
+└────────────────────────────┬─────────────────────────────────────┘
+                             │
+┌────────────────────────────▼─────────────────────────────────────┐
+│                      طبقة البيانات (Data)                          │
+│  data_fetcher │ indicators │ mtf_analyzer │ external_data │ feed_cache│
+└────────────────────────────┬─────────────────────────────────────┘
+                             │
+┌────────────────────────────▼─────────────────────────────────────┐
+│                    طبقة التنفيذ والمخاطر                           │
+│  executor │ risk_manager │ notifier │ trade_memory                 │
+└────────────────────────────┬─────────────────────────────────────┘
+                             │
+┌────────────────────────────▼─────────────────────────────────────┐
+│                    طبقة التعلم (Learning)                          │
+│  adaptive_knowledge │ learning_bridge │ projection_tracker │ self_learning│
+└──────────────────────────────────────────────────────────────────┘
+```
+
+### أوضاع التشغيل (main.py)
+
+| الوضع | الأمر | الوصف |
+|-------|-------|-------|
+| `analyze` | `python main.py -m analyze` | تحليل مرة واحدة (CLI) — نفس منطق لوحة التحكم |
+| `dashboard` | `python main.py -m dashboard` | لوحة التحكم الويب (الموصى به) |
+| `backtest` | `python main.py -m backtest` | اختبار خلفي للـ LLM |
+| `demo` | `python main.py -m demo` | تداول تجريبي (dry run) |
+| `live` | `python main.py -m live` | تداول حقيقي (يتطلب تأكيد) |
+| `train-ml` | `python main.py -m train-ml` | تدريب نماذج ML + RL |
+| `train-vision-cnn` | `python main.py -m train-vision-cnn` | تدريب CNN لرؤية الشارت |
+
+---
+
+## 📁 هيكل المشروع
+
+```
+TR/
 │
-├── 📄 README.md                    # هذا الملف
-├── 📄 requirements.txt             # المتطلبات
-├── 📄 config.yaml                  # الإعدادات الرئيسية
-├── 📄 main.py                      # نقطة الدخول الرئيسية
+├── main.py                      # نقطة الدخول — CLI بـ 7 أوضاع
+├── config.yaml                  # الإعدادات (انسخ من config.yaml.example)
+├── config.yaml.example          # قالب الإعدادات الكامل
+├── requirements.txt               # المتطلبات
+├── install.ps1                  # مساعد تثبيت Windows
 │
-├── 📂 src/                         # الكود المصدري
-│   ├── 📄 __init__.py
-│   ├── 📄 data_fetcher.py          # استخراج بيانات MT5
-│   ├── 📄 indicators.py            # المؤشرات الفنية
-│   ├── 📄 prompt_builder.py        # بناء الـ Prompts
-│   ├── 📄 trading_llm.py           # تشغيل نموذج GGUF
-│   ├── 📄 executor.py              # تنفيذ الصفقات
-│   ├── 📄 risk_manager.py          # إدارة المخاطر
-│   └── 📄 backtester.py            # الاختبار الخلفي
+├── src/                         # الكود المصدري (~120 ملف)
+│   │
+│   ├── ── البيانات والمؤشرات ──
+│   ├── data_fetcher.py          # اتصال MT5 وجلب OHLCV
+│   ├── indicators.py            # مؤشرات فنية (EMA, RSI, MACD, BB, ATR...)
+│   ├── mtf_analyzer.py          # تحليل إطارات زمنية متعددة
+│   ├── external_data.py         # DXY وعقود GC من Yahoo/MT5
+│   ├── feed_cache.py            # تخزين مؤقت على القرص
+│   ├── market_snapshot.py       # لقطة سوق موحدة للتحليل
+│   │
+│   ├── ── محرك LLM ──
+│   ├── trading_llm.py           # تشغيل GGUF + تحليل الإشارة
+│   ├── prompt_builder.py        # بناء prompts عربية/إنجليزية
+│   ├── ensemble_engine.py       # تجميع عدة نماذج LLM
+│   │
+│   ├── ── محرك ATIE ──
+│   ├── advanced_trading_intelligence.py  # المحرك الرئيسي (24 قسم)
+│   ├── atie_runner.py           # منسق ATIE (singleton + threading)
+│   ├── atie_decision.py         # دمج ATIE + LLM
+│   ├── atie_calibration.py      # معايرة الثقة
+│   ├── atie_plugins.py          # طبقات إضافية (session gate...)
+│   ├── atie_backtester.py       # backtest لـ ATIE فقط
+│   ├── atie_session.py          # تحليل الجلسات
+│   │
+│   ├── ── محرك ML ──
+│   ├── ml_features.py           # هندسة الميزات + triple barrier labels
+│   ├── ml_trainer.py            # تدريب sklearn + deep + meta + RL
+│   ├── ml_predictor.py          # استدلال ensemble
+│   ├── ml_backtester.py         # backtest ML
+│   ├── ml_scheduler.py          # جدولة إعادة التدريب
+│   ├── ml_rl_agent.py           # تعلم معزز (Q/PPO/SAC)
+│   ├── ml_deep_models.py        # LSTM, CNN, Transformer (PyTorch)
+│   ├── ml_drift.py              # كشف انحراف البيانات (PSI/Z-score)
+│   ├── ml_model_store.py        # champion/challenger deployment
+│   ├── ml_llm_bridge.py         # حقن سياق ML في prompt الـ LLM
+│   │
+│   ├── ── رؤية الشارت ──
+│   ├── chart_vision_engine.py   # المحرك الرئيسي للرؤية
+│   ├── chart_vision_cv.py       # تحليل هندسي OpenCV
+│   ├── chart_vision_mtf.py      # محاذاة MTF بصرية
+│   ├── chart_renderer.py        # رسم شارت للـ CNN
+│   ├── vision_cnn.py            # نموذج CNN
+│   ├── vision_cnn_trainer.py    # تدريب CNN
+│   ├── vision_backtester.py     # backtest الرؤية
+│   ├── vision_calibration.py    # معايرة الثقة البصرية
+│   ├── vision_feedback.py       # تطبيق توصيات backtest
+│   │
+│   ├── ── القرار والدمج ──
+│   ├── decision_engine.py       # دمج احتمالي + MQS + استقرار
+│   ├── signal_fusion.py         # غلاف دمج الإشارات
+│   ├── decision_mediator.py     # وسيط الأوزان المركبة
+│   ├── explainable_decision.py  # شجرة قرار عربية
+│   ├── confidence_calibration.py # معايرة الثقة من السجل
+│   ├── dynamic_levels.py        # SL/TP ديناميكية
+│   │
+│   ├── ── التحليل والتنسيق ──
+│   ├── analysis_pipeline.py     # مسار التحليل الخلفي (للـ dashboard)
+│   ├── analyze_runner.py        # تحليل متزامن (CLI)
+│   ├── trading_bot.py           # حلقة تداول آلية مستمرة
+│   ├── quant_analysis.py        # تحليل كمي (Monte Carlo, VaR...)
+│   ├── market_intelligence.py   # تفسير المؤشرات بلغة عربية
+│   ├── anomaly_detector.py      # كشف شذوذ السوق
+│   │
+│   ├── ── الأخبار والتقويم ──
+│   ├── news_fetcher.py          # جمع RSS من مصادر متعددة
+│   ├── news_analyzer.py         # تحليل أخبار بـ LLM
+│   ├── news_knowledge.py        # قاعدة معرفة الأخبار
+│   ├── economic_calendar.py     # تقويم ForexFactory
+│   │
+│   ├── ── التعلم والذاكرة ──
+│   ├── adaptive_knowledge.py    # معرفة تكيفية ATIE
+│   ├── learning_bridge.py       # جسر التعلم الموحد
+│   ├── self_learning.py         # مراجعة دورية للتنبؤات
+│   ├── trade_memory.py          # ذاكرة الصفقات (SQLite)
+│   ├── projection_tracker.py    # تتبع دقة التوقعات
+│   ├── price_projection.py      # إسقاط 3 شموع مستقبلية
+│   │
+│   ├── ── التنفيذ والمخاطر ──
+│   ├── executor.py              # تنفيذ أوامر MT5
+│   ├── risk_manager.py          # إدارة مخاطر شاملة
+│   ├── backtester.py            # backtest LLM
+│   ├── notifier.py              # Telegram + Email + صوت
+│   │
+│   ├── ── الويب والأمان ──
+│   ├── web_app.py               # Flask dashboard + ~100 API
+│   ├── dashboard_auth.py        # مصادقة الجلسات
+│   ├── credentials.py           # keyring لكلمة مرور MT5
+│   │
+│   └── ── أدوات مساعدة ──
+│       ├── ops_log.py           # سجل العمليات
+│       ├── json_utils.py        # أدوات JSON آمنة
+│       ├── parallel_utils.py    # تنفيذ متوازي
+│       └── io_encoding.py       # UTF-8 على Windows
 │
-├── 📂 models/                      # نماذج GGUF (غير مضمنة في الـ repo)
-│   └── 📄 .gitkeep
+├── templates/                   # قوالب HTML
+│   ├── dashboard.html           # لوحة التحكم الرئيسية (~1600 سطر)
+│   ├── login.html               # صفحة تسجيل الدخول
+│   └── projection_history.html  # سجل التوقعات
 │
-├── 📂 data/                        # البيانات المستخرجة
-│   ├── 📂 raw/                     # البيانات الخام من MT5
-│   ├── 📂 processed/               # البيانات بعد المعالجة
-│   └── 📂 backtest_results/        # نتائج الاختبار الخلفي
+├── static/
+│   ├── css/dashboard.css        # ثيم داكن glass-morphism RTL
+│   └── js/
+│       ├── dashboard.js         # منطق التطبيق (~7000 سطر)
+│       └── projection_history.js
 │
-├── 📂 logs/                        # سجلات التشغيل
-│   ├── 📄 trading.log              # سجل الصفقات
-│   └── 📄 errors.log               # سجل الأخطاء
-│
-├── 📂 tests/                       # اختبارات الوحدة
-│   ├── 📄 test_indicators.py
-│   ├── 📄 test_llm.py
-│   └── 📄 test_executor.py
-│
-└── 📂 notebooks/                   # Jupyter notebooks للتحليل
-    ├── 📄 01_data_exploration.ipynb
-    ├── 📄 02_backtesting_analysis.ipynb
-    └── 📄 03_model_comparison.ipynb
+├── tests/                       # 31 ملف اختبار
+├── data/                        # بيانات وقت التشغيل
+├── models/                      # نماذج GGUF (غير مضمنة)
+├── logs/                        # سجلات التشغيل
+└── backups/                     # نسخ احتياطية تلقائية
 ```
 
 ---
 
 ## 💻 متطلبات التشغيل
 
-### متطلبات الجهاز
+### الجهاز
 
 | المكون | الحد الأدنى | الموصى به |
 |--------|-------------|-----------|
-| **CPU** | 4 cores | 8+ cores (Intel i7 / AMD Ryzen 7) |
+| **CPU** | 4 أنوية | 8+ (i7 / Ryzen 7) |
 | **RAM** | 16 GB | 32 GB |
-| **Storage** | 50 GB SSD | 100 GB NVMe SSD |
-| **GPU** | اختياري | NVIDIA 8GB+ VRAM (RTX 3070 فأعلى) |
-| **OS** | Windows 10/11 | Windows 11 (64-bit) |
-| **Internet** | للإعداد فقط | غير مطلوب بعد التثبيت |
+| **Storage** | 50 GB SSD | 100 GB NVMe |
+| **GPU** | اختياري | NVIDIA 8GB+ VRAM |
+| **OS** | Windows 10/11 64-bit | Windows 11 |
+| **Internet** | للإعداد والأخبار | MT5 + Yahoo للبيانات الخارجية |
 
-> **لماذا Windows؟** MetaTrader 5 يعمل أصلاً على Windows. على Linux/Mac يمكن استخدام Wine لكن غير موصى به للتداول الحي.
-
-### متطلبات البرمجيات
+### البرمجيات
 
 ```
-Python          3.10 أو أحدث
-MetaTrader 5    Build 3815 أو أحدث
-CUDA Toolkit    11.8+ (اختياري، للـ GPU)
-Git             2.40+
+Python 3.11 أو 3.12 (موصى به)
+MetaTrader 5 Build 3815+
+CUDA Toolkit 11.8+ (اختياري — GPU)
+Git 2.40+
 ```
+
+> **لماذا Windows؟** MetaTrader 5 يعمل أصلاً على Windows. Linux/Mac ممكن عبر Wine لكن غير موصى به للتداول الحي.
 
 ---
 
-## 🚀 التثبيت خطوة بخطوة
+## 🚀 التثبيت
 
-### الخطوة 1: تثبيت Python
+### 1. استنساخ المشروع
 
 ```bash
-# تحقق من الإصدار
-python --version  # يجب أن يكون 3.10+
-
-# إذا لم يكن مثبتاً، حمّله من:
-# https://www.python.org/downloads/
+git clone <repo-url> TR
+cd TR
 ```
 
-### الخطوة 2: استنساخ المشروع
+### 2. بيئة افتراضية
 
 ```bash
-git clone https://github.com/yourusername/llm-trading-system.git
-cd llm-trading-system
-```
-
-### الخطوة 3: إنشاء البيئة الافتراضية
-
-```bash
-# إنشاء البيئة
 python -m venv venv
-
-# تفعيلها (Windows)
-venv\Scripts\activate
-
-# تفعيلها (Linux/Mac)
-source venv/bin/activate
+venv\Scripts\activate        # Windows
+# source venv/bin/activate   # Linux/Mac
 ```
 
-### الخطوة 4: تثبيت المتطلبات
+### 3. تثبيت المتطلبات
 
 ```bash
-# تثبيت عادي (CPU فقط)
+# Windows — إذا فشل llama-cpp-python بسبب مسار طويل:
+.\install.ps1
+
+# أو يدوياً:
+pip install llama-cpp-python --no-cache-dir
 pip install -r requirements.txt
 
-# تثبيت مع دعم GPU (NVIDIA CUDA)
-CMAKE_ARGS="-DLLAMA_CUBLAS=on" pip install llama-cpp-python --force-reinstall --no-cache-dir
+# GPU (NVIDIA CUDA):
+$env:CMAKE_ARGS="-DLLAMA_CUBLAS=on"
+pip install llama-cpp-python --force-reinstall --no-cache-dir
 ```
 
-**محتوى `requirements.txt`:**
-
-```txt
-# MT5 Integration
-MetaTrader5>=5.0.45
-
-# Data Processing
-pandas>=2.0.0
-numpy>=1.24.0
-scipy>=1.11.0
-
-# LLM Engine
-llama-cpp-python>=0.2.0
-
-# Technical Analysis
-ta>=0.11.0
-pandas-ta>=0.3.14
-
-# Visualization & Reporting
-matplotlib>=3.7.0
-plotly>=5.15.0
-seaborn>=0.12.0
-
-# Utilities
-python-dotenv>=1.0.0
-pyyaml>=6.0
-loguru>=0.7.0
-tqdm>=4.65.0
-rich>=13.0.0
-
-# Testing
-pytest>=7.4.0
-pytest-asyncio>=0.21.0
-```
-
-### الخطوة 5: تحميل نموذج GGUF
+### 4. PyTorch (اختياري — للـ ML العميق و CNN)
 
 ```bash
-# إنشاء مجلد النماذج
+pip install torch
+```
+
+### 5. تحميل نموذج GGUF
+
+```bash
 mkdir models
-
-# تحميل Mistral 7B (موصى به للمبتدئين - حجم ~4GB)
-# من: https://huggingface.co/TheBloke/Mistral-7B-Instruct-v0.2-GGUF
-# اختر: mistral-7b-instruct-v0.2.Q4_K_M.gguf
-
-# أو عبر huggingface-hub
+# حمّل من HuggingFace — مثال Mistral 7B Q4_K_M (~4GB):
 pip install huggingface-hub
 python -c "
 from huggingface_hub import hf_hub_download
@@ -332,811 +381,880 @@ hf_hub_download(
 "
 ```
 
-### الخطوة 6: إعداد ملف الإعدادات
-
-أنشئ ملف `config.yaml`:
-
-```yaml
-# إعدادات المنظومة
-trading:
-  symbol: "XAUUSD"           # رمز الذهب
-  timeframe: "H1"            # الإطار الزمني
-  risk_percent: 0.5          # نسبة المخاطرة لكل صفقة
-  min_confidence: 7          # الحد الأدنى لثقة النموذج (1-10)
-  max_daily_loss: 3.0        # أقصى خسارة يومية %
-  max_open_positions: 3      # أقصى عدد صفقات متزامنة
-  check_interval: 3600       # الفاصل الزمني بالثواني (3600 = ساعة)
-
-model:
-  path: "./models/mistral-7b-instruct-v0.2.Q4_K_M.gguf"
-  n_gpu_layers: 0            # عدد الطبقات على GPU (0 = CPU فقط)
-  n_ctx: 4096                # حجم السياق
-  temperature: 0.1           # درجة الإبداع (낮을수록 = أكثر حتمية)
-  max_tokens: 300            # أقصى طول للرد
-
-mt5:
-  login: 0                   # رقم حسابك (يمكن تركه 0 للحساب الحالي)
-  server: ""                 # اسم الخادم (يمكن تركه فارغاً)
-  magic_number: 98765        # رقم سحري مميز للنظام
-
-backtesting:
-  initial_capital: 1000.0    # رأس المال الابتدائي للاختبار
-  bars_history: 5000         # عدد الشمعات للاختبار
-  future_bars: 10            # الشمعات المستقبلية لحساب النتيجة
-  profit_threshold: 0.002    # الحد الأدنى للحركة (0.2%)
-```
-
-### الخطوة 7: التحقق من الإعداد
+### 6. الإعدادات
 
 ```bash
-python -c "
-import MetaTrader5 as mt5
-import llama_cpp
-print('✅ MetaTrader5:', mt5.__version__)
-print('✅ llama-cpp-python: جاهز')
-print('✅ الإعداد مكتمل')
-"
+copy config.yaml.example config.yaml
+# عدّل config.yaml — خاصة model.path و mt5.server
 ```
 
----
+### 7. التحقق
 
-## 📖 شرح الكود بالتفصيل
-
-### 1️⃣ `data_fetcher.py` — طبقة استخراج البيانات
-
-**الوظيفة:** الاتصال بـ MT5 وجلب بيانات OHLCV التاريخية والحية.
-
-```python
-def fetch_historical_data(symbol, timeframe, bars):
-```
-
-**المعاملات:**
-| المعامل | النوع | الوصف | مثال |
-|---------|-------|-------|------|
-| `symbol` | `str` | رمز الأصل المالي | `"XAUUSD"` |
-| `timeframe` | `int` | الإطار الزمني (ثوابت MT5) | `mt5.TIMEFRAME_H1` |
-| `bars` | `int` | عدد الشمعات المطلوبة | `10000` |
-
-**الإطارات الزمنية المدعومة:**
-
-```python
-mt5.TIMEFRAME_M1   # دقيقة واحدة
-mt5.TIMEFRAME_M5   # 5 دقائق
-mt5.TIMEFRAME_M15  # 15 دقيقة
-mt5.TIMEFRAME_M30  # 30 دقيقة
-mt5.TIMEFRAME_H1   # ساعة (الموصى به)
-mt5.TIMEFRAME_H4   # 4 ساعات
-mt5.TIMEFRAME_D1   # يوم
-mt5.TIMEFRAME_W1   # أسبوع
-```
-
-**البيانات المُعادة:**
-
-```
-DataFrame يحتوي على:
-┌──────────────────┬────────────────────────────────┐
-│ العمود           │ الوصف                          │
-├──────────────────┼────────────────────────────────┤
-│ time (index)     │ الطابع الزمني للشمعة           │
-│ open             │ سعر الافتتاح                   │
-│ high             │ أعلى سعر                       │
-│ low              │ أدنى سعر                       │
-│ close            │ سعر الإغلاق                    │
-│ tick_volume      │ حجم التداول (بالـ ticks)       │
-│ spread           │ الفارق بين الشراء والبيع       │
-│ real_volume      │ الحجم الفعلي (إذا متاح)        │
-└──────────────────┴────────────────────────────────┘
-```
-
----
-
-### 2️⃣ `indicators.py` — محرك المؤشرات الفنية
-
-**الوظيفة:** حساب جميع المؤشرات الفنية التي ستُغذّي النموذج.
-
-#### المؤشرات المحسوبة وأهميتها:
-
-**أ) المتوسطات المتحركة (Moving Averages)**
-```python
-df['EMA_9']   # متوسط أسي قصير المدى — يكشف الاتجاه اللحظي
-df['EMA_21']  # متوسط أسي متوسط المدى — يحدد الاتجاه قصير المدى
-df['EMA_50']  # متوسط أسي طويل المدى — يحدد الاتجاه متوسط المدى
-df['SMA_200'] # متوسط بسيط 200 — "خط الاتجاه الكبير" ومرجع السوق
-```
-
-**ب) مؤشر RSI (Relative Strength Index)**
-```python
-df['RSI']     # قياس زخم السعر (0-100)
-              # > 70  = ذروة الشراء (overbought) → احتمال هبوط
-              # < 30  = ذروة البيع (oversold)   → احتمال صعود
-              # 50    = خط المنتصف (محايد)
-```
-
-**ج) مؤشر MACD**
-```python
-df['MACD']         # الفرق بين EMA12 و EMA26
-df['MACD_Signal']  # EMA9 من قيم MACD
-df['MACD_Hist']    # MACD - Signal (الهيستوغرام)
-
-# الإشارات:
-# MACD يقطع Signal من أسفل → BUY
-# MACD يقطع Signal من أعلى → SELL
-# الهيستوغرام يتحول موجب   → زخم صاعد
-```
-
-**د) Bollinger Bands**
-```python
-df['BB_Upper']  # الحد العلوي (SMA20 + 2σ)
-df['BB_Lower']  # الحد السفلي (SMA20 - 2σ)
-df['BB_Width']  # عرض النطاق — يقيس التذبذب
-df['BB_Pos']    # موقع السعر داخل النطاق (0%=أسفل، 100%=أعلى)
-```
-
-**هـ) ATR (Average True Range)**
-```python
-df['ATR']       # متوسط المدى الحقيقي (14 فترة)
-                # يُستخدم لـ:
-                # - ضبط وقف الخسارة (SL = ATR × 1.5)
-                # - تحديد حجم الصفقة
-                # - تقييم مستوى التذبذب
-```
-
-**و) مؤشرات Price Action**
-```python
-df['Body_Size']    # حجم جسم الشمعة / ATR
-df['Upper_Shadow'] # الظل العلوي / ATR (يكشف رفض الأسعار العليا)
-df['Lower_Shadow'] # الظل السفلي / ATR (يكشف رفض الأسعار الدنيا)
-```
-
-**ز) مؤشر الاتجاه**
-```python
-df['Trend']    #  1 = EMA9 > EMA21 (اتجاه صاعد)
-               # -1 = EMA9 < EMA21 (اتجاه هابط)
-               #  0 = تقاطع (محايد)
-```
-
----
-
-### 3️⃣ `prompt_builder.py` — مهندس الـ Prompts
-
-**الوظيفة:** تحويل البيانات الرقمية إلى نص منظم يفهمه النموذج.
-
-هذا هو **قلب الابتكار** في هذا المشروع. بدلاً من تمرير أرقام خام لنموذج ML، نصف حالة السوق بلغة يفهمها النموذج:
-
-```
-❌ الطريقة التقليدية:
-Input: [2345.20, 2348.10, 2340.50, 2346.80, 68.5, -0.002, ...]
-Output: 0.73 (احتمال الصعود)
-
-✅ طريقتنا (LLM):
-Input: "السعر 2345.20، RSI في منطقة ذروة شراء عند 68.5،
-        MACD يظهر تباطؤ في الزخم الصاعد، الشمعة كبيرة الجسم
-        مع ظل علوي طويل يدل على مقاومة..."
-Output: "SIGNAL: SELL | CONFIDENCE: 8 | SL: 2355.00 | TP: 2320.00
-         REASON: ذروة الشراء + مقاومة + ضعف الزخم تشير لتصحيح"
-```
-
-**بنية الـ Prompt:**
-
-```
-┌─────────────────────────────────────────┐
-│           System Instructions            │
-│    "أنت محلل تداول خبير في الذهب..."   │
-├─────────────────────────────────────────┤
-│              Market Context              │
-│    السعر الحالي + OHLC + الحجم          │
-├─────────────────────────────────────────┤
-│           Technical Analysis             │
-│    RSI + MACD + EMA + Bollinger + ATR   │
-├─────────────────────────────────────────┤
-│            Price Action                  │
-│    شكل الشمعة + الاتجاه العام           │
-├─────────────────────────────────────────┤
-│           Output Instructions            │
-│    "أجب بالتنسيق: SIGNAL: BUY/SELL..." │
-└─────────────────────────────────────────┘
-```
-
----
-
-### 4️⃣ `trading_llm.py` — محرك النموذج
-
-**الوظيفة:** تحميل نموذج GGUF وتشغيله لتحليل حالة السوق.
-
-**معاملات الإنشاء (Constructor):**
-```python
-TradingLLM(
-    model_path="./models/mistral-7b.gguf",
-    n_gpu_layers=0    # 0 = CPU، 20-35 = جزئي GPU، -1 = كل GPU
-)
-```
-
-**معاملات التوليد:**
-```python
-self.llm(
-    prompt,
-    max_tokens=300,   # طول الرد
-    temperature=0.1,  # 0.0 = حتمي تماماً، 1.0 = إبداعي
-    top_p=0.9,        # تنوع التوكنات
-    stop=["==="]      # متى يتوقف
-)
-```
-
-> **لماذا temperature=0.1 في التداول؟**
-> في التداول نريد قرارات **حتمية وقابلة للتكرار**، ليس إبداعية.
-> Temperature منخفض = النموذج يختار دائماً الكلمة الأكثر احتمالاً.
-
-**عملية تحليل الإشارة:**
-
-```
-نص الـ Prompt
-      │
-      ▼
-┌─────────────┐
-│  LLM Engine │  ← يعالج النص (1-30 ثانية حسب الجهاز)
-└──────┬──────┘
-       │
-       ▼
-   نص الرد الخام:
-   "SIGNAL: BUY
-    CONFIDENCE: 8
-    STOP_LOSS: 2330.50
-    TAKE_PROFIT: 2380.00
-    REASON: RSI في منطقة محايدة..."
-       │
-       ▼
-┌──────────────┐
-│ _parse_signal│  ← استخراج القيم بـ Regex
-└──────┬───────┘
-       │
-       ▼
-   dict منظم:
-   {
-     'signal': 'BUY',
-     'confidence': 8,
-     'stop_loss': 2330.50,
-     'take_profit': 2380.00,
-     'reason': 'RSI محايد...'
-   }
-```
-
----
-
-### 5️⃣ `executor.py` — منفذ الصفقات
-
-**الوظيفة:** تحويل الإشارة المنظمة إلى أمر تداول حقيقي على MT5.
-
-**سير التنفيذ:**
-
-```
-إشارة من النموذج
-        │
-        ▼
-فلترة: هل confidence >= 7؟
-        │
-    نعم │         لا → تجاهل
-        ▼
-فلترة: هل هناك خسارة يومية تجاوزت الحد؟
-        │
-    لا  │         نعم → إيقاف
-        ▼
-حساب حجم الصفقة (Position Sizing)
-        │
-        ▼
-التحقق من صحة الأمر (order_check)
-        │
-        ▼
-إرسال الأمر (order_send)
-        │
-        ▼
-تسجيل النتيجة في السجل
-```
-
-**معادلة حجم الصفقة (Position Sizing Formula):**
-
-```
-المبلغ المعرض للخطر = رأس المال × نسبة المخاطرة%
-
-نقاط وقف الخسارة = |سعر الدخول - سعر وقف الخسارة| / حجم النقطة
-
-حجم الصفقة (Lots) = المبلغ المعرض للخطر / (نقاط SL × قيمة النقطة)
-```
-
-**مثال عددي:**
-```
-رأس المال: $1,000
-نسبة المخاطرة: 1%
-المبلغ المعرض: $10
-
-سعر الدخول: 2350.00
-وقف الخسارة: 2340.00
-نقاط SL: 1000 نقطة
-
-قيمة النقطة لـ 0.01 lot (XAUUSD): $0.01
-
-حجم الصفقة = 10 / (1000 × 0.01) = 1.0 lot
-```
-
-> ⚠️ **تنبيه:** قيمة النقطة تختلف حسب الوسيط والرافعة المالية.
-
----
-
-### 6️⃣ `backtester.py` — نظام الاختبار الخلفي
-
-**الوظيفة:** تقييم أداء النموذج على بيانات تاريخية قبل أي تداول حقيقي.
-
-**مقاييس الأداء المحسوبة:**
-
-| المقياس | الوصف | القيمة المقبولة |
-|---------|-------|----------------|
-| **Win Rate** | نسبة الصفقات الرابحة | > 50% |
-| **Max Drawdown** | أقصى تراجع في رأس المال | < 20% |
-| **Profit Factor** | إجمالي الأرباح / إجمالي الخسائر | > 1.5 |
-| **Sharpe Ratio** | العائد مقارنة بالمخاطرة | > 1.0 |
-| **Avg Win/Loss** | متوسط الربح / متوسط الخسارة | > 1.5 |
-| **Total Return** | العائد الإجمالي | يعتمد على الفترة |
-
-**مخطط الاختبار الخلفي:**
-
-```
-بيانات تاريخية (5000 شمعة)
-          │
-     ─────┴─────
-     │          │
-  Train (80%) Test (20%)    ← لا تستخدم بيانات المستقبل في التدريب!
-     │
-     ▼
-للشمعة i (من 50 إلى N-10):
-     │
-     ├── بناء Prompt من بيانات i
-     ├── الحصول على إشارة من النموذج
-     ├── محاكاة الصفقة (هل ضربنا TP أو SL أولاً؟)
-     ├── تحديث رأس المال
-     └── تسجيل الصفقة
-          │
-          ▼
-توليد التقرير النهائي + منحنى الأداء
+```bash
+python -c "import MetaTrader5 as mt5; print('MT5:', mt5.__version__)"
+pytest tests/ -q --tb=no
 ```
 
 ---
 
 ## 🎮 الاستخدام
 
-### الاستخدام الأساسي
+### البدء السريع (الموصى به)
 
 ```bash
-# تشغيل الاختبار الخلفي
-python main.py --mode backtest
+# 1. شغّل MT5 وسجّل دخولك
+# 2. شغّل لوحة التحكم
+python main.py --mode dashboard
 
-# تشغيل التداول على Demo
-python main.py --mode demo
-
-# تشغيل التداول الحي (بعد اجتياز Demo)
-python main.py --mode live
-
-# تشغيل تحليل مرة واحدة (بدون تداول)
-python main.py --mode analyze
+# افتح المتصفح: http://127.0.0.1:8080
+# سجّل دخول (كلمة المرور تُنشأ تلقائياً عند أول تشغيل)
+# اضغط «اتصال MT5» ثم «تحليل فوري»
 ```
 
-### الاستخدام المتقدم
+### أوامر CLI
 
 ```bash
-# تحديد رمز مختلف
-python main.py --mode backtest --symbol EURUSD
+# تحليل مرة واحدة (بدون واجهة)
+python main.py -m analyze
 
-# تغيير النموذج
-python main.py --mode demo --model ./models/llama2-13b.gguf
+# اختبار خلفي LLM
+python main.py -m backtest --bars 5000 --capital 1000
 
-# تغيير نسبة المخاطرة
-python main.py --mode live --risk 0.5
+# تداول تجريبي (لا يرسل أوامر حقيقية)
+python main.py -m demo
 
-# تشغيل مع GPU
-python main.py --mode live --gpu-layers 20
+# تداول حقيقي (يتطلب تأكيد)
+python main.py -m live
+
+# تدريب ML + RL
+python main.py -m train-ml --bars 5000
+
+# تدريب CNN للرؤية البصرية
+python main.py -m train-vision-cnn
+
+# خيارات إضافية
+python main.py -m analyze -s XAUUSD --gpu-layers 20
+python main.py -m backtest --risk 0.5 --model ./models/other.gguf
+python main.py -m dashboard --port 9090 --host 0.0.0.0
 ```
 
-### مثال كامل في Python
-
-```python
-from src.data_fetcher import fetch_historical_data, initialize_mt5
-from src.indicators import add_technical_indicators
-from src.trading_llm import TradingLLM
-from src.executor import MT5TradeExecutor
-from src.backtester import LLMBacktester
-import MetaTrader5 as mt5
-
-# 1) الاتصال بـ MT5
-initialize_mt5()
-
-# 2) جلب البيانات
-df = fetch_historical_data("XAUUSD", mt5.TIMEFRAME_H1, bars=5000)
-df = add_technical_indicators(df)
-
-# 3) تهيئة النموذج
-model = TradingLLM("./models/mistral-7b-instruct.Q4_K_M.gguf")
-
-# 4) اختبار خلفي
-backtester = LLMBacktester(model, initial_capital=1000, risk_per_trade=1.0)
-results = backtester.run(df)
-
-# 5) إذا النتائج مقبولة، ابدأ التداول
-if float(results['نسبة الربح %'].strip('%')) > 50:
-    executor = MT5TradeExecutor("XAUUSD")
-    
-    # تحليل الوضع الحالي
-    latest = df.iloc[-2]
-    from src.prompt_builder import convert_to_text_prompt
-    prompt = convert_to_text_prompt(latest, df)
-    signal = model.analyze_market(prompt)
-    
-    print(f"الإشارة: {signal['signal']} (ثقة: {signal['confidence']}/10)")
-    print(f"السبب: {signal['reason']}")
-    
-    # تنفيذ الصفقة (على Demo أولاً!)
-    executor.execute_signal(signal, risk_percent=0.5)
-```
-
----
-
-## 📈 استراتيجية التداول
-
-### منطق اتخاذ القرار
-
-النموذج يتخذ قرار التداول بناءً على **تقاطع المؤشرات**:
-
-```
-إشارة BUY تحتاج:
-✅ RSI < 50 (ليس في ذروة شراء)
-✅ MACD Histogram يتحول إيجابياً (زخم صاعد)
-✅ السعر فوق EMA_21 (اتجاه صاعد قصير المدى)
-✅ BB_Pos < 0.8 (ليس في أعلى النطاق)
-
-إشارة SELL تحتاج:
-✅ RSI > 50 (ليس في ذروة بيع)
-✅ MACD Histogram يتحول سلبياً (زخم هابط)
-✅ السعر تحت EMA_21 (اتجاه هابط قصير المدى)
-✅ BB_Pos > 0.2 (ليس في أسفل النطاق)
-
-HOLD إذا:
-⏸️ الإشارات متضاربة
-⏸️ ATR منخفض جداً (السوق هادئ، لا تذبذب)
-⏸️ Confidence < 7
-```
-
-### إعداد حد وقف الخسارة وجني الأرباح
-
-```python
-# الحساب الافتراضي إذا لم يحددهما النموذج:
-
-# للـ BUY:
-SL = سعر الدخول - (ATR × 1.5)    # وقف الخسارة تحت الدخول
-TP = سعر الدخول + (ATR × 3.0)    # جني الأرباح = 2:1 risk:reward
-
-# للـ SELL:
-SL = سعر الدخول + (ATR × 1.5)
-TP = سعر الدخول - (ATR × 3.0)
-```
-
----
-
-## 🛡️ إدارة المخاطر
-
-### القواعد الصارمة (لا يمكن تجاوزها)
-
-```python
-RISK_RULES = {
-    # لا تخاطر بأكثر من هذه النسبة لكل صفقة
-    'max_risk_per_trade': 2.0,  # %
-    
-    # إذا خسرت هذه النسبة في يوم واحد، أوقف التداول
-    'max_daily_loss': 5.0,      # %
-    
-    # أقصى تراجع في رأس المال قبل الإيقاف الكامل
-    'max_total_drawdown': 20.0, # %
-    
-    # أقصى عدد صفقات في نفس الوقت
-    'max_concurrent_trades': 3,
-    
-    # لا تنفذ إذا كانت ثقة النموذج أقل من هذا
-    'min_model_confidence': 7   # من 10
-}
-```
-
-### مخطط مستويات المخاطرة
-
-```
-رأس المال $1,000
-     │
-     ├── مخاطرة موصى بها للمبتدئين: 0.5% = $5 لكل صفقة
-     │   └── تحتاج 200 خسارة متتالية لخسارة كل شيء
-     │
-     ├── مخاطرة معتدلة: 1% = $10 لكل صفقة
-     │   └── تحتاج 100 خسارة متتالية لخسارة كل شيء
-     │
-     └── مخاطرة عالية: 2% = $20 لكل صفقة (الحد الأقصى الموصى به)
-         └── تحتاج 50 خسارة متتالية لخسارة كل شيء
-```
-
-### مراحل التشغيل الآمنة
+### مراحل التشغيل الآمن
 
 ```
 المرحلة 1: Backtesting (أسبوع 1-2)
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-• اختبار على 12 شهر من البيانات التاريخية
-• معايير القبول: Win Rate > 50%، Drawdown < 20%
-• إذا فشلت: عدّل الـ prompts أو المؤشرات
+  ├── LLM backtest: python main.py -m backtest
+  ├── ATIE backtest: من لوحة التحكم → تبويب Backtests
+  ├── ML backtest: من لوحة التحكم → تبويب ML Engine
+  └── معايير القبول: Win Rate > 50%, Drawdown < 20%
 
-المرحلة 2: Demo Trading (الشهر 2)
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-• تداول حي على حساب Demo لمدة 30 يوم كاملة
-• سجّل كل صفقة ونتيجتها
-• معايير القبول: Win Rate > 45%، لا أيام بخسارة > 5%
+المرحلة 2: Demo (شهر)
+  ├── python main.py -m demo
+  ├── راقب 30 يوماً كاملة
+  └── سجّل كل صفقة في تبويب Memory
 
-المرحلة 3: Live (micro) (الشهر 3)
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-• ابدأ بأقل مبلغ ممكن ($100-$500)
-• مخاطرة 0.5% فقط
-• راقب أسبوعياً
+المرحلة 3: Live micro (شهر)
+  ├── $100-$500 فقط
+  ├── risk_percent: 0.5%
+  └── راقب أسبوعياً
 
-المرحلة 4: Scale Up (الشهر 4+)
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-• زيادة رأس المال تدريجياً فقط عند الربح المتواصل
-• لا تزيد المخاطرة أبداً فوق 2%
+المرحلة 4: Scale Up
+  └── زيادة تدريجية فقط عند ربح متواصل
 ```
 
 ---
 
-## 📊 Backtesting والتقييم
+## 📖 شرح الوحدات بالتفصيل
 
-### تشغيل الاختبار الخلفي
+### 1. طبقة البيانات
 
-```bash
-python main.py --mode backtest --bars 10000 --capital 1000
+#### `data_fetcher.py` — استخراج بيانات MT5
+
+الاتصال بـ MetaTrader 5 وجلب بيانات OHLCV. Thread-safe عبر `_mt5_api_lock`.
+
+```python
+initialize_mt5(login, password, server)  # الاتصال
+df = fetch_historical_data("XAUUSD", "H1", bars=5000)  # جلب الشموع
+tick = fetch_live_tick("XAUUSD")          # السعر الحي
+validate_data_quality(df, min_bars=50)    # فحص الجودة
+shutdown_mt5()                            # إغلاق الاتصال
 ```
 
-### تفسير النتائج
+**الإطارات الزمنية:** M1, M5, M15, M30, H1, H4, D1, W1
 
-```
-📊 تقرير الأداء
-══════════════════════════════════════════════
-إجمالي الصفقات:        245
-صفقات رابحة:           132
-نسبة الربح:            53.9%  ← يجب > 50%
-رأس المال الابتدائي:    $1,000.00
-رأس المال النهائي:      $1,287.45
-العائد الكلي:          28.7%  ← على فترة الاختبار
-أقصى تراجع:           14.2%  ← يجب < 20%
-معدل الثقة:            7.8/10
-══════════════════════════════════════════════
+**أعمدة DataFrame:** `time` (index), `open`, `high`, `low`, `close`, `tick_volume`, `spread`, `real_volume`
+
+#### `indicators.py` — المؤشرات الفنية
+
+```python
+df = add_technical_indicators(df)       # EMA 9/21/50, SMA 200, RSI, MACD, BB, ATR, Stoch, ADX, CCI, MFI, OBV
+df = enrich_advanced_indicators(df)     # VWAP, Ichimoku
+condition = get_market_condition(df)    # trending_up/down, ranging, volatile
+session = get_market_session()          # london, new_york, asia, overlap
 ```
 
-**جدول تقييم النتائج:**
+**المؤشرات المحسوبة:**
 
-| المقياس | ممتاز | جيد | مقبول | فاشل |
-|---------|-------|-----|-------|------|
-| Win Rate | > 60% | 55-60% | 50-55% | < 50% |
-| Max Drawdown | < 10% | 10-15% | 15-20% | > 20% |
-| Profit Factor | > 2.0 | 1.5-2.0 | 1.2-1.5 | < 1.2 |
-| Avg Confidence | > 8 | 7-8 | 6-7 | < 6 |
+| المؤشر | العمود | الاستخدام |
+|--------|--------|-----------|
+| EMA 9/21/50 | `EMA_9`, `EMA_21`, `EMA_50` | اتجاه قصير/متوسط/طويل |
+| SMA 200 | `SMA_200` | خط الاتجاه الكبير |
+| RSI 14 | `RSI` | زخم (>70 ذروة شراء، <30 ذروة بيع) |
+| MACD | `MACD`, `MACD_Signal`, `MACD_Hist` | زخم واتجاه |
+| Bollinger | `BB_Upper`, `BB_Lower`, `BB_Width`, `BB_Pos` | تذبذب وموقع السعر |
+| ATR 14 | `ATR` | تذبذب — أساس SL/TP وحجم الصفقة |
+| Stochastic | `Stoch_K`, `Stoch_D` | ذروة شراء/بيع |
+| ADX | `ADX` | قوة الاتجاه |
+| Price Action | `Body_Size`, `Upper_Shadow`, `Lower_Shadow` | شكل الشمعة |
+
+#### `mtf_analyzer.py` — تحليل إطارات متعددة
+
+```python
+mtf = MTFAnalyzer("XAUUSD").analyze_all_timeframes(bars=200)
+# الناتج: { timeframes: {H4: {...}, H1: {...}, M15: {...}, M5: {...}},
+#           confluence_score: 75, recommended_action: "BUY" }
+```
+
+يحلل H4, H1, M15, M5 بالتوازي ويحسب نسبة التوافق (confluence).
+
+#### `external_data.py` — بيانات خارجية
+
+- **DXY** (مؤشر الدولار): من MT5 أو Yahoo `DX-Y.NYB`
+- **GC Spread** (عقود الذهب الآجلة vs السبوت): من Yahoo `GC=F`
+- تُحقن في ميزات ML وprompt الـ LLM
 
 ---
 
-## 🤖 النماذج المدعومة (GGUF)
+### 2. محرك LLM
 
-### مقارنة النماذج الموصى بها
+#### `trading_llm.py` — تشغيل نموذج GGUF
 
-| النموذج | الحجم | RAM المطلوب | الدقة | السرعة | الاستخدام |
-|---------|-------|-------------|-------|--------|-----------|
-| **Mistral-7B-Instruct Q4_K_M** | 4.1 GB | 8 GB | ⭐⭐⭐⭐ | ⭐⭐⭐⭐ | **الأفضل للمبتدئين** |
-| **Phi-2 Q4_K_M** | 1.7 GB | 4 GB | ⭐⭐⭐ | ⭐⭐⭐⭐⭐ | أجهزة ضعيفة |
-| **LLaMA2-13B-Chat Q4_K_M** | 7.9 GB | 16 GB | ⭐⭐⭐⭐⭐ | ⭐⭐⭐ | دقة عالية |
-| **Mixtral-8x7B Q2_K** | 15 GB | 32 GB | ⭐⭐⭐⭐⭐ | ⭐⭐ | أجهزة قوية |
-| **Qwen2-7B Q4_K_M** | 4.4 GB | 8 GB | ⭐⭐⭐⭐ | ⭐⭐⭐⭐ | بديل جيد |
-
-### من أين تحمّل النماذج؟
-
-```
-الموقع الرئيسي: https://huggingface.co/TheBloke
-البحث عن: [اسم النموذج] GGUF
-
-أو مباشرة:
-• Mistral: https://huggingface.co/TheBloke/Mistral-7B-Instruct-v0.2-GGUF
-• LLaMA2:  https://huggingface.co/TheBloke/Llama-2-13B-chat-GGUF
-• Phi-2:   https://huggingface.co/TheBloke/phi-2-GGUF
+```python
+llm = TradingLLM(
+    model_path="./models/mistral-7b-instruct-v0.2.Q4_K_M.gguf",
+    n_gpu_layers=0,      # 0=CPU, 20-35=جزئي GPU, -1=كل GPU
+    n_ctx=4096,
+    temperature=0.1,     # منخفض = قرارات حتمية
+    max_tokens=300,
+)
+signal = llm.analyze_market(prompt, entry_price=2345.20)
 ```
 
-### اختيار كمية الـ Quantization (Q)
+**الناتج:**
+```python
+{
+    "signal": "BUY",           # BUY / SELL / HOLD
+    "confidence": 8,           # 1-10
+    "stop_loss": 2330.50,
+    "take_profit_1": 2380.00,
+    "take_profit_2": 2395.00,
+    "take_profit_3": 2410.00,
+    "risk_reward": 2.3,
+    "reason": "RSI محايد + MACD صاعد + توافق H4",
+    "inference_ms": 12500,
+}
+```
+
+**`EnhancedSignalParser`:** يحلل JSON أو نص حر، يتحقق من صحة SL/TP ونسبة RR.
+
+#### `prompt_builder.py` — بناء الـ Prompts
+
+يحوّل البيانات الرقمية إلى نص منظم يفهمه النموذج:
 
 ```
-Q2_K  → أصغر حجم، أقل دقة (للضرورة فقط)
-Q4_K_M → توازن مثالي بين الحجم والدقة ✅ (الموصى به)
-Q5_K_M → دقة أعلى، حجم أكبر
-Q8_0   → أعلى دقة، أكبر حجم
+┌─────────────────────────────────────────┐
+│  System Instructions                     │
+│  "أنت محلل تداول خبير في الذهب..."      │
+├─────────────────────────────────────────┤
+│  Market Structure (MTF trends, S/R, Fib) │
+├─────────────────────────────────────────┤
+│  Trade Memory (أداء سابق + دروس)        │
+├─────────────────────────────────────────┤
+│  Economic Calendar (أحداث قادمة)        │
+├─────────────────────────────────────────┤
+│  ML Engine Context (تصويت النماذج)       │
+├─────────────────────────────────────────┤
+│  Current Candle Indicators               │
+├─────────────────────────────────────────┤
+│  Output: JSON schema صارم               │
+└─────────────────────────────────────────┘
 ```
 
 ---
 
-## 🔧 الأخطاء الشائعة وحلولها
+### 3. محرك ATIE (Advanced Trading Intelligence Engine)
 
-### خطأ 1: فشل الاتصال بـ MT5
+#### `advanced_trading_intelligence.py`
+
+محرك تحليل كمي **بدون LLM** — 6 طبقات تحليل تعمل بالتوازي:
+
+| الطبقة | الوظيفة | القسم في التقرير |
+|--------|---------|------------------|
+| **Candlestick** | أنماط الشموع، engulfing، pin bar | `3_candle_intelligence` |
+| **Statistical** | Z-score، انحراف، توزيع العوائد | `4_statistical_analysis` |
+| **Behavioral** | سلوك المتداولين، فخاخ سيولة | `5_behavioral_analysis` |
+| **Structural** | BOS, CHoCH, FVG, Order Blocks | `2_market_structure` |
+| **MTF** | محاذاة الإطارات الزمنية | `19_mtf_detail` |
+| **Patterns** | أنماط كلاسيكية + مكتشفة بالذكاء | `6_pattern_recognition` |
+
+**مسار القرار:**
+```
+score_layers → dedupe → composite_score → score_to_signal
+→ calibrate_confidence → compute_expected_value → kelly_fraction
+→ run_plugins → record_prediction
+```
+
+**تقرير ATIE (24 قسم):** من `1_executive_summary` إلى `24_position_sizing`، يتضمن SL/TP، حجم الصفقة، EV، ومعايرة.
+
+#### `atie_runner.py` — منسق ATIE
+
+- Singleton thread-safe
+- `analyze_sync()` — تحليل متزامن
+- `analyze_async()` — تحليل في خيط خلفي
+- `schedule_knowledge_update()` — حفظ التعلم في الخلفية
+- `check_atie_trading_allowed()` — إيقاف التداول عند أداء ضعيف
+
+---
+
+### 4. محرك ML
+
+#### `ml_features.py` — هندسة الميزات
+
+~40 ميزة أساسية + 3 خارجية (DXY, Gold-DXY Corr, GC Spread):
+
+```python
+df = apply_ml_feature_pipeline(df, config, dxy_series, gc_spread)
+X, y, features, labeled_df = prepare_training_dataset(df, config)
+# labeling_mode: triple_barrier (ATR-based SL/TP barriers)
+```
+
+#### `ml_trainer.py` — التدريب
+
+```python
+trainer = MLTrainer(config)
+result = trainer.train_all(df)
+# يدرب: Random Forest, Gradient Boosting, LSTM, CNN, Transformer
+# + Meta-Model + RL Agent
+# + Walk-Forward Validation
+# + Deploy Gate (Sharpe, Profit Factor, Win Rate)
+# + Champion/Challenger promotion
+```
+
+**دورة التدريب:**
+```
+بيانات → features → labels → train (staging)
+→ SHAP explain → drift baseline → backtest
+→ deploy gate → promote to production → reload predictor
+```
+
+#### `ml_predictor.py` — الاستدلال
+
+```python
+engine = MLPredictorEngine.get(config)
+result = engine.predict(row, df)
+# { signal: "BUY", confidence: 0.72, method: "ensemble",
+#   votes: {random_forest: BUY, lstm: BUY, rl: HOLD}, models_count: 5 }
+```
+
+**أنماط التجميع:** `majority_vote` أو `weighted` — مع فلتر Meta-Model.
+
+#### `ml_rl_agent.py` — التعلم المعزز
+
+- **Tabular Q-Learning:** جدول Q مع حالات مجزأة
+- **PPO/SAC (PyTorch):** شبكات عصبية للسياسة
+- يُدرب داخل `MLTrainer` ويُصوّت في `MLPredictorEngine`
+
+---
+
+### 5. محرك رؤية الشارت (Chart Vision)
+
+#### `chart_vision_engine.py`
+
+يحلل الشارت **بصرياً** (بدون LLM) ويمكنه **تجاوز** إجماع المحركات الأخرى:
+
+```python
+engine = ChartVisionEngine.get(config)
+result = engine.analyze(df, row, symbol="XAUUSD", timeframe="M5")
+# { signal: "SELL", confidence: 0.78, mode: "contrarian_override",
+#   trend: "bearish", patterns: ["double_top"], regime: "trending" }
+```
+
+**أنماط القرار:**
+- `visual` — إشارة بصرية عادية
+- `override` — تجاوز الإجماع
+- `contrarian_override` — قرار معاكس للحشد
+- `anomaly_blocked` — محظور بسبب شذوذ
+- `hold` — لا إشارة كافية
+
+**التحليل البصري (`chart_vision_cv.py`):**
+- `detect_trend_geometry()` — انحدار خطي + R²
+- `detect_support_resistance_visual()` — تجميع القمم/القيعان
+- `detect_chart_patterns_visual()` — double top/bottom, breakouts
+- `classify_regime()` — trending / ranging / breakout_setup
+- `synthesize_visual_signal()` — تصويت مرجح
+
+**MTF بصري (`chart_vision_mtf.py`):** محاذاة M15, H1, H4, D1, W1
+
+**CNN اختياري:** تدريب على صور شارت → `chart_cnn.pt`
+
+**المعايرة:** `vision_backtester.py` → `vision_calibration.py` → تعديل الثقة الحية
+
+---
+
+### 6. التحليل الكمي
+
+#### `quant_analysis.py`
+
+```python
+qa = QuantAnalysisEngine(mc_paths=2000, horizon_bars=12)
+report = qa.analyze(df, signal, atie_report, knowledge)
+```
+
+**الأقسام:** توزيع العوائد، VaR/CVaR، Hurst exponent، Monte Carlo P(TP before SL)، Kelly criterion، Bayesian update، signal quality score (0-100).
+
+---
+
+### 7. ذكاء الأخبار
+
+#### `news_fetcher.py`
+يجمع RSS من BBC, Investing.com, GoldSeek, CNBC, MarketWatch — مع تصنيف وتسجيل صلة بالذهب.
+
+#### `news_analyzer.py`
+`NewsAnalysisJob` — تحليل دوري (كل 10 دقائق) بـ LLM:
+```
+{ direction: "UP", confidence: 7, summary: "...", key_factors: [...],
+  news_impacts: [...], knowledge_updates: [...] }
+```
+
+#### `news_knowledge.py`
+قاعدة معرفة ديناميكية (`data/news_knowledge.json`):
+- قواعد مكتسبة، ارتباطات أخبار-ذهب، تنبؤات مع تحقق لاحق
+
+#### `economic_calendar.py`
+أحداث عالية التأثير من ForexFactory — مع تحذير أحداث USD خلال 60 دقيقة.
+
+---
+
+### 8. طبقة القرار
+
+#### `decision_engine.py` — القلب النابض
+
+```python
+signal, meta = finalize_decision(
+    llm_signal, atie_report, ml_result, vision_result,
+    quant_report, rl_result, anomaly_result, config, ...
+)
+```
+
+**المراحل:**
+1. **جمع الأصوات** — تحويل كل محرك لتوزيع احتمالي
+2. **الدمج الاحتمالي** — أوزان مرجحة (atie: 0.30, llm: 0.25, ml: 0.20...)
+3. **فلتر الاستقرار** — منع تقلب الاتجاه بدون Δp كافٍ
+4. **جودة السوق (MQS)** — 0-100 من السبريد والتذبذب والشذوذ
+5. **حل النزاعات** — LLM يقول BUY و ATIE يقول SELL → قرار احتمالي
+6. **معايرة الثقة** — تعديل بناءً على win rate التاريخي
+7. **SL/TP ديناميكية** — `dynamic_levels.py`
+8. **شجرة قرار** — `explainable_decision.py`
+9. **تحذيرات ما قبل التداول** — أحداث اقتصادية، شذوذ، سبريد عالٍ
+
+#### `signal_fusion.py` + `decision_mediator.py`
+
+غلاف رفيع يفوض لـ `mediate_decision()` مع معايرة ATIE وتعديلات Vision.
+
+---
+
+### 9. إدارة المخاطر
+
+#### `risk_manager.py`
+
+```python
+risk_mgr = build_risk_manager_from_config(config)
+
+# فحوصات ما قبل التداول:
+risk_mgr.can_trade(signal, account, positions, mtf_data, calendar)
+# ├── validate_signal() — HOLD/confidence/RR
+# ├── check_daily_loss() — خسارة يومية
+# ├── check_drawdown() — أقصى تراجع
+# ├── check_mtf_filter() — توافق MTF
+# ├── check_news_filter() — أحداث اقتصادية
+# ├── check_atie_performance() — kill switch
+# └── check_spread() — سبريد عالٍ
+
+# حسابات:
+sl, tp = risk_mgr.calculate_sl_tp(signal, atr, entry_price)
+lots = risk_mgr.calculate_position_size(balance, risk_pct, sl_distance)
+
+# إدارة الصفقة المفتوحة:
+risk_mgr.trailing_stop(position, atr)
+risk_mgr.partial_close_action(position, stage)
+```
+
+**معادلة حجم الصفقة:**
+```
+المبلغ المعرض = رأس المال × نسبة المخاطرة%
+نقاط SL = |سعر الدخول - SL| / حجم النقطة
+حجم الصفقة = المبلغ المعرض / (نقاط SL × قيمة النقطة)
+```
+
+---
+
+### 10. التنفيذ
+
+#### `executor.py`
+
+```python
+executor = MT5TradeExecutor(
+    symbol="XAUUSD",
+    magic_number=98765,
+    risk_manager=risk_mgr,
+    dry_run=True,  # True = لا يرسل أوامر حقيقية
+)
+
+executor.execute_signal(signal, risk_percent=0.5, atr=12.5)
+executor.manage_open_positions(atr)  # trailing, breakeven, partial close
+executor.sync_closed_trades()        # تعلم من الصفقات المغلقة
+```
+
+**آلية الإرسال:** `order_check` → `order_send` مع إعادة محاولة (IOC/FOK/RETURN).
+
+---
+
+### 11. التعلم الذاتي
+
+#### `adaptive_knowledge.py`
+قاعدة معرفة تكيفية (`data/adaptive_knowledge.json`):
+- أنماط مكتشفة (بحث بالتشابه الجيبي)
+- أوزان طبقات ATIE (تتعدل مع كل صفقة)
+- تنبؤات + تحقق + Brier score
+- Concept drift detection
+
+#### `trade_memory.py`
+ذاكرة SQLite (`data/trade_memory.db`):
+- سجل كل صفقة (مفتوحة/مغلقة)
+- إحصائيات: win rate, profit factor, أفضل جلسة/ساعة
+- دروس ديناميكية تُحقن في prompt الـ LLM
+
+#### `learning_bridge.py`
+```python
+learn_from_closed_trade(trade, config)  # → KnowledgeBase + AdaptiveKnowledge
+build_unified_prompt_context(row, condition, memory)  # → سياق موحد للـ LLM
+```
+
+#### `projection_tracker.py`
+يتتبع دقة إسقاط 3 شموع مستقبلية ويعدّل معاملات النموذج:
+- `direction_bias`, `noise_scale`, `atr_move_scale`, `volatility_scale`
+
+#### `self_learning.py`
+مراجعة دورية (كل 30 دقيقة): يقارن تنبؤات ATIE بالسعر الفعلي ويحدّث المعرفة.
+
+---
+
+### 12. Backtesting
+
+| النوع | الوحدة | الوصف |
+|-------|--------|-------|
+| **LLM** | `backtester.py` | محاكاة bar-by-bar مع prompts |
+| **ATIE** | `atie_backtester.py` | ATIE فقط بدون LLM |
+| **ML** | `ml_backtester.py` | إشارات ML مع walk-forward |
+| **Vision** | `vision_backtester.py` | إشارات بصرية + معايرة |
+
+**مقاييس مشتركة:** Win Rate, Max Drawdown, Sharpe, Sortino, Calmar, Profit Factor, Expectancy
+
+---
+
+## 🔄 مسار اتخاذ القرار
+
+### التحليل الكامل (Dashboard / CLI analyze)
 
 ```
-❌ الخطأ: initialize(): failed, error code=-10005
+1. load_market_snapshot()
+   ├── fetch_historical_data() + indicators + MTF
+   └── tick حي + جلسة السوق
+
+2. محركات متوازية:
+   ├── LLM: prompt_builder → TradingLLM.analyze_market()
+   ├── ATIE: ATIERunner.analyze_sync()
+   └── مساعدة: ML + Vision + Quant + Anomaly + News
+
+3. finalize_decision()
+   ├── signal_fusion → decision_mediator
+   ├── probabilistic fusion (أوزان مرجحة)
+   ├── stability filter (منع التقلب)
+   ├── MQS gate (جودة السوق)
+   ├── confidence calibration
+   ├── dynamic SL/TP
+   └── explainable decision tree
+
+4. عرض وتنفيذ:
+   ├── signal_presenter (شرح عربي)
+   ├── price_projection (3 شموع)
+   └── executor (إذا auto_trade مفعّل)
 ```
+
+### حلقة التداول الآلي (TradingBot)
+
+```
+كل check_interval ثانية:
+  ├── جلب بيانات + مؤشرات + MTF (متوازي)
+  ├── ATIE.analyze_sync()
+  ├── LLM.analyze_market()
+  ├── fuse_signals() (أخف من finalize_decision)
+  ├── manage_open_positions()
+  └── execute_signal() إذا ليس HOLD
+```
+
+> **ملاحظة:** البوت يستخدم `signal_fusion` مباشرة (بدون MQS/stability/explain tree). التحليل الكامل عبر Dashboard/CLI يستخدم `finalize_decision`.
+
+---
+
+## ⚙️ ملف الإعدادات config.yaml
+
+انسخ `config.yaml.example` إلى `config.yaml`. الأقسام الرئيسية:
+
+### trading — إعدادات التداول
+```yaml
+trading:
+  symbol: XAUUSD
+  timeframe: H1
+  risk_percent: 0.5          # نسبة المخاطرة لكل صفقة
+  min_confidence: 7          # حد أدنى للثقة (1-10)
+  max_daily_loss: 3.0        # أقصى خسارة يومية %
+  max_open_positions: 3
+  check_interval: 3600       # ثواني بين دورات البوت
+```
+
+### model — نموذج LLM
+```yaml
+model:
+  path: ./models/mistral-7b-instruct-v0.2.Q4_K_M.gguf
+  n_gpu_layers: 0            # 0=CPU, 20+=GPU
+  n_ctx: 2048
+  temperature: 0.1
+  max_tokens: 500
+  compact_prompt: true
+  use_few_shot: false
+  preload_on_start: true
+```
+
+### decision_engine — دمج القرارات
+```yaml
+decision_engine:
+  enabled: true
+  buy_threshold: 0.62
+  sell_threshold: 0.38
+  weights:
+    atie: 0.30
+    llm: 0.25
+    ml: 0.20
+    vision: 0.15
+    rl: 0.05
+    quant: 0.05
+  stability_enabled: true
+  mqs_hold_threshold: 25
+  mqs_trade_threshold: 35
+  calibration_enabled: true
+  dynamic_levels_enabled: true
+```
+
+### intelligence_engine — ATIE
+```yaml
+intelligence_engine:
+  enabled: true
+  auto_trade: false
+  min_confidence: 0.55
+  kelly_sizing_enabled: false
+  knowledge:
+    max_patterns: 200
+    min_occurrences: 3
+    calibration_min_samples: 8
+```
+
+### ml_engine — التعلم الآلي
+```yaml
+ml_engine:
+  enabled: true
+  inject_llm_prompt: true
+  model_dir: ./data/ml_models
+  labeling_mode: triple_barrier
+  sklearn_models: [random_forest, gradient_boosting]
+  deep_models: [lstm, cnn, transformer]
+  auto_retrain: true
+  retrain_day: sunday
+  reinforcement_learning:
+    enabled: true
+    algorithm: auto
+  deploy_gate:
+    enforce: true
+    min_sharpe: 0.5
+    min_profit_factor: 1.1
+```
+
+### chart_vision_engine — رؤية الشارت
+```yaml
+chart_vision_engine:
+  enabled: true
+  timeframe: M5
+  use_cnn: false
+  min_confidence: 0.52
+  override_threshold: 0.72
+  allow_contrarian_override: true
+  mtf_timeframes: [M15, H1, H4, D1, W1]
+  calibration_mode: auto
+  backtest_schedule:
+    enabled: false
+    interval_hours: 24
+```
+
+### risk — إدارة المخاطر
+```yaml
+risk:
+  max_risk_per_trade: 2.0
+  max_daily_loss: 5.0
+  max_total_drawdown: 20.0
+  atr_sl_multiplier: 1.5
+  atr_tp_multiplier: 3.0
+  max_spread_pips: 3.0
+upgrades:
+  session_filter: true
+  news_filter: true
+  trailing_stop: true
+  breakeven: true
+  partial_close: true
+  mtf_enabled: true
+  volatility_adaptive: true
+```
+
+### أقسام أخرى
+- `news_intelligence` — تحليل الأخبار
+- `anomaly_detection` — كشف الشذوذ
+- `external_data` — DXY/GC
+- `security` — مصادقة + keyring
+- `notifications` — Telegram/Email
+- `projection_tracker` — تتبع التوقعات
+- `web` — إعدادات لوحة التحكم
+
+---
+
+## 🖥️ لوحة التحكم Dashboard
+
+### التشغيل
+
 ```bash
-# الحل:
-# 1) تأكد أن MT5 مفتوح ومسجل دخول
-# 2) تأكد من تفعيل "Allow DLL imports" في الإعدادات
-# 3) شغّل Python كـ Administrator
+python main.py --mode dashboard
+# http://127.0.0.1:8080
 ```
 
-### خطأ 2: نموذج GGUF لا يتحمل
+### التبويبات
+
+| التبويب | المحتوى |
+|---------|---------|
+| **نظرة عامة** | شارت حي، ملخص الإشارة، إسقاط السعر |
+| **السوق** | بيانات حية، لوحة مؤشرات، جدول شموع |
+| **تحليل السوق** | مسار LLM، مراحل التحليل، شجرة القرار |
+| **ATIE** | تقرير الذكاء الكامل (24 قسم) |
+| **ML Engine** | تدريب، drift، نشر، ميزات pro |
+| **الشفافية** | تفسير القرار، أصوات المحركات، معايرة |
+| **Chart Vision** | تحليل بصري، backtest، CNN |
+| **Backtests** | LLM / ATIE / ML backtest |
+| **التداول** | تشغيل/إيقاف البوت، إعدادات المخاطر |
+| **الصفقات** | مراكز مفتوحة، P&L |
+| **الأداء** | إحصائيات، تحليل زمني |
+| **الذاكرة** | سجل الصفقات + المعرفة |
+| **GGUF** | كتالوج النماذج المحلية |
+| **الإعدادات** | محرر config.yaml |
+| **النظام** | صحة MT5، جدولة، نسخ احتياطي |
+| **سجل التوقعات** | دقة الإسقاطات السابقة |
+
+### التخطيط
 
 ```
-❌ الخطأ: llama_model_load: failed to load model
+┌──────────────┬──────────────────────────┬──────────────┐
+│  Model Live  │                          │    News      │
+│  Monitor     │     Center Tabs            │ Intelligence │
+│  (CPU/RAM/   │     + Live Chart           │  (Prediction │
+│   GPU/Lat)   │     + Signal Summary       │   + Sources) │
+│              │                          │              │
+│  Ops Log     │                          │  Impacts     │
+└──────────────┴──────────────────────────┴──────────────┘
 ```
+
+---
+
+## 🌐 واجهة API
+
+لوحة التحكم توفر ~100 endpoint REST. أهمها:
+
+| المجال | Endpoints |
+|--------|-----------|
+| **مصادقة** | `/login`, `/api/auth/login`, `/api/auth/logout` |
+| **MT5** | `/api/connect`, `/api/disconnect`, `/api/mt5/settings` |
+| **تحليل** | `/api/analyze/start`, `/api/analyze/status`, `/api/analyze/stream` |
+| **ATIE** | `/api/intelligence/status`, `/api/intelligence/backtest/*` |
+| **ML** | `/api/ml/status`, `/api/ml/train`, `/api/ml/predict`, `/api/ml/drift` |
+| **Vision** | `/api/vision/status`, `/api/vision/refresh`, `/api/vision/backtest` |
+| **تداول** | `/api/trading/start`, `/api/trading/stop`, `/api/positions` |
+| **أخبار** | `/api/news/status`, `/api/news/analyze`, `/api/calendar/today` |
+| **نظام** | `/api/system/health`, `/api/config`, `/api/backup/run` |
+
+---
+
+## 💾 ملفات البيانات
+
+| المسار | الوحدة | المحتوى |
+|--------|--------|---------|
+| `data/trade_memory.db` | trade_memory | سجل الصفقات SQLite |
+| `data/adaptive_knowledge.json` | adaptive_knowledge | معرفة ATIE التكيفية |
+| `data/news_knowledge.json` | news_knowledge | قواعد وأنماط الأخبار |
+| `data/last_analyze.json` | analysis_pipeline | آخر تحليل |
+| `data/last_news_analysis.json` | news_analyzer | آخر تحليل أخبار |
+| `data/projection_history.json` | projection_tracker | سجل التوقعات |
+| `data/vision_history.json` | chart_vision | سجل الرؤية البصرية |
+| `data/vision_backtest.json` | vision_backtester | نتائج backtest الرؤية |
+| `data/ml_models/` | ml_trainer | نماذج ML (joblib, pt) |
+| `data/feed_cache/` | feed_cache | تخزين مؤقت خارجي |
+| `data/dashboard_auth.json` | dashboard_auth | بيانات المصادقة |
+| `logs/trading.log` | loguru | سجل التداول |
+| `logs/errors.log` | loguru | سجل الأخطاء |
+
+---
+
+## 🧪 الاختبارات
+
 ```bash
-# الحل:
-# 1) تحقق من مسار الملف
-# 2) تحقق من الـ RAM المتاح
-# 3) جرب نموذجاً أصغر (Q4 بدل Q8)
-python -c "import os; print(os.path.exists('./models/model.gguf'))"
+# كل الاختبارات
+pytest tests/ -v
+
+# وحدة محددة
+pytest tests/test_decision_engine.py -v
+pytest tests/test_atie_engine.py -v
+pytest tests/test_ml_engine.py -v
 ```
 
-### خطأ 3: CUDA out of memory
+**31 ملف اختبار** يغطي:
 
+| الملف | التغطية |
+|-------|---------|
+| `test_decision_engine.py` | دمج احتمالي، استقرار، MQS، vision override |
+| `test_atie_engine.py` | تسجيل طبقات ATIE، عتبات الإشارة |
+| `test_atie_phase2.py` | معايرة، EV، Kelly، Brier score |
+| `test_atie_phase34.py` | جلسات، spread cost، backtest ATIE |
+| `test_ml_engine.py` | features، triple barrier، sklearn pipeline |
+| `test_ml_v32.py` | HPO، PSI drift، incremental training |
+| `test_ml_v33.py` | SMC features، PPO config |
+| `test_ml_v34.py` | BOS/CHoCH، ML→LLM bridge |
+| `test_chart_vision.py` | CV engine، regime، MTF، calibration |
+| `test_decision_engine.py` | probabilistic fusion |
+| `test_risk_manager.py` | SL/TP، خسارة يومية، MTF filter |
+| `test_projection_tracker.py` | مقارنة شموع، تصحيح المعاملات |
+| `test_dashboard_auth.py` | login، password change |
+| `test_news_intelligence.py` | parsing، knowledge validation |
+| `test_confidence_calibration.py` | معايرة الثقة |
+| `test_explainable_decision.py` | شجرة القرار |
+| `test_indicators.py` | مؤشرات فنية |
+| `test_prompt_builder.py` | بناء prompts |
+| `test_llm.py` | parsing بدون تحميل نموذج |
+| `test_trade_memory.py` | CRUD صفقات |
+| `test_learning_bridge.py` | سياق prompt موحد |
+| `test_mtf_analyzer.py` | توافق MTF |
+| `test_notifier.py` | Telegram |
+| `test_volatility_adaptive.py` | مضاعفات تذبذب |
+| `test_dynamic_levels.py` | SL/TP ديناميكية |
+| `test_analysis_pipeline.py` | مسار التحليل |
+| `test_finalize_decision_integration.py` | تكامل finalize_decision |
+| `test_signal_presenter.py` | عرض عربي |
+| `test_ml_backtester.py` | backtest ML |
+
+---
+
+## 🔧 الأخطاء الشائعة
+
+### فشل الاتصال بـ MT5
 ```
-❌ الخطأ: CUDA error: out of memory
+initialize(): failed, error code=-10005
 ```
-```python
-# الحل: قلل n_gpu_layers
-llm = Llama(model_path=path, n_gpu_layers=10)  # بدل 35
-# أو استخدم CPU فقط
-llm = Llama(model_path=path, n_gpu_layers=0)
+- تأكد أن MT5 مفتوح ومسجل دخول
+- فعّل "Allow DLL imports" في إعدادات MT5
+- شغّل Python كـ Administrator
+
+### نموذج GGUF لا يتحمل
+```
+llama_model_load: failed to load model
+```
+- تحقق من المسار في `config.yaml` → `model.path`
+- تحقق من RAM المتاح (4GB+ للـ Q4_K_M)
+- جرب نموذجاً أصغر (Phi-2 Q4_K_M = 1.7GB)
+
+### CUDA out of memory
+```yaml
+model:
+  n_gpu_layers: 10  # قلل من 35
 ```
 
-### خطأ 4: النموذج يعطي إشارات عشوائية
+### لوحة التحكم لا تفتح
+- تحقق من المنفذ: `web.port` في config.yaml
+- تحقق من جدار الحماية
+- جرب: `python main.py -m dashboard --port 8080`
 
-```
-⚠️ المشكلة: confidence دائماً 0 أو signal غير منطقي
-```
-```python
-# الحل: حسّن الـ prompt - أضف أمثلة (few-shot)
-prompt = """
-مثال 1:
-RSI: 75, MACD: هابط, السعر في أعلى Bollinger
-النتيجة: SIGNAL: SELL | CONFIDENCE: 8
+### الإشارات دائماً HOLD
+- تحقق من `decision_engine.mqs_hold_threshold` (خفّضه)
+- تحقق من `trading.min_confidence` (خفّضه)
+- تأكد أن MT5 متصل وبيانات كافية
 
-مثال 2:
-RSI: 35, MACD: صاعد, السعر في أسفل Bollinger
-النتيجة: SIGNAL: BUY | CONFIDENCE: 7
-
-الآن حلل: [البيانات الحالية]
-"""
-```
-
-### خطأ 5: فشل تنفيذ الصفقة
-
-```
-❌ TRADE_RETCODE_INVALID_PRICE (10015)
-```
-```python
-# الحل: حدّث السعر قبل الإرسال مباشرة
-tick = mt5.symbol_info_tick(symbol)
-request['price'] = tick.ask  # للشراء
-# أو
-request['price'] = tick.bid  # للبيع
+### تثبيت llama-cpp-python على Windows
+```powershell
+$env:TMP="C:\tmp"; $env:TEMP="C:\tmp"
+.\install.ps1
 ```
 
 ---
 
 ## 🗺️ خارطة الطريق
 
-### الإصدار الحالي (v1.0) ✅
+### مكتمل ✅
+- [x] 7 محركات تحليل مستقلة + دمج احتمالي
+- [x] ATIE متعدد الطبقات (24 قسم)
+- [x] ML Engine (sklearn + deep + RL + meta-model)
+- [x] Chart Vision (OpenCV + CNN + MTF)
+- [x] News Intelligence + Economic Calendar
+- [x] لوحة تحكم عربية RTL (~100 API)
+- [x] تعلم ذاتي + ذاكرة صفقات
+- [x] Backtesting (LLM + ATIE + ML + Vision)
+- [x] إدارة مخاطر متقدمة (trailing, breakeven, partial)
+- [x] مصادقة + keyring + إشعارات
+- [x] إسقاط سعر + تتبع دقة
+- [x] 31 ملف اختبار
 
-- [x] استخراج البيانات من MT5
-- [x] حساب المؤشرات الفنية
-- [x] تشغيل نماذج GGUF محلياً
-- [x] تنفيذ الصفقات على MT5
-- [x] نظام Backtesting
-- [x] إدارة المخاطر الأساسية
-
-### الإصدار القادم (v1.5) 🔄
-
-- [ ] **واجهة مرئية (Dashboard)** — متابعة الأداء في الوقت الفعلي
-- [ ] **تحليل الأخبار** — دمج تأثير الأخبار الاقتصادية
-- [ ] **Multi-timeframe** — تحليل إطارات زمنية متعددة في آنٍ واحد
-- [ ] **Portfolio Management** — إدارة محفظة من عدة أصول
-
-### الإصدار المستقبلي (v2.0) 🔮
-
-- [ ] **Fine-tuning مخصص** — تدريب نموذج على بيانات تاريخية للذهب
-- [ ] **Reinforcement Learning** — تحسين القرارات من خلال التعلم المستمر
-- [ ] **Telegram Bot** — إشعارات وتحكم عبر تيليجرام
-- [ ] **Cloud Deployment** — تشغيل على VPS للتداول 24/5
+### قيد التطوير 🔄
+- [ ] Fine-tuning مخصص للذهب
+- [ ] Telegram Bot للتحكم
+- [ ] دعم أصول إضافية (EURUSD, BTC)
+- [ ] Cloud deployment على VPS
 
 ---
 
-## 📊 مثال على نتائج فعلية (Backtest)
+## 🤝 المساهمة والترخيص
 
-```
-الفترة: يناير 2023 - ديسمبر 2023 (H1 XAUUSD)
-النموذج: Mistral-7B-Instruct Q4_K_M
-رأس المال الابتدائي: $1,000
-المخاطرة: 1% لكل صفقة
-
-النتيجة:
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-إجمالي الصفقات:    312
-رابحة:            172 (55.1%)
-خاسرة:            140 (44.9%)
-رأس المال النهائي: $1,421.80
-العائد السنوي:    +42.2%
-أقصى تراجع:       -12.8%
-Profit Factor:    1.67
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-⚠️ النتائج التاريخية لا تضمن أداءً مستقبلياً
-```
-
----
-
-## 🤝 المساهمة
-
-المساهمات مرحب بها! يرجى:
+### المساهمة
 
 1. Fork المشروع
-2. إنشاء branch جديد: `git checkout -b feature/اسم-الميزة`
-3. Commit التغييرات: `git commit -m 'إضافة: وصف الميزة'`
-4. Push: `git push origin feature/اسم-الميزة`
-5. فتح Pull Request
+2. `git checkout -b feature/اسم-الميزة`
+3. `git commit -m 'إضافة: وصف الميزة'`
+4. `git push origin feature/اسم-الميزة`
+5. افتح Pull Request
 
-### مجالات المساهمة المطلوبة
+### الترخيص
 
-- 🌟 تحسين الـ Prompts لدقة أعلى
-- 📊 إضافة مؤشرات فنية جديدة
-- 🔧 دعم وسطاء ومنصات أخرى
-- 📝 توثيق إضافي أو ترجمات
-- 🧪 اختبارات وحدة (Unit Tests)
+MIT License — يُسمح بالاستخدام الشخصي والتجاري والتعديل والتوزيع.
 
 ---
 
-## 📜 الترخيص
+## ⚖️ إخلاء مسؤولية
 
-```
-MIT License
-
-Copyright (c) 2024 LLM Trading System
-
-هذا المشروع مرخص تحت رخصة MIT.
-يُسمح بالاستخدام الشخصي والتجاري والتعديل والتوزيع
-مع الإشارة إلى المصدر الأصلي.
-```
-
----
-
-## 📞 الدعم والتواصل
-
-- 🐛 **الأخطاء:** افتح Issue على GitHub
-- 💡 **الاقتراحات:** افتح Discussion على GitHub
-- 📧 **البريد:** support@llm-trading.dev
-
----
-
-## ⚖️ إخلاء المسؤولية القانوني
-
-```
-هذا البرنامج مخصص للأغراض التعليمية والبحثية فقط.
-المطورون غير مسؤولين عن أي خسائر مالية تنتج عن استخدام هذا البرنامج.
-التداول في الأسواق المالية محفوف بمخاطر عالية يمكن أن تؤدي إلى
-خسارة جزء أو كل رأس المال المستثمر.
-استشر مستشاراً مالياً مرخصاً قبل البدء في أي تداول.
-```
+هذا البرنامج للأغراض التعليمية والبحثية فقط. المطورون غير مسؤولين عن أي خسائر مالية. التداول في الأسواق المالية محفوف بمخاطر عالية. استشر مستشاراً مالياً مرخصاً قبل أي تداول.
 
 ---
 
 <div align="center">
 
-**صنع بـ ❤️ لمجتمع التداول الذكي**
-
-⭐ إذا أفادك المشروع، لا تنسَ إعطاءه نجمة على GitHub ⭐
+**منظومة تداول ذكية متعددة المحركات — صُنعت لمجتمع التداول العربي**
 
 </div>

@@ -18,6 +18,7 @@ def build_price_projection(
     news_context: Optional[dict] = None,
     historical_accuracy: Optional[float] = None,
     timeframe: str = "H1",
+    model_params: Optional[dict] = None,
 ) -> dict:
     """بناء توقعات لثلاث شموع مستقبلية مع بيانات مخطط مركّب."""
     if df is None or len(df) < 10:
@@ -28,15 +29,19 @@ def build_price_projection(
     if atr <= 0:
         atr = close * 0.002
 
+    mp = model_params or {}
     direction_score = _compute_direction_score(
         signal, atie_report, llm_signal, quant_report, news_context,
     )
-    vol_factor = _volatility_factor(df, quant_report)
+    direction_score = max(-1.0, min(1.0, direction_score + float(mp.get("direction_bias", 0) or 0)))
+    vol_factor = _volatility_factor(df, quant_report) * float(mp.get("volatility_scale", 1.0) or 1.0)
 
     candles = []
     price = close
     for i in range(1, 4):
-        proj = _project_candle(i, price, atr, direction_score, vol_factor, historical_accuracy)
+        proj = _project_candle(
+            i, price, atr, direction_score, vol_factor, historical_accuracy, model_params=mp,
+        )
         candles.append(proj)
         price = proj["close"]
 
@@ -264,10 +269,14 @@ def _project_candle(
     direction_score: float,
     vol_factor: float,
     historical_accuracy: Optional[float],
+    model_params: Optional[dict] = None,
 ) -> dict:
+  mp = model_params or {}
   decay = 0.85 ** (index - 1)
-  move = direction_score * atr * vol_factor * decay
-  noise = atr * 0.15 * vol_factor
+  move_scale = float(mp.get("atr_move_scale", 1.0) or 1.0)
+  noise_scale = float(mp.get("noise_scale", 1.0) or 1.0)
+  move = direction_score * atr * vol_factor * decay * move_scale
+  noise = atr * 0.15 * vol_factor * noise_scale
 
   open_p = prev_close
   close_p = open_p + move

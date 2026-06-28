@@ -3,7 +3,9 @@ ops_log.py — سجل الرسائل والأحداث التشغيلية الد�
 """
 
 import json
+import os
 import threading
+import time
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -47,10 +49,28 @@ class OpsLog:
 
     def _save(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self._path.with_suffix(".tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self._data, f, ensure_ascii=False, indent=2, default=str)
-        tmp.replace(self._path)
+        tmp = self._path.with_name(
+            f"{self._path.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        )
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self._data, f, ensure_ascii=False, indent=2, default=str)
+                f.flush()
+                os.fsync(f.fileno())
+            for attempt in range(6):
+                try:
+                    os.replace(tmp, self._path)
+                    return
+                except PermissionError:
+                    if attempt >= 5:
+                        raise
+                    time.sleep(0.05 * (attempt + 1))
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
 
     def _normalize_category(self, category: str) -> str:
         cat = _TYPE_MAP.get(category, category)
@@ -198,6 +218,26 @@ class OpsLog:
     def export_all(self) -> dict:
         with self._lock:
             return dict(self._data)
+
+    def get_stats(self) -> dict:
+        with self._lock:
+            stats = {k: len(self._data.get(k, [])) for k in ("messages", "analyses", "signals", "trades")}
+        path = self._path
+        file_kb = round(path.stat().st_size / 1024, 1) if path.exists() else 0
+        return {**stats, "file_kb": file_kb, "path": str(path)}
+
+    def trim(self, keep_messages: int = 2000) -> dict:
+        """أرشفة الرسائل القديمة — الإبقاء على آخر N رسالة."""
+        keep = max(100, min(int(keep_messages), MAX_MESSAGES))
+        with self._lock:
+            before = len(self._data.get("messages", []))
+            if before > keep:
+                self._data["messages"] = self._data["messages"][-keep:]
+            removed = before - len(self._data["messages"])
+            remaining = len(self._data["messages"])
+            if removed > 0:
+                self._save()
+        return {"removed": removed, "remaining": remaining, "kept": keep}
 
 
 _log: Optional[OpsLog] = None

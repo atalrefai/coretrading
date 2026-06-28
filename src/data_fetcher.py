@@ -6,12 +6,17 @@ data_fetcher.py
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 """
 
+import threading
+
 import MetaTrader5 as mt5
 import pandas as pd
 import numpy as np
 from datetime import datetime, timedelta
 from loguru import logger
 from typing import Optional
+
+# قفل مشترك — MT5 لا يتحمّل استدعاءات متزامنة من خيوط متعددة
+_mt5_api_lock = threading.Lock()
 
 
 # ─── خريطة أسماء الإطارات الزمنية ───────────────────────
@@ -25,6 +30,18 @@ TIMEFRAME_MAP = {
     "D1":  mt5.TIMEFRAME_D1,
     "W1":  mt5.TIMEFRAME_W1,
 }
+
+# شموع يوم تداول واحد (24 ساعة) لكل إطار زمني
+BARS_PER_DAY = {
+    "M1": 1440, "M5": 288, "M15": 96, "M30": 48,
+    "H1": 24, "H4": 6, "D1": 1, "W1": 1,
+}
+
+
+def bars_for_days(timeframe: str, days: float = 1.0) -> int:
+    """عدد الشموع المطلوبة لتغطية عدد أيام محدد على الإطار الزمني."""
+    bpd = BARS_PER_DAY.get(timeframe.upper(), 24)
+    return max(1, int(bpd * days))
 
 
 def initialize_mt5(login: int = 0, password: str = "", server: str = "") -> bool:
@@ -83,35 +100,34 @@ def fetch_historical_data(
     Returns:
         DataFrame يحتوي على: open, high, low, close, tick_volume, spread
     """
-    tf = TIMEFRAME_MAP.get(timeframe.upper())
-    if tf is None:
-        raise ValueError(f"إطار زمني غير مدعوم: {timeframe}. الخيارات: {list(TIMEFRAME_MAP.keys())}")
+    with _mt5_api_lock:
+        tf = TIMEFRAME_MAP.get(timeframe.upper())
+        if tf is None:
+            raise ValueError(f"إطار زمني غير مدعوم: {timeframe}. الخيارات: {list(TIMEFRAME_MAP.keys())}")
 
-    # التحقق من وجود الرمز
-    if not mt5.symbol_select(symbol, True):
-        raise ValueError(f"الرمز '{symbol}' غير متاح في MT5")
+        if not mt5.symbol_select(symbol, True):
+            raise ValueError(f"الرمز '{symbol}' غير متاح في MT5 — تحقق من اتصال MT5")
 
-    logger.info(f"📥 جلب {bars} شمعة من {symbol} {timeframe}...")
+        logger.info(f"📥 جلب {bars} شمعة من {symbol} {timeframe}...")
 
-    if from_date:
-        rates = mt5.copy_rates_from(symbol, tf, from_date, bars)
-    else:
-        rates = mt5.copy_rates_from_pos(symbol, tf, 0, bars)
+        if from_date:
+            rates = mt5.copy_rates_from(symbol, tf, from_date, bars)
+        else:
+            rates = mt5.copy_rates_from_pos(symbol, tf, 0, bars)
 
-    if rates is None or len(rates) == 0:
-        raise RuntimeError(f"لم يتم استرداد أي بيانات: {mt5.last_error()}")
+        if rates is None or len(rates) == 0:
+            raise RuntimeError(f"لم يتم استرداد أي بيانات: {mt5.last_error()}")
 
-    df = pd.DataFrame(rates)
-    df["time"] = pd.to_datetime(df["time"], unit="s")
-    df.set_index("time", inplace=True)
-    df.index.name = "datetime"
+        df = pd.DataFrame(rates)
+        df["time"] = pd.to_datetime(df["time"], unit="s")
+        df.set_index("time", inplace=True)
+        df.index.name = "datetime"
 
-    # إزالة المكررات والفراغات
-    df = df[~df.index.duplicated(keep="last")]
-    df.dropna(inplace=True)
+        df = df[~df.index.duplicated(keep="last")]
+        df.dropna(inplace=True)
 
-    logger.info(f"✅ تم جلب {len(df)} شمعة | {df.index[0]} → {df.index[-1]}")
-    return df
+        logger.info(f"✅ تم جلب {len(df)} شمعة | {df.index[0]} → {df.index[-1]}")
+        return df
 
 
 def fetch_live_tick(symbol: str = "XAUUSD") -> dict:
@@ -121,7 +137,8 @@ def fetch_live_tick(symbol: str = "XAUUSD") -> dict:
     Returns:
         dict يحتوي على: bid, ask, last, volume, time
     """
-    tick = mt5.symbol_info_tick(symbol)
+    with _mt5_api_lock:
+        tick = mt5.symbol_info_tick(symbol)
     if tick is None:
         raise RuntimeError(f"تعذر جلب التيك لـ {symbol}")
 

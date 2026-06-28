@@ -40,6 +40,21 @@ class TradingNotifier:
             ok = self.send_email("إشعار التداول", plain) or ok
         return ok
 
+    def test_telegram(self) -> dict:
+        """إرسال رسالة اختبار — يتطلب Token و Chat ID."""
+        token = str(self.telegram_token or "").strip()
+        chat_id = str(self.telegram_chat_id or "").strip()
+        if not token or not chat_id:
+            return {"ok": False, "error": "أدخل telegram_token و telegram_chat_id في الإعدادات"}
+        msg = "✅ <b>اختبار إشعارات TR</b>\nلوحة التحكم متصلة بنجاح."
+        try:
+            ok = asyncio.run(self._send_telegram(msg, "HTML"))
+            if ok:
+                return {"ok": True, "message": "تم إرسال رسالة الاختبار"}
+            return {"ok": False, "error": "رفض Telegram الطلب — تحقق من Token و Chat ID"}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
     async def _send_telegram(self, message: str, parse_mode: str) -> bool:
         import aiohttp
         url = f"https://api.telegram.org/bot{self.telegram_token}/sendMessage"

@@ -133,8 +133,12 @@ class MT5TradeExecutor:
                 return {"success": False, "reason": reason, "signal": signal}
 
         lot = self.risk_manager.calculate_position_size(
-            self.symbol, price, sl, risk_percent, balance, self.performance_stats,
+            self.symbol, price, sl,
+            self.risk_manager.resolve_risk_percent(signal, risk_percent),
+            balance, self.performance_stats,
         )
+        signal["resolved_risk_pct"] = self.risk_manager.resolve_risk_percent(signal, risk_percent)
+        signal["position_lot"] = lot
 
         request = {
             "action": mt5.TRADE_ACTION_DEAL,
@@ -345,8 +349,10 @@ class MT5TradeExecutor:
 
         if volume is None or float(volume) <= 0:
             account = get_account_info()
+            sig_dict = {"signal": side}
+            resolved_risk = self.risk_manager.resolve_risk_percent(sig_dict, risk_percent)
             volume = self.risk_manager.calculate_position_size(
-                self.symbol, price, sl, risk_percent, account["balance"], self.performance_stats,
+                self.symbol, price, sl, resolved_risk, account["balance"], self.performance_stats,
             )
         else:
             volume = float(volume)

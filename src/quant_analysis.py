@@ -541,13 +541,18 @@ class QuantAnalysisEngine:
 
     @staticmethod
     def _expected_value_r(p_tp, p_sl, entry, sl, tp, direction) -> float:
-        risk = abs(entry - sl)
-        reward = abs(tp - entry)
-        if risk <= 0:
+        import math
+        p_tp = 0.0 if p_tp is None or (isinstance(p_tp, float) and math.isnan(p_tp)) else float(p_tp)
+        p_sl = 0.0 if p_sl is None or (isinstance(p_sl, float) and math.isnan(p_sl)) else float(p_sl)
+        risk = abs(float(entry) - float(sl))
+        reward = abs(float(tp) - float(entry))
+        if risk <= 0 or not all(map(math.isfinite, (entry, sl, tp, p_tp, p_sl))):
             return 0.0
         rr = reward / risk
         ev = p_tp * rr - p_sl * 1.0
-        return round(float(ev), 3)
+        if not math.isfinite(ev):
+            return 0.0
+        return round(ev, 3)
 
     def _extract_sl_tp(self, signal, atie_report, entry, volatility):
         sl = tp = None
@@ -571,11 +576,17 @@ class QuantAnalysisEngine:
     def _signal_direction(signal, atie_report) -> str:
         if signal and signal.get("signal") in ("BUY", "SELL"):
             return signal["signal"]
-        if atie_report:
-            dec = atie_report.get("10_confidence_score", {})
-            comp = dec.get("composite_score", 0.5) if isinstance(dec, dict) else 0.5
-            return "BUY" if comp >= 0.5 else "SELL"
-        return "BUY"
+        if atie_report and atie_report.get("enabled"):
+            action = atie_report.get("12_trading_decision", {}).get("action")
+            if action in ("BUY", "SELL"):
+                return action
+            conf = atie_report.get("10_confidence_score", {})
+            comp = conf.get("composite_score", 0.5) if isinstance(conf, dict) else 0.5
+            if comp >= 0.62:
+                return "BUY"
+            if comp <= 0.38:
+                return "SELL"
+        return "HOLD"
 
     # ---------- 10. دلالة الأداء من المعرفة ----------
     def _significance_from_knowledge(self, knowledge) -> dict:

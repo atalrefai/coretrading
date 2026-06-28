@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>سجل توقعات السعر المستقبلي</title>
+  <link rel="icon" type="image/png" href="/static/img/organization-logo.png">
+  <link rel="stylesheet" href="/static/css/dashboard.css?v=20260625proj">
+  <script src="https://cdn.plot.ly/plotly-2.27.0.min.js"></script>
+</head>
+<body class="projection-history-page">
+
+<header class="ph-header">
+  <div class="ph-header-start">
+    <img src="/static/img/organization-logo.png" alt="Logo" width="90">
+    <div>
+      <h1>سجل توقعات السعر المستقبلي</h1>
+      <p class="muted xs">مقارنة التوقعات بالواقع — التعلم التكراري — تطور الأداء</p>
+    </div>
+  </div>
+  <a href="/" class="btn btn-xs">← لوحة التحكم</a>
+</header>
+
+<main class="ph-main">
+  <section class="glass-panel ph-filters">
+    <div class="ph-filter-row">
+      <label>الأصل
+        <input type="text" id="filter-symbol" placeholder="XAUUSD">
+      </label>
+      <label>الإطار
+        <select id="filter-timeframe">
+          <option value="">الكل</option>
+          <option value="M15">M15</option>
+          <option value="M30">M30</option>
+          <option value="H1">H1</option>
+          <option value="H4">H4</option>
+          <option value="D1">D1</option>
+        </select>
+      </label>
+      <label>من تاريخ
+        <input type="date" id="filter-from">
+      </label>
+      <label>إلى تاريخ
+        <input type="date" id="filter-to">
+      </label>
+      <label>النتيجة
+        <select id="filter-result">
+          <option value="">الكل</option>
+          <option value="win">رابح</option>
+          <option value="loss">خاسر</option>
+          <option value="partial">جزئي</option>
+          <option value="pending">معلّق</option>
+        </select>
+      </label>
+      <button type="button" class="btn btn-primary btn-xs" id="btn-apply-filters">تطبيق</button>
+    </div>
+  </section>
+
+  <section class="ph-stats grid grid-4" id="ph-summary">
+    <div class="ph-stat-card"><div class="ph-stat-val" id="stat-total">—</div><div class="ph-stat-lbl">إجمالي التوقعات</div></div>
+    <div class="ph-stat-card"><div class="ph-stat-val positive" id="stat-wins">—</div><div class="ph-stat-lbl">رابحة</div></div>
+    <div class="ph-stat-card"><div class="ph-stat-val negative" id="stat-losses">—</div><div class="ph-stat-lbl">خاسرة</div></div>
+    <div class="ph-stat-card"><div class="ph-stat-val" id="stat-accuracy">—</div><div class="ph-stat-lbl">دقة تراكمية</div></div>
+  </section>
+
+  <section class="glass-panel ph-chart-panel">
+    <div class="panel-title">تطور دقة التوقعات</div>
+    <div id="ph-performance-chart" class="ph-chart-wrap"></div>
+  </section>
+
+  <section class="glass-panel ph-table-panel">
+    <div class="panel-title">سجل التوقعات التفصيلي</div>
+    <div class="ph-table-wrap">
+      <table class="ph-table" id="ph-predictions-table">
+        <thead>
+          <tr>
+            <th>التاريخ</th>
+            <th>الأصل</th>
+            <th>الإطار</th>
+            <th>النوع</th>
+            <th>الإصدار</th>
+            <th>الثقة</th>
+            <th>التطابق</th>
+            <th>النتيجة</th>
+            <th>تحسينات</th>
+          </tr>
+        </thead>
+        <tbody id="ph-predictions-body">
+          <tr><td colspan="9" class="muted">جاري التحميل...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="glass-panel ph-improvements-panel">
+    <div class="panel-title">سجل التحسينات على النموذج</div>
+    <div id="ph-improvements-list" class="ph-improvements-list">
+      <p class="muted xs">جاري التحميل...</p>
+    </div>
+  </section>
+</main>
+
+<div class="ph-modal" id="ph-detail-modal" hidden>
+  <div class="ph-modal-backdrop" data-close-modal></div>
+  <div class="ph-modal-card glass-panel">
+    <button type="button" class="ph-modal-close" data-close-modal>&times;</button>
+    <div id="ph-detail-content"></div>
+  </div>
+</div>
+
+<script src="/static/js/projection_history.js?v=20260625proj"></script>
+</body>
+</html>

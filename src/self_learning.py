@@ -83,6 +83,10 @@ class SelfLearningEngine:
         st = self.store.self_learning_status()
         st["last_review"] = self.last_result
         st["running"] = bool(self._thread and self._thread.is_alive())
+        try:
+            st["calibration"] = self.store.get_calibration_status()
+        except Exception:
+            st["calibration"] = {}
         return st
 
     def start_scheduler(self, interval_minutes: int = 30) -> None:

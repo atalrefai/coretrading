@@ -85,6 +85,18 @@ class AnalysisJob:
             "fusion": None,
             "parallel_status": {"llm": "idle", "atie": "idle"},
             "trade_result": None,
+            "ml_signal": None,
+            "rl_signal": None,
+            "vision_signal": None,
+            "anomaly_report": None,
+            "external_data": None,
+            "decision_meta": None,
+            "market_quality": None,
+            "market_regime": None,
+            "pre_trade_warnings": None,
+            "decision_delta": None,
+            "confidence_breakdown": None,
+            "explainable_tree": None,
             "error": None,
             "started_at": None,
             "completed_at": None,
@@ -94,10 +106,20 @@ class AnalysisJob:
     def get_status(self) -> dict:
         with self._lock:
             st = dict(self.state)
-        if not st.get("signal") and not st.get("atie_report") and not st.get("running"):
-            saved = _load_last_analyze()
-            if saved:
-                st.update(saved)
+        saved = _load_last_analyze()
+        if not st.get("running"):
+            if not st.get("signal") and not st.get("atie_report"):
+                if saved:
+                    st.update(saved)
+            elif saved:
+                # بعد اكتمال التحليل: استكمال حقول العرض إن وُجدت في الملف المحفوظ
+                for key in (
+                    "signal_display", "signal_explanation", "decision_meta",
+                    "market_quality", "market_regime", "pre_trade_warnings",
+                    "decision_delta", "confidence_breakdown", "explainable_tree",
+                ):
+                    if st.get(key) is None and saved.get(key) is not None:
+                        st[key] = saved[key]
         return st
 
     def is_running(self) -> bool:
@@ -256,59 +278,27 @@ class AnalysisJob:
                 raise RuntimeError(err or "MT5 غير متصل")
             self._set_atie_stage("connect", "done", "متصل بـ MetaTrader 5")
 
-            from src.data_fetcher import fetch_historical_data, fetch_live_tick, validate_data_quality
-            from src.indicators import (
-                add_technical_indicators, get_market_condition,
-                enrich_advanced_indicators, find_support_resistance, detect_candle_patterns,
-                detect_rsi_divergence, calculate_fibonacci_levels,
+            from src.market_snapshot import load_market_snapshot
+
+            self._set_atie_stage("fetch", "active", f"جلب بيانات {trading.get('symbol', 'XAUUSD')}...")
+            snapshot = load_market_snapshot(
+                config,
+                on_fetch=lambda sym, tf: self._set_atie_stage("fetch", "active", f"جلب 500 شمعة {sym} {tf}..."),
+                on_indicators=lambda cond: self._set_atie_stage("indicators", "active", "حساب المؤشرات الفنية..."),
+                use_cache=config.get("decision_engine", {}).get("snapshot_cache", True),
             )
-            from src.mtf_analyzer import MTFAnalyzer
-            from src.parallel_utils import run_parallel, is_threading_enabled
+            df = snapshot.df
+            row = snapshot.row
+            tick = snapshot.tick
+            mtf_data = snapshot.mtf_data
+            condition = snapshot.condition
+            prompt_precomputed = snapshot.precomputed
+            symbol = snapshot.symbol
+            tf = snapshot.timeframe
 
-            self._set_atie_stage("fetch", "active", f"جلب 500 شمعة {symbol} {tf}...")
-
-            def _load_primary():
-                _df = fetch_historical_data(symbol, tf, bars=500)
-                _tick = fetch_live_tick(symbol)
-                return _df, _tick
-
-            if is_threading_enabled(config):
-                loaded = run_parallel({
-                    "primary": _load_primary,
-                    "mtf": lambda: MTFAnalyzer(symbol).analyze_all_timeframes(),
-                }, config=config, prefix="ATIE-Fetch")
-                df, tick = loaded["primary"]
-                mtf_data = loaded["mtf"]
-            else:
-                df, tick = _load_primary()
-                mtf_data = MTFAnalyzer(symbol).analyze_all_timeframes()
-
-            quality_ok = validate_data_quality(df, min_bars=50)
             with self._lock:
-                self.state["data_sources"] = [
-                    {"name": "MT5 Historical", "symbol": symbol, "timeframe": tf, "bars": len(df),
-                     "from": str(df.index[0]), "to": str(df.index[-1]), "quality_ok": quality_ok},
-                    {"name": "MT5 Live Tick", "bid": tick.get("bid"), "ask": tick.get("ask"),
-                     "spread": round(tick.get("ask", 0) - tick.get("bid", 0), 5)},
-                ]
+                self.state["data_sources"] = snapshot.data_sources
             self._set_atie_stage("fetch", "done", f"تم جلب {len(df)} شمعة")
-
-            self._set_atie_stage("indicators", "active", "حساب المؤشرات الفنية...")
-            df = add_technical_indicators(df)
-            df = enrich_advanced_indicators(df)
-            row = df.iloc[-2]
-            condition = get_market_condition(df)
-
-            daily_high = float(df["high"].tail(24).max()) if len(df) >= 24 else float(row["high"])
-            daily_low = float(df["low"].tail(24).min()) if len(df) >= 24 else float(row["low"])
-            prompt_precomputed = {
-                "levels": find_support_resistance(df),
-                "patterns": detect_candle_patterns(df),
-                "rsi_div": detect_rsi_divergence(df["close"], df["RSI"]),
-                "daily_high": daily_high,
-                "daily_low": daily_low,
-                "fib": calculate_fibonacci_levels(daily_high, daily_low),
-            }
             self._set_atie_stage("indicators", "done", f"حالة السوق: {condition}")
 
             from src.atie_runner import ATIERunner
@@ -325,7 +315,7 @@ class AnalysisJob:
             atie_report = atie_runner.analyze_sync(
                 df=df, row=row, symbol=symbol, timeframe=tf,
                 condition=condition, mtf_data=mtf_data, precomputed=prompt_precomputed,
-                on_layer=self._atie_layer_callback,
+                on_layer=self._atie_layer_callback, tick=tick,
             )
 
             exec_sum = atie_report.get("1_executive_summary", {}) if atie_report.get("enabled") else {}
@@ -365,32 +355,92 @@ class AnalysisJob:
                 self.state["atie_report"] = atie_report
                 self.state["market_condition"] = condition
                 self.state["mtf_data"] = mtf_data
+                self.state["session"] = snapshot.session
+
+            from src.market_snapshot import run_auxiliary_engines
+            from src.decision_engine import finalize_atie_decision, should_allow_auto_trade
+            from src.market_intelligence import build_decision_logic, build_market_summary
+
+            aux = run_auxiliary_engines(
+                config, snapshot,
+                llm_signal={"signal": "HOLD", "confidence": 5},
+                atie_report=atie_report,
+            )
+            with self._lock:
+                self.state["ml_signal"] = aux.get("ml_signal")
+                self.state["rl_signal"] = aux.get("rl_signal")
+                self.state["anomaly_report"] = aux.get("anomaly_report")
+                self.state["external_data"] = aux.get("external_data")
+                self.state["vision_signal"] = aux.get("vision_signal")
+
+            news_dir = _latest_news_for_decision()
+            signal, decision_meta = finalize_atie_decision(
+                atie_report=atie_report,
+                snapshot=snapshot,
+                config=config,
+                news_context=news_dir,
+                ml_signal=aux.get("ml_signal"),
+                rl_signal=aux.get("rl_signal"),
+                vision_signal=aux.get("vision_signal"),
+                anomaly_report=aux.get("anomaly_report"),
+                anomaly_pause=aux.get("anomaly_pause", False),
+            )
+            signal = _enrich_signal_from_atie(signal, atie_report)
+            signal["_atie_report"] = atie_report
+
+            summary = build_market_summary(row, df, symbol, condition)
+            logic = build_decision_logic(signal, row, condition, summary)
+            for r in (atie_report.get("15_reasons_behind_decision") or [])[:4]:
+                logic.append({
+                    "rule": f"ATIE: {r.get('source', '')}",
+                    "value": r.get("reason", "")[:100],
+                    "weight": r.get("weight", 0),
+                })
+            from src.decision_engine import append_news_quant_logic
+            logic = append_news_quant_logic(signal, logic, news_dir, None)
+
+            with self._lock:
+                self.state["signal"] = signal
+                self.state["decision_logic"] = logic
+                self.state["decision_meta"] = decision_meta
+                self.state["market_quality"] = decision_meta.get("market_quality")
+                self.state["market_regime"] = decision_meta.get("market_regime")
+                self.state["pre_trade_warnings"] = decision_meta.get("pre_trade_warnings")
+                self.state["decision_delta"] = decision_meta.get("decision_delta")
+                self.state["confidence_breakdown"] = decision_meta.get("confidence_breakdown")
+                self.state["explainable_tree"] = decision_meta.get("explainable_tree")
+                self.state["fusion"] = signal.get("fusion")
 
             auto_trade_cfg = config.get("intelligence_engine", {}).get("auto_trade", False)
             auto_execute = auto_trade_cfg or bool(should_auto_execute and should_auto_execute())
-            if auto_execute and atie_report.get("enabled") and action not in (None, "HOLD"):
-                signal = {
-                    "signal": action,
-                    "confidence": round(conf * 10, 1),
-                    "atie_decision": action,
-                    "atie_confidence": conf,
-                    "_atie_report": atie_report,
-                    "reason": exec_sum.get("headline", "إشارة ATIE"),
-                }
-                signal = _enrich_signal_from_atie(signal, atie_report)
-                trade_result = self._execute_trade(
-                    config=config, signal=signal, row=row, df=df,
-                    condition=condition, session="", mtf_data=mtf_data,
-                    dry_run=bool(is_dry_run and is_dry_run()) if is_dry_run else True,
-                )
+            trade_result = None
+            allowed, block_reason = should_allow_auto_trade(signal, decision_meta, config)
+
+            if auto_execute and signal.get("signal") not in (None, "HOLD"):
+                if not allowed:
+                    trade_result = {
+                        "success": False,
+                        "reason": block_reason,
+                        "signal": signal,
+                        "dry_run": bool(is_dry_run and is_dry_run()) if is_dry_run else True,
+                    }
+                    complete_detail = f"لم يُنفَّذ: {block_reason}"
+                else:
+                    trade_result = self._execute_trade(
+                        config=config, signal=signal, row=row, df=df,
+                        condition=condition, session=snapshot.session, mtf_data=mtf_data,
+                        dry_run=bool(is_dry_run and is_dry_run()) if is_dry_run else True,
+                    )
+                    complete_detail = trade_result.get("reason", f"قرار: {signal.get('signal')}")
+                    if trade_result.get("success"):
+                        complete_detail = f"تم فتح صفقة {signal.get('signal')}"
                 with self._lock:
-                    self.state["signal"] = signal
                     self.state["trade_result"] = trade_result
-                complete_detail = trade_result.get("reason", f"قرار ATIE: {action}")
-                if trade_result.get("success"):
-                    complete_detail = f"تم فتح صفقة {action}"
             else:
-                complete_detail = f"ATIE: {action} ({conf:.0%})"
+                complete_detail = (
+                    f"ATIE: {signal.get('signal', 'HOLD')} "
+                    f"({signal.get('confidence', 0)}/10)"
+                )
 
             self._set_atie_stage("complete", "done", complete_detail)
             with self._lock:
@@ -444,26 +494,20 @@ class AnalysisJob:
                 raise RuntimeError(err or "MT5 غير متصل")
             self._set_stage("connect", "done", "متصل بـ MetaTrader 5")
 
-            from src.data_fetcher import fetch_historical_data, fetch_live_tick, validate_data_quality
-            from src.indicators import (
-                add_technical_indicators, get_market_condition, get_market_session,
-                enrich_advanced_indicators, find_support_resistance, detect_candle_patterns,
-                detect_rsi_divergence, calculate_fibonacci_levels,
-            )
+            from src.market_snapshot import load_market_snapshot, run_auxiliary_engines
             from src.prompt_builder import convert_to_text_prompt, build_market_summary
             from src.market_intelligence import build_extracted_info, build_model_understanding, build_decision_logic
             from src.knowledge_base import KnowledgeBase
-            from src.mtf_analyzer import MTFAnalyzer
             from src.trade_memory import TradeMemoryEngine
             from src.economic_calendar import EconomicCalendar
             from src.ensemble_engine import EnsembleEngine
             from src.learning_bridge import build_unified_prompt_context
-            from src.parallel_utils import run_parallel, is_threading_enabled
+            from src.decision_engine import finalize_decision, append_news_quant_logic
+            from src.parallel_utils import run_parallel as _run_par, is_threading_enabled
 
             model_cfg = config.get("model", {})
             compact_prompt = model_cfg.get("compact_prompt", True)
 
-            # تحميل النموذج بالتوازي مع جلب البيانات
             model_holder: dict[str, Any] = {"model": None, "err": None}
 
             def _preload_model() -> None:
@@ -473,72 +517,30 @@ class AnalysisJob:
 
             threading.Thread(target=_preload_model, daemon=True, name="ModelPreload").start()
 
-            # ─── 2. Fetch (متوازي: بيانات أساسية + MTF) ───────
+            # ─── 2–3. Fetch + Indicators (MarketSnapshot) ─────
             self._set_stage("fetch", "active", f"جلب 500 شمعة {symbol} {tf}...")
-
-            def _load_primary():
-                _df = fetch_historical_data(symbol, tf, bars=500)
-                _tick = fetch_live_tick(symbol)
-                return _df, _tick
+            snapshot = load_market_snapshot(
+                config,
+                on_fetch=lambda _s, _t: None,
+                on_indicators=lambda _c: self._set_stage("indicators", "active", "حساب المؤشرات الفنية..."),
+                use_cache=config.get("decision_engine", {}).get("snapshot_cache", True),
+            )
+            df = snapshot.df
+            row = snapshot.row
+            tick = snapshot.tick
+            mtf_data = snapshot.mtf_data
+            condition = snapshot.condition
+            session = snapshot.session
+            prompt_precomputed = snapshot.precomputed
+            symbol = snapshot.symbol
+            tf = snapshot.timeframe
 
             memory = TradeMemoryEngine()
             calendar = EconomicCalendar()
 
-            if is_threading_enabled(config):
-                loaded = run_parallel({
-                    "primary": _load_primary,
-                    "mtf": lambda: MTFAnalyzer(symbol).analyze_all_timeframes(),
-                }, config=config, prefix="AnalysisFetch")
-                df, tick = loaded["primary"]
-                mtf_data = loaded["mtf"]
-            else:
-                df, tick = _load_primary()
-                mtf_data = MTFAnalyzer(symbol).analyze_all_timeframes()
-
-            quality_ok = validate_data_quality(df, min_bars=50)
-
             with self._lock:
-                self.state["data_sources"] = [
-                    {"name": "MT5 Historical", "symbol": symbol, "timeframe": tf, "bars": len(df),
-                     "from": str(df.index[0]), "to": str(df.index[-1]), "quality_ok": quality_ok},
-                    {"name": "MT5 Live Tick", "bid": tick.get("bid"), "ask": tick.get("ask"),
-                     "spread": round(tick.get("ask", 0) - tick.get("bid", 0), 5)},
-                ]
+                self.state["data_sources"] = snapshot.data_sources
             self._set_stage("fetch", "done", f"تم جلب {len(df)} شمعة")
-
-            # ─── 3. Indicators ──────────────────────────────────
-            self._set_stage("indicators", "active", "حساب المؤشرات الفنية...")
-            df = add_technical_indicators(df)
-            df = enrich_advanced_indicators(df)
-            row = df.iloc[-2]
-            condition = get_market_condition(df)
-            session = get_market_session()
-
-            daily_high = float(df["high"].tail(24).max()) if len(df) >= 24 else float(row["high"])
-            daily_low = float(df["low"].tail(24).min()) if len(df) >= 24 else float(row["low"])
-
-            if is_threading_enabled(config):
-                pre_parts = run_parallel({
-                    "levels": lambda: find_support_resistance(df),
-                    "patterns": lambda: detect_candle_patterns(df),
-                    "rsi_div": lambda: detect_rsi_divergence(df["close"], df["RSI"]),
-                }, config=config, prefix="AnalysisPrecompute")
-                prompt_precomputed = {
-                    **pre_parts,
-                    "daily_high": daily_high,
-                    "daily_low": daily_low,
-                    "fib": calculate_fibonacci_levels(daily_high, daily_low),
-                }
-            else:
-                prompt_precomputed = {
-                    "levels": find_support_resistance(df),
-                    "patterns": detect_candle_patterns(df),
-                    "rsi_div": detect_rsi_divergence(df["close"], df["RSI"]),
-                    "daily_high": daily_high,
-                    "daily_low": daily_low,
-                    "fib": calculate_fibonacci_levels(daily_high, daily_low),
-                }
-
             self._set_stage("indicators", "done", f"حالة السوق: {condition}")
 
             # ─── 4–5. Extract + Understand (متوازي) ────────────────
@@ -578,10 +580,17 @@ class AnalysisJob:
             use_few_shot = model_cfg.get("use_few_shot", False)
             memory_ctx = build_unified_prompt_context(row, condition, memory) or memory.format_for_prompt()
             cal_ctx = calendar.format_for_prompt()
+            ml_ctx = ""
+            if config.get("ml_engine", {}).get("inject_llm_prompt", True):
+                try:
+                    from src.ml_llm_bridge import get_ml_prompt_context
+                    ml_ctx = get_ml_prompt_context(config, row, df)
+                except Exception:
+                    pass
             prompt = convert_to_text_prompt(
                 row, df, symbol=symbol, use_few_shot=use_few_shot,
                 mtf_data=mtf_data, trade_memory_context=memory_ctx,
-                calendar_context=cal_ctx, compact=compact_prompt,
+                calendar_context=cal_ctx, ml_context=ml_ctx, compact=compact_prompt,
                 precomputed=prompt_precomputed,
             )
             with self._lock:
@@ -603,7 +612,7 @@ class AnalysisJob:
                 return atie_runner.analyze_sync(
                     df=df, row=row, symbol=symbol, timeframe=tf,
                     condition=condition, mtf_data=mtf_data, precomputed=prompt_precomputed,
-                    on_layer=self._atie_layer_callback,
+                    on_layer=self._atie_layer_callback, tick=tick,
                 )
 
             def _run_llm_engine():
@@ -651,42 +660,22 @@ class AnalysisJob:
             self._set_stage("intelligence", "done", intel_summary)
             self._ops("اكتمل التحليل المتوازي LLM + ATIE", category="analysis", detail={"duration_ms": inf_ms})
 
-            from src.signal_presenter import build_signal_display, build_explain_prompt
-            display = build_signal_display(signal, condition, session)
-
+            llm_signal = dict(signal)
             with self._lock:
+                self.state["llm_signal"] = llm_signal
                 self.state["reasoning_steps"].append({
                     "step": "استجابة النموذج",
                     "detail": signal.get("reason") or signal.get("raw_response", "")[:300],
                 })
-                self.state["signal_display"] = display
-                self.state["signal_explanation"] = display["summary"]
-                self.state["explanation_loading"] = True
 
             self._set_stage(
                 "inference", "done",
-                f"الإشارة: {signal.get('signal')} | ثقة: {display['confidence_10']}/10 | {_format_duration(inf_ms)}",
+                f"LLM: {llm_signal.get('signal')} | {_format_duration(inf_ms)}",
             )
 
-            def _explain_async():
-                try:
-                    explain_prompt = build_explain_prompt(signal, condition, session)
-                    text = model.explain_signal(explain_prompt)
-                    if text:
-                        with self._lock:
-                            self.state["signal_explanation"] = text
-                finally:
-                    with self._lock:
-                        self.state["explanation_loading"] = False
-
-            threading.Thread(target=_explain_async, daemon=True, name="SignalExplain").start()
-
-            # ─── 9. Conclude + Signal Fusion ────────────────────
+            # ─── 9. Conclude + Signal Fusion (Decision Engine) ───
             self._set_stage("conclude", "active", "دمج الإشارات وحساب الثقة...")
             summary = build_market_summary(row, df, symbol, condition)
-            llm_signal = dict(signal)
-            with self._lock:
-                self.state["llm_signal"] = llm_signal
 
             quant_report = None
             historical_accuracy = None
@@ -710,29 +699,45 @@ class AnalysisJob:
                 from loguru import logger as _qlog
                 _qlog.debug(f"Quant analysis تجاوُز: {qe}")
 
-            news_dir = None
-            try:
-                news_dir = _latest_news_for_decision()
-            except Exception:  # noqa: BLE001
-                news_dir = None
+            news_dir = _latest_news_for_decision()
 
-            from src.signal_fusion import fuse_signals
+            aux = run_auxiliary_engines(config, snapshot, llm_signal=llm_signal, atie_report=atie_report)
+            ml_signal = aux.get("ml_signal")
+            rl_signal = aux.get("rl_signal")
+            anomaly_report = aux.get("anomaly_report")
+            external_ctx = aux.get("external_data")
+            vision_signal = aux.get("vision_signal")
+            anomaly_pause = aux.get("anomaly_pause", False)
+
+            with self._lock:
+                self.state["ml_signal"] = ml_signal
+                self.state["rl_signal"] = rl_signal
+                self.state["anomaly_report"] = anomaly_report
+                self.state["external_data"] = external_ctx
+                self.state["vision_signal"] = vision_signal
+                if vision_signal and vision_signal.get("overlays"):
+                    existing = self.state.get("chart_overlays") or []
+                    self.state["chart_overlays"] = existing + vision_signal["overlays"]
+
+            signal, decision_meta = finalize_decision(
+                llm_signal=llm_signal,
+                atie_report=atie_report,
+                snapshot=snapshot,
+                config=config,
+                quant_report=quant_report,
+                news_context=news_dir,
+                historical_accuracy=historical_accuracy,
+                ml_signal=ml_signal,
+                rl_signal=rl_signal,
+                vision_signal=vision_signal,
+                anomaly_report=anomaly_report,
+                external_ctx=external_ctx,
+                anomaly_pause=anomaly_pause,
+            )
+
             if atie_report.get("enabled"):
-                signal = fuse_signals(
-                    llm_signal, atie_report,
-                    quant_report=quant_report,
-                    news_context=news_dir,
-                    historical_accuracy=historical_accuracy,
-                )
                 signal = _enrich_signal_from_atie(signal, atie_report)
                 signal["_atie_report"] = atie_report
-            else:
-                signal = dict(llm_signal)
-
-            if quant_report:
-                signal["_quant"] = quant_report
-            if news_dir:
-                signal["news_context"] = news_dir
 
             logic = build_decision_logic(signal, row, condition, summary)
             if atie_report.get("enabled"):
@@ -743,58 +748,45 @@ class AnalysisJob:
                         "value": r.get("reason", "")[:100],
                         "weight": r.get("weight", 0),
                     })
+            logic = append_news_quant_logic(signal, logic, news_dir, quant_report)
+
+            for w in decision_meta.get("pre_trade_warnings", []):
+                logic.append({
+                    "rule": f"تحذير ({w.get('level', 'info')})",
+                    "value": w.get("text", "")[:100],
+                    "weight": -0.3 if w.get("level") == "high" else -0.1,
+                })
+
             overlays = _build_chart_overlays(signal, row, df)
-
-            # ─── ربط الأخبار بالقرار الفني ───
-            try:
-                if news_dir and signal.get("signal") in ("BUY", "SELL"):
-                    nd = news_dir.get("direction")
-                    nconf = float(news_dir.get("confidence", 0) or 0)
-                    sig_up = signal["signal"] == "BUY"
-                    news_up = nd == "UP"
-                    news_down = nd == "DOWN"
-                    if (sig_up and news_up) or ((not sig_up) and news_down):
-                        logic.append({"rule": "تأكيد إخباري", "value": news_dir.get("summary", "")[:110],
-                                      "weight": round(0.1 + nconf / 100, 2)})
-                        signal["news_confirms"] = True
-                    elif (sig_up and news_down) or ((not sig_up) and news_up):
-                        if nconf >= 6:
-                            logic.append({"rule": "تحذير: تعارض إخباري", "value": news_dir.get("summary", "")[:110],
-                                          "weight": -round(0.1 + nconf / 100, 2)})
-                            if isinstance(signal.get("adjusted_confidence"), (int, float)):
-                                signal["adjusted_confidence"] = round(signal["adjusted_confidence"] * 0.85, 1)
-                        signal["news_confirms"] = False
-            except Exception as ne:  # noqa: BLE001
-                from loguru import logger as _nlog
-                _nlog.debug(f"News linkage تجاوُز: {ne}")
-
-            # ─── تأكيد/تعارض كمّي ───
-            try:
-                if quant_report and quant_report.get("enabled") and signal.get("signal") in ("BUY", "SELL"):
-                    q_dir = quant_report.get("quant_direction")
-                    q_grade = quant_report["signal_quality"]["grade"]
-                    ev = quant_report["monte_carlo"].get("expected_value_R", 0) if quant_report["monte_carlo"].get("enabled") else 0
-                    signal["quant_confirms"] = (q_dir == signal["signal"])
-                    if q_dir == signal["signal"] and ev > 0.1:
-                        logic.append({"rule": "تأكيد كمّي (Quant)", "value": quant_report["summary"][:110], "weight": 0.2})
-                    elif q_dir != signal["signal"] and q_grade in ("جيدة", "ممتازة"):
-                        logic.append({"rule": "تحذير: تعارض كمّي", "value": quant_report["summary"][:110], "weight": -0.2})
-                        if isinstance(signal.get("adjusted_confidence"), (int, float)):
-                            signal["adjusted_confidence"] = round(signal["adjusted_confidence"] * 0.8, 1)
-            except Exception as qe:  # noqa: BLE001
-                from loguru import logger as _qlog
-                _qlog.debug(f"Quant linkage تجاوُز: {qe}")
+            _present_fused_signal(self, signal, condition, session, model)
 
             # ─── توقعات الأسعار المستقبلية ───
             price_projection = None
             try:
                 from src.price_projection import build_price_projection
+                from src.projection_tracker import get_projection_tracker
+
+                tracker = get_projection_tracker(config)
+                tracker.evaluate_pending(symbol, tf, df)
+                proj_accuracy = tracker.get_historical_accuracy()
+                if proj_accuracy is not None:
+                    historical_accuracy = (
+                        (historical_accuracy + proj_accuracy) / 2
+                        if historical_accuracy is not None
+                        else proj_accuracy
+                    )
+                model_params = tracker.get_model_params()
                 price_projection = build_price_projection(
                     df, row, signal=signal, atie_report=atie_report,
                     llm_signal=llm_signal, quant_report=quant_report,
                     news_context=news_dir, historical_accuracy=historical_accuracy,
-                    timeframe=tf,
+                    timeframe=tf, model_params=model_params,
                 )
+                if price_projection and price_projection.get("enabled"):
+                    rec = tracker.record_prediction(
+                        symbol, tf, price_projection, prediction_type="analysis",
+                    )
+                    price_projection["tracker"] = rec
             except Exception as pe:  # noqa: BLE001
                 from loguru import logger as _plog
                 _plog.debug(f"Price projection تجاوُز: {pe}")
@@ -814,7 +806,7 @@ class AnalysisJob:
 
             with self._lock:
                 self.state["signal"] = signal
-                self.state["fusion"] = fusion_meta
+                self.state["fusion"] = signal.get("fusion")
                 self.state["price_projection"] = price_projection
                 self.state["market_condition"] = condition
                 self.state["session"] = session
@@ -822,6 +814,13 @@ class AnalysisJob:
                 self.state["decision_logic"] = logic
                 self.state["chart_overlays"] = overlays
                 self.state["quant_report"] = quant_report
+                self.state["decision_meta"] = decision_meta
+                self.state["market_quality"] = decision_meta.get("market_quality")
+                self.state["market_regime"] = decision_meta.get("market_regime")
+                self.state["pre_trade_warnings"] = decision_meta.get("pre_trade_warnings")
+                self.state["decision_delta"] = decision_meta.get("decision_delta")
+                self.state["confidence_breakdown"] = decision_meta.get("confidence_breakdown")
+                self.state["explainable_tree"] = decision_meta.get("explainable_tree")
             self._set_stage("conclude", "done", f"قرار: {signal.get('signal')}")
 
             # ─── 10. Knowledge ──────────────────────────────────
@@ -837,28 +836,39 @@ class AnalysisJob:
             self._set_stage("knowledge", "done", f"{len(kb_patterns)} نمط مطابق")
 
             # ─── تنفيذ الصفقة (عند تفعيل التداول الآلي) ───────
+            from src.decision_engine import should_allow_auto_trade
             auto_trade_cfg = config.get("intelligence_engine", {}).get("auto_trade", False)
             auto_execute = auto_trade_cfg or bool(should_auto_execute and should_auto_execute())
             trade_result = None
             if auto_execute and signal.get("signal") not in (None, "HOLD"):
-                trade_result = self._execute_trade(
-                    config=config,
-                    signal=signal,
-                    row=row,
-                    df=df,
-                    condition=condition,
-                    session=session,
-                    mtf_data=mtf_data,
-                    dry_run=bool(is_dry_run and is_dry_run()) if is_dry_run else True,
-                )
+                allowed, block_reason = should_allow_auto_trade(signal, decision_meta, config)
+                if not allowed:
+                    trade_result = {
+                        "success": False,
+                        "reason": block_reason,
+                        "signal": signal,
+                        "dry_run": bool(is_dry_run and is_dry_run()) if is_dry_run else True,
+                    }
+                    detail = f"لم يُنفَّذ: {block_reason}"
+                else:
+                    trade_result = self._execute_trade(
+                        config=config,
+                        signal=signal,
+                        row=row,
+                        df=df,
+                        condition=condition,
+                        session=session,
+                        mtf_data=mtf_data,
+                        dry_run=bool(is_dry_run and is_dry_run()) if is_dry_run else True,
+                    )
+                    if trade_result.get("success"):
+                        detail = f"تم فتح صفقة {signal.get('signal')}"
+                        if trade_result.get("dry_run"):
+                            detail += " (تجريبي)"
+                    else:
+                        detail = trade_result.get("reason", "لم يُنفَّذ")
                 with self._lock:
                     self.state["trade_result"] = trade_result
-                if trade_result.get("success"):
-                    detail = f"تم فتح صفقة {signal.get('signal')}"
-                    if trade_result.get("dry_run"):
-                        detail += " (تجريبي)"
-                else:
-                    detail = trade_result.get("reason", "لم يُنفَّذ")
                 self._set_stage("complete", "done", detail)
             else:
                 # ─── 11. Complete ───────────────────────────────────
@@ -963,6 +973,39 @@ class AnalysisJob:
         )
 
 
+def _present_fused_signal(
+    job: "AnalysisJob",
+    signal: dict,
+    condition: str,
+    session: str,
+    model: Any,
+) -> None:
+    """بناء العرض والشرح بعد دمج الإشارات — وليس قبلها."""
+    from src.signal_presenter import build_signal_display, build_explain_prompt
+
+    display = build_signal_display(signal, condition, session)
+    with job._lock:
+        job.state["signal_display"] = display
+        job.state["signal_explanation"] = display["summary"]
+        job.state["explanation_loading"] = bool(model)
+
+    if not model:
+        return
+
+    def _explain_async() -> None:
+        try:
+            explain_prompt = build_explain_prompt(signal, condition, session)
+            text = model.explain_signal(explain_prompt)
+            if text:
+                with job._lock:
+                    job.state["signal_explanation"] = text
+        finally:
+            with job._lock:
+                job.state["explanation_loading"] = False
+
+    threading.Thread(target=_explain_async, daemon=True, name="SignalExplain").start()
+
+
 def _latest_news_for_decision() -> Optional[dict]:
     """آخر توقّع إخباري لربطه بقرار التداول (إصلاح P12)."""
     try:
@@ -1041,6 +1084,18 @@ def _save_last_analyze(state: dict) -> None:
             "price_projection": state.get("price_projection"),
             "fusion": state.get("fusion"),
             "parallel_status": state.get("parallel_status"),
+            "ml_signal": state.get("ml_signal"),
+            "rl_signal": state.get("rl_signal"),
+            "vision_signal": state.get("vision_signal"),
+            "anomaly_report": state.get("anomaly_report"),
+            "external_data": state.get("external_data"),
+            "decision_meta": state.get("decision_meta"),
+            "market_quality": state.get("market_quality"),
+            "market_regime": state.get("market_regime"),
+            "pre_trade_warnings": state.get("pre_trade_warnings"),
+            "decision_delta": state.get("decision_delta"),
+            "confidence_breakdown": state.get("confidence_breakdown"),
+            "explainable_tree": (state.get("decision_meta") or {}).get("explainable_tree"),
             "completed_at": state.get("completed_at"),
             "total_duration_ms": state.get("total_duration_ms"),
         }

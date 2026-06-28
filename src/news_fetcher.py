@@ -42,11 +42,11 @@ NEWS_SOURCES = [
         "weight": 1.2,
     },
     {
-        "id": "kitco",
-        "name": "Kitco Gold News",
-        "url": "https://www.kitco.com/rss/kitconews.xml",
+        "id": "goldseek",
+        "name": "GoldSeek News",
+        "url": "https://news.goldseek.com/rss.xml",
         "category": "economic",
-        "weight": 1.5,
+        "weight": 1.4,
     },
     {
         "id": "cnbc_top",

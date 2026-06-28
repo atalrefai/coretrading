@@ -27,8 +27,10 @@ class AdaptiveKnowledgeStore:
         cfg = config or {}
         self.max_patterns = cfg.get("max_patterns", 200)
         self.min_occurrences = cfg.get("min_occurrences", 3)
+        self.pattern_decay_days = cfg.get("pattern_decay_days", 90)
         self._lock = threading.RLock()
         self._data = self._load()
+        self._learned_report_ids: set[str] = set()
 
     def _load(self) -> dict:
         if self.path.exists():
@@ -67,6 +69,23 @@ class AdaptiveKnowledgeStore:
             self._data["stats"]["last_update"] = datetime.now().isoformat()
             with open(self.path, "w", encoding="utf-8") as f:
                 json.dump(self._data, f, ensure_ascii=False, indent=2)
+
+    def get_calibration_status(self) -> dict:
+        from src.atie_calibration import (
+            build_reliability_diagram,
+            compute_brier_score,
+            detect_concept_drift,
+            ensure_calibration_store,
+        )
+        ensure_calibration_store(self._data)
+        history = self._data.get("calibration_history", [])
+        return {
+            "reliability_diagram": build_reliability_diagram(self._data),
+            "brier_score": compute_brier_score(history),
+            "concept_drift": detect_concept_drift(self._data),
+            "performance_snapshots": self._data.get("performance_snapshots", [])[-30:],
+            "history_count": len(history),
+        }
 
     def get_status(self) -> dict:
         with self._lock:
@@ -134,9 +153,23 @@ class AdaptiveKnowledgeStore:
 
     def _trim_patterns(self) -> None:
         patterns = self._data["discovered_patterns"]
+        if self.pattern_decay_days > 0:
+            cutoff = datetime.now().timestamp() - self.pattern_decay_days * 86400
+            fresh = []
+            for p in patterns:
+                ls = p.get("last_seen") or p.get("discovered_at")
+                try:
+                    if ls and datetime.fromisoformat(ls).timestamp() >= cutoff:
+                        fresh.append(p)
+                    elif p.get("occurrences", 0) >= self.min_occurrences:
+                        fresh.append(p)
+                except (ValueError, TypeError):
+                    fresh.append(p)
+            patterns = fresh
         if len(patterns) > self.max_patterns:
             patterns.sort(key=lambda p: (p.get("confidence", 0), p.get("occurrences", 0)), reverse=True)
-            self._data["discovered_patterns"] = patterns[: self.max_patterns]
+            patterns = patterns[: self.max_patterns]
+        self._data["discovered_patterns"] = patterns
 
     def find_similar_patterns(self, features: dict, threshold: float = 0.75) -> list[dict]:
         """البحث عن أنماط مشابهة بالتشابه الإحصائي."""
@@ -164,7 +197,8 @@ class AdaptiveKnowledgeStore:
             elif isinstance(v, bool):
                 vals.append(1.0 if v else 0.0)
             elif isinstance(v, str):
-                vals.append(hash(v) % 100 / 100.0)
+                h = hashlib.md5(v.encode("utf-8")).hexdigest()
+                vals.append(int(h[:8], 16) / 0xFFFFFFFF)
         return np.array(vals) if vals else np.array([])
 
     @staticmethod
@@ -297,13 +331,29 @@ class AdaptiveKnowledgeStore:
                 pred["price_change_pct"] = round(change_pct, 4)
                 pred["error_rate"] = 0.0 if is_correct else 1.0
                 pred["resolved_at"] = now.isoformat()
-                # تعديل الأوزان فقط للإشارات الاتجاهية (BUY/SELL)
+                try:
+                    from src.atie_calibration import record_calibration_sample
+                    record_calibration_sample(self._data, float(pred.get("confidence", 0) or 0), is_correct)
+                except Exception:
+                    pass
                 if sig in ("BUY", "SELL"):
                     self._adjust_weights_from_prediction(pred, is_correct)
                 resolved += 1
                 correct += 1 if is_correct else 0
 
             if resolved:
+                try:
+                    from src.atie_calibration import (
+                        append_performance_snapshot,
+                        compute_brier_score,
+                        detect_concept_drift,
+                    )
+                    acc = correct / resolved
+                    brier = compute_brier_score(self._data.get("calibration_history", []))
+                    append_performance_snapshot(self._data, acc, brier)
+                    self._data["concept_drift"] = detect_concept_drift(self._data)
+                except Exception:
+                    pass
                 stats = self._data["stats"]
                 stats["predictions_resolved"] = stats.get("predictions_resolved", 0) + resolved
                 stats["predictions_correct"] = stats.get("predictions_correct", 0) + correct
@@ -332,11 +382,35 @@ class AdaptiveKnowledgeStore:
         }
 
     def learn_from_trade(self, trade: dict, prediction_id: Optional[str] = None) -> dict:
-        """التعلم المستمر بعد إغلاق الصفقة."""
+        """التعلم المستمر بعد إغلاق الصفقة — يستخدم SL/TP والربح الفعلي."""
         with self._lock:
             profit = float(trade.get("profit", 0))
-            is_win = profit > 0
-            signal = trade.get("signal", "HOLD")
+            signal = str(trade.get("signal", "HOLD")).upper()
+            entry = float(trade.get("entry_price") or trade.get("entry") or 0)
+            exit_price = float(trade.get("exit_price") or trade.get("close_price") or 0)
+            sl = trade.get("stop_loss")
+            tp = trade.get("take_profit") or trade.get("take_profit_1")
+            close_reason = str(trade.get("close_reason") or trade.get("exit_reason") or "").lower()
+
+            outcome_type = "manual_close"
+            if close_reason in ("sl", "stop_loss", "stop loss") or (
+                sl and exit_price and entry and signal == "BUY" and exit_price <= float(sl) * 1.001
+            ) or (
+                sl and exit_price and entry and signal == "SELL" and exit_price >= float(sl) * 0.999
+            ):
+                outcome_type = "stop_loss_hit"
+                is_win = False
+            elif close_reason in ("tp", "take_profit", "take profit") or (
+                tp and exit_price and entry and signal == "BUY" and exit_price >= float(tp) * 0.999
+            ) or (
+                tp and exit_price and entry and signal == "SELL" and exit_price <= float(tp) * 1.001
+            ):
+                outcome_type = "take_profit_hit"
+                is_win = True
+            else:
+                is_win = profit > 0
+                outcome_type = "win" if is_win else "loss"
+
             patterns_used = trade.get("patterns_used", [])
 
             outcome = {
@@ -344,6 +418,11 @@ class AdaptiveKnowledgeStore:
                 "signal": signal,
                 "profit": profit,
                 "is_win": is_win,
+                "outcome_type": outcome_type,
+                "entry_price": entry or None,
+                "exit_price": exit_price or None,
+                "stop_loss": sl,
+                "take_profit": tp,
                 "confidence": trade.get("confidence", 0),
                 "market_condition": trade.get("market_condition", ""),
             }
@@ -366,15 +445,22 @@ class AdaptiveKnowledgeStore:
                             p["success_rate"] = round(p["wins"] / total, 3)
                         break
 
-            if prediction_id:
+            resolved_pred = False
+            target_id = prediction_id or trade.get("prediction_id") or trade.get("atie_prediction_id")
+            if target_id:
                 for pred in self._data["predictions"]:
-                    if pred.get("id") == prediction_id and not pred.get("resolved"):
-                        pred["resolved"] = True
-                        pred["actual_outcome"] = "win" if is_win else "loss"
-                        expected = pred.get("signal", "HOLD")
-                        pred["error_rate"] = 0.0 if (is_win and expected in ("BUY", "SELL")) else 1.0
-                        self._adjust_weights_from_prediction(pred, is_win)
+                    if pred.get("id") == target_id and not pred.get("resolved"):
+                        self._resolve_prediction_from_trade(pred, is_win, outcome_type, exit_price)
+                        resolved_pred = True
                         break
+
+            if not resolved_pred and signal in ("BUY", "SELL"):
+                for pred in reversed(self._data.get("predictions", [])):
+                    if pred.get("resolved") or pred.get("signal") != signal:
+                        continue
+                    self._resolve_prediction_from_trade(pred, is_win, outcome_type, exit_price)
+                    resolved_pred = True
+                    break
 
             layer_performance = trade.get("layer_scores", {})
             if layer_performance:
@@ -384,9 +470,36 @@ class AdaptiveKnowledgeStore:
             return {
                 "learned": True,
                 "is_win": is_win,
+                "outcome_type": outcome_type,
+                "prediction_resolved": resolved_pred,
                 "patterns_updated": len(patterns_used),
                 "weight_adjustments": dict(self._data.get("layer_weights", {})),
             }
+
+    def _resolve_prediction_from_trade(
+        self,
+        pred: dict,
+        is_win: bool,
+        outcome_type: str,
+        exit_price: float,
+    ) -> None:
+        pred["resolved"] = True
+        pred["actual_outcome"] = "correct" if is_win else "wrong"
+        pred["trade_outcome_type"] = outcome_type
+        pred["price_at_evaluation"] = round(float(exit_price), 2) if exit_price else None
+        pred["error_rate"] = 0.0 if is_win else 1.0
+        pred["resolved_at"] = datetime.now().isoformat()
+        try:
+            from src.atie_calibration import record_calibration_sample
+            record_calibration_sample(
+                self._data,
+                float(pred.get("confidence", 0) or 0),
+                is_win,
+            )
+        except Exception:
+            pass
+        if pred.get("signal") in ("BUY", "SELL"):
+            self._adjust_weights_from_prediction(pred, is_win)
 
     def _adjust_weights_from_prediction(self, pred: dict, is_win: bool) -> None:
         delta = 0.01 if is_win else -0.01
@@ -411,10 +524,17 @@ class AdaptiveKnowledgeStore:
 
     def learn_from_analysis(self, report: dict) -> None:
         """تحديث المعرفة بعد كل تحليل."""
-        # حارس idempotency: يمنع التعلّم المزدوج من نفس التقرير (إصلاح P11)
-        if not report or report.get("_knowledge_learned"):
+        if not report or not report.get("enabled"):
             return
-        report["_knowledge_learned"] = True
+        report_key = report.get("prediction_id") or report.get("generated_at")
+        if not report_key:
+            return
+        with self._lock:
+            if report_key in self._learned_report_ids:
+                return
+            self._learned_report_ids.add(report_key)
+            if len(self._learned_report_ids) > 500:
+                self._learned_report_ids = set(list(self._learned_report_ids)[-500:])
         patterns = report.get("7_ai_discovered_patterns") or report.get("ai_discovered_patterns", [])
         for pattern in patterns:
             self.register_pattern(

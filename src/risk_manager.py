@@ -32,6 +32,9 @@ class RiskConfig:
     mtf_filter_enabled: bool = True
     mtf_min_confluence: float = 50.0
     allowed_sessions: Optional[list] = None
+    volatility_adaptive_enabled: bool = True
+    kelly_sizing_enabled: bool = False
+    kelly_max_risk_pct: float = 1.5
 
 
 @dataclass
@@ -213,6 +216,37 @@ class RiskManager:
             return False, "SL أو TP قريب جداً من سعر الدخول"
         return True, ""
 
+    def get_adaptive_multipliers(self, atr: float, atr_avg: float) -> tuple[float, float, float]:
+        """
+        مضاعفات SL/TP/Trail تكيفية حسب نسبة التقلب اللحظي.
+
+        Returns:
+            (sl_mult, tp_mult, trail_mult)
+        """
+        if not self.config.volatility_adaptive_enabled or atr_avg <= 0:
+            return (
+                self.config.atr_sl_multiplier,
+                self.config.atr_tp_multiplier,
+                self.config.trail_atr_multiplier,
+            )
+        ratio = atr / atr_avg
+        if ratio > 1.5:
+            return 2.0, 4.0, 2.0
+        if ratio < 0.7:
+            return 1.2, 2.0, 1.0
+        return self.config.atr_sl_multiplier, self.config.atr_tp_multiplier, self.config.trail_atr_multiplier
+
+    def get_adaptive_risk_scale(self, atr: float, atr_avg: float) -> float:
+        """معامل تخفيض/زيادة المخاطرة حسب التقلب."""
+        if not self.config.volatility_adaptive_enabled or atr_avg <= 0:
+            return 1.0
+        ratio = atr / atr_avg
+        if ratio > 1.5:
+            return 0.5
+        if ratio < 0.7:
+            return 1.1
+        return 1.0
+
     def calculate_sl_tp(
         self,
         signal: str,
@@ -220,9 +254,11 @@ class RiskManager:
         atr: float,
         stop_loss: Optional[float] = None,
         take_profit: Optional[float] = None,
+        atr_avg: Optional[float] = None,
     ) -> Tuple[float, float]:
-        sl_dist = atr * self.config.atr_sl_multiplier
-        tp_dist = atr * self.config.atr_tp_multiplier
+        sl_mult, tp_mult, _ = self.get_adaptive_multipliers(atr, atr_avg or atr)
+        sl_dist = atr * sl_mult
+        tp_dist = atr * tp_mult
         stop_loss = self._sanitize_stop_loss(signal, entry_price, stop_loss)
 
         if signal == "BUY":
@@ -278,6 +314,29 @@ class RiskManager:
         lot = round(lot / step) * step
         return round(lot, 2)
 
+    def resolve_risk_percent(self, signal: Optional[dict], default_risk: float) -> float:
+        """اختيار نسبة المخاطرة: Kelly من ATIE إن مُفعّل، وإلا الافتراضي."""
+        base = min(float(default_risk), self.config.max_risk_per_trade)
+        if not signal or not self.config.kelly_sizing_enabled:
+            return base
+
+        ev = {}
+        atie = signal.get("_atie_report") or {}
+        ev = atie.get("20_expected_value") or atie.get("24_position_sizing") or {}
+        if not ev:
+            ev = signal.get("expected_value") or signal.get("position_sizing") or {}
+
+        kelly_risk = ev.get("recommended_risk_pct")
+        if kelly_risk is None:
+            return base
+
+        kelly_risk = float(kelly_risk)
+        cap = min(self.config.max_risk_per_trade, self.config.kelly_max_risk_pct)
+        resolved = min(max(kelly_risk, 0.05), cap)
+        if resolved < base:
+            return base
+        return round(resolved, 2)
+
     def can_trade(
         self,
         signal: dict,
@@ -321,10 +380,13 @@ class RiskManager:
             tp1=tp1 or tp, tp2=tp2, tp3=tp3,
         )
 
-    def trailing_stop(self, state: PositionState, current_price: float, atr: float) -> float:
+    def trailing_stop(
+        self, state: PositionState, current_price: float, atr: float, atr_avg: Optional[float] = None,
+    ) -> float:
         if not self.config.trailing_stop_enabled:
             return state.sl
-        trail_dist = atr * self.config.trail_atr_multiplier
+        _, _, trail_mult = self.get_adaptive_multipliers(atr, atr_avg or atr)
+        trail_dist = atr * trail_mult
         if state.signal == "BUY":
             profit = current_price - state.entry_price
             if profit > 0:
@@ -437,4 +499,11 @@ def build_risk_manager_from_config(config: dict) -> "RiskManager":
         mtf_filter_enabled=upgrades.get("mtf_enabled", True),
         mtf_min_confluence=float(upgrades.get("mtf_min_confluence", 50)),
         allowed_sessions=upgrades.get("allowed_sessions"),
+        volatility_adaptive_enabled=upgrades.get("volatility_adaptive", True),
+        kelly_sizing_enabled=bool(
+            config.get("intelligence_engine", {}).get("kelly_sizing_enabled", False)
+        ),
+        kelly_max_risk_pct=float(
+            config.get("intelligence_engine", {}).get("kelly_max_risk_pct", 1.5)
+        ),
     ), news_fetcher=EconomicCalendar())

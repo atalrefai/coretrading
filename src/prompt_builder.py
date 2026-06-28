@@ -82,6 +82,7 @@ def build_enhanced_prompt(
     mtf_data: Optional[dict] = None,
     trade_memory_context: str = "",
     calendar_context: str = "",
+    ml_context: str = "",
     use_few_shot: bool = False,
     use_json_output: bool = True,
     compact: bool = False,
@@ -184,6 +185,7 @@ OUTPUT FORMAT (strictly JSON):
 
     memory_block = _trim_context(trade_memory_context or "=== RECENT PERFORMANCE: No history yet ===", compact)
     calendar_block = _trim_context(calendar_context or "=== ECONOMIC CALENDAR: Not loaded ===", compact)
+    ml_block = _trim_context(ml_context, compact) if ml_context else ""
 
     candle_block = (
         f"إغلاق {row['close']:.2f} | {CONDITION_LABELS.get(condition, condition)} | "
@@ -214,6 +216,8 @@ Price Action: {_candle_description(row)}"""
 
 {calendar_block}
 
+{ml_block}
+
 {candle_block}
 
 ═══ المطلوب ═══
@@ -236,6 +240,7 @@ def convert_to_text_prompt(
     mtf_data: Optional[dict] = None,
     trade_memory_context: str = "",
     calendar_context: str = "",
+    ml_context: str = "",
     enhanced: bool = True,
     compact: bool = True,
     precomputed: Optional[dict] = None,
@@ -247,6 +252,7 @@ def convert_to_text_prompt(
             mtf_data=mtf_data,
             trade_memory_context=trade_memory_context,
             calendar_context=calendar_context,
+            ml_context=ml_context,
             use_few_shot=use_few_shot,
             use_json_output=True,
             compact=compact,

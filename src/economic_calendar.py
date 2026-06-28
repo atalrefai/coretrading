@@ -2,23 +2,70 @@
 economic_calendar.py — التقويم الاقتصادي للأحداث عالية التأثير
 """
 
-import json
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import requests
 from loguru import logger
 
+from src.feed_cache import get_stale_payload, save_entry
+
 FF_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
+FF_URL_ALT = "https://cdn-nfs.faireconomy.media/ff_calendar_thisweek.json"
+CACHE_NS = "calendar"
 
 
 class EconomicCalendar:
     """يجلب الأحداث الاقتصادية ويُنسّقها للـ Prompt."""
 
-    def __init__(self, cache_minutes: int = 30):
+    def __init__(self, cache_minutes: int = 120):
         self._cache: Optional[list] = None
         self._cache_time: Optional[datetime] = None
         self._cache_minutes = cache_minutes
+
+    def _parse_raw_events(self, raw: list) -> list:
+        events = []
+        for e in raw:
+            impact = str(e.get("impact", "")).lower()
+            if impact not in ("high", "3"):
+                continue
+            dt_str = e.get("date", "")
+            try:
+                event_dt = datetime.fromisoformat(dt_str.replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            events.append({
+                "time": event_dt.strftime("%H:%M UTC"),
+                "datetime": event_dt,
+                "currency": e.get("country", e.get("currency", "")),
+                "event": e.get("title", e.get("name", "")),
+                "impact": "HIGH",
+                "forecast": e.get("forecast", "—"),
+                "previous": e.get("previous", "—"),
+            })
+        return events
+
+    @staticmethod
+    def _serialize_events(events: list) -> list:
+        rows = []
+        for e in events:
+            row = dict(e)
+            dt = row.get("datetime")
+            if isinstance(dt, datetime):
+                row["datetime"] = dt.isoformat()
+            rows.append(row)
+        return rows
+
+    @staticmethod
+    def _deserialize_events(rows: list) -> list:
+        out = []
+        for e in rows:
+            row = dict(e)
+            dt = row.get("datetime")
+            if isinstance(dt, str):
+                row["datetime"] = datetime.fromisoformat(dt.replace("Z", "+00:00"))
+            out.append(row)
+        return out
 
     def _fetch_events(self) -> list:
         now = datetime.now(timezone.utc)
@@ -26,35 +73,25 @@ class EconomicCalendar:
             if (now - self._cache_time).total_seconds() < self._cache_minutes * 60:
                 return self._cache
 
-        try:
-            resp = requests.get(FF_URL, timeout=10)
-            resp.raise_for_status()
-            raw = resp.json()
-            events = []
-            for e in raw:
-                impact = str(e.get("impact", "")).lower()
-                if impact not in ("high", "3"):
-                    continue
-                dt_str = e.get("date", "")
-                try:
-                    event_dt = datetime.fromisoformat(dt_str.replace("Z", "+00:00"))
-                except ValueError:
-                    continue
-                events.append({
-                    "time": event_dt.strftime("%H:%M UTC"),
-                    "datetime": event_dt,
-                    "currency": e.get("country", e.get("currency", "")),
-                    "event": e.get("title", e.get("name", "")),
-                    "impact": "HIGH",
-                    "forecast": e.get("forecast", "—"),
-                    "previous": e.get("previous", "—"),
-                })
-            self._cache = events
-            self._cache_time = now
-            return events
-        except Exception as ex:
-            logger.warning(f"فشل جلب التقويم الاقتصادي: {ex}")
-            return self._cache or []
+        for url in (FF_URL, FF_URL_ALT):
+            try:
+                resp = requests.get(url, timeout=12)
+                resp.raise_for_status()
+                events = self._parse_raw_events(resp.json())
+                self._cache = events
+                self._cache_time = now
+                save_entry(CACHE_NS, "events", self._serialize_events(events), meta={"source": url})
+                return events
+            except Exception as ex:
+                logger.warning(f"فشل جلب التقويم من {url}: {ex}")
+
+        if self._cache:
+            return self._cache
+        stale, _ = get_stale_payload(CACHE_NS, "events", self._cache_minutes * 60 * 48)
+        if stale:
+            self._cache = self._deserialize_events(stale)
+            return self._cache
+        return []
 
     def get_todays_events(self, impact: str = "high") -> list:
         events = self._fetch_events()

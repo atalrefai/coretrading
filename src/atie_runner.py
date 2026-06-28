@@ -155,17 +155,25 @@ def build_atie_trade_context(atie_report: Optional[dict]) -> dict:
         "atie_prediction_id": atie_report.get("prediction_id"),
         "patterns_used": patterns_used,
         "layer_scores": atie_report.get("layer_scores", {}),
+        "layer_breakdown": atie_report.get("17_layer_breakdown", []),
         "atie_action": atie_report.get("12_trading_decision", {}).get("action"),
         "atie_confidence": atie_report.get("10_confidence_score", {}).get("overall"),
     }
 
 
 def enrich_market_context(market_context: Optional[dict], signal: dict) -> dict:
-    """دمج سياق ATIE في market_context قبل حفظ الصفقة."""
+    """دمج سياق ATIE والرؤية البصرية في market_context قبل حفظ الصفقة."""
     ctx = dict(market_context or {})
     atie_ctx = signal.get("_atie_context") or build_atie_trade_context(signal.get("_atie_report"))
     if atie_ctx:
         ctx["atie"] = atie_ctx
+    if signal.get("vision_override") or signal.get("vision_decision"):
+        ctx["chart_vision"] = {
+            "signal": signal.get("vision_decision", signal.get("signal")),
+            "confidence": signal.get("vision_confidence"),
+            "contrarian": signal.get("vision_contrarian", signal.get("contrarian_trade")),
+            "crowd": signal.get("vision_crowd"),
+        }
     return ctx
 
 

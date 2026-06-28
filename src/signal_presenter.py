@@ -40,7 +40,8 @@ def build_signal_display(
 ) -> dict:
     """بطاقات منظمة لعرض نتيجة التحليل بدون انتظار استدلال إضافي."""
     sig = str(signal.get("signal", "HOLD")).upper()
-    conf10, conf_label = _fmt_confidence(signal.get("confidence"))
+    conf_raw = signal.get("adjusted_confidence", signal.get("confidence"))
+    conf10, conf_label = _fmt_confidence(conf_raw)
     reason = signal.get("reason") or "لم يُقدّم النموذج سبباً واضحاً."
     invalidation = signal.get("invalidation") or "—"
     trade_type = TRADE_TYPE_AR.get(
@@ -49,6 +50,7 @@ def build_signal_display(
     )
     confluence = signal.get("timeframe_confluence") or []
     rr = signal.get("risk_reward")
+    dl = signal.get("dynamic_levels") or {}
 
     action_hint = {
         "BUY": "النموذج يرى فرصة شراء — راقب نقطة الدخول ووقف الخسارة قبل التنفيذ.",
@@ -118,6 +120,15 @@ def build_signal_display(
         meta.append({"label": "توافق الإطارات", "value": " + ".join(confluence)})
     if rr is not None:
         meta.append({"label": "نسبة المخاطرة/العائد", "value": f"1:{rr}"})
+    elif dl.get("enabled") and dl.get("risk_reward"):
+        meta.append({"label": "نسبة المخاطرة/العائد", "value": f"1:{dl['risk_reward']}"})
+    if dl.get("enabled"):
+        meta.append({
+            "label": "SL/TP ديناميكي",
+            "value": f"ATR×{dl.get('sl_multiplier', '—')} / ×{dl.get('tp_multiplier', '—')}",
+        })
+        if dl.get("method"):
+            meta.append({"label": "طريقة المستويات", "value": dl["method"]})
     if session:
         meta.append({"label": "جلسة التداول", "value": session})
     if market_condition:

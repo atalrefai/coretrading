@@ -12,6 +12,19 @@ import pandas as pd
 from loguru import logger
 
 from src.adaptive_knowledge import AdaptiveKnowledgeStore
+from src.atie_decision import (
+    build_layer_breakdown,
+    compute_composite,
+    compute_expected_value,
+    dedupe_layer_scores,
+    fuse_llm_atie_signals,
+    kelly_fraction,
+    score_layers,
+    score_to_signal,
+    spread_cost_in_r_units,
+)
+from src.atie_plugins import run_registered_layers
+from src.atie_calibration import build_reliability_diagram, calibrate_confidence
 from src.indicators import detect_candle_patterns, find_support_resistance
 
 
@@ -29,10 +42,13 @@ class AdvancedTradingIntelligenceEngine:
     }
 
     def __init__(self, config: Optional[dict] = None) -> None:
-        cfg = (config or {}).get("intelligence_engine", {})
+        self._full_config = config or {}
+        cfg = self._full_config.get("intelligence_engine", {})
         self.enabled = cfg.get("enabled", True)
         self.auto_trade = cfg.get("auto_trade", False)
         self.min_confidence = cfg.get("min_confidence", 0.55)
+        self.prediction_horizon_hours = float(cfg.get("prediction_horizon_hours", 4))
+        self.calibration_min_samples = int(cfg.get("knowledge", {}).get("calibration_min_samples", 8))
         self.knowledge = AdaptiveKnowledgeStore(config=cfg.get("knowledge", {}))
         weights = self.knowledge._data.get("layer_weights", {})
         self.layer_weights = weights if weights else dict(self.LAYER_WEIGHTS_DEFAULT)
@@ -57,8 +73,9 @@ class AdvancedTradingIntelligenceEngine:
         precomputed: Optional[dict] = None,
         llm_signal: Optional[dict] = None,
         on_layer: Optional[Callable[[str, str, str], None]] = None,
+        tick: Optional[dict] = None,
     ) -> dict:
-        """تشغيل التحليل الكامل وإرجاع التقرير بـ 16 قسماً."""
+        """تشغيل التحليل الكامل وإرجاع التقرير."""
         if not self.enabled:
             return {"enabled": False}
 
@@ -77,11 +94,62 @@ class AdvancedTradingIntelligenceEngine:
         ai_patterns = layer_results["ai_patterns"]
         knowledge_ctx = self._build_knowledge_context(patterns, ai_patterns)
 
-        layer_scores = _score_layers(candle, statistical, behavioral, structural, mtf, patterns, knowledge_ctx)
+        layer_scores = score_layers(
+            candle, statistical, behavioral, structural, mtf, patterns, knowledge_ctx,
+        )
+        layer_scores = dedupe_layer_scores(layer_scores)
+        layer_breakdown = build_layer_breakdown(layer_scores, self.layer_weights)
         decision = _build_decision(
             layer_scores, self.layer_weights, candle, statistical,
             behavioral, structural, mtf, patterns, knowledge_ctx, llm_signal,
+            layer_breakdown=layer_breakdown,
         )
+        cal_result = calibrate_confidence(
+            self.knowledge._data,
+            decision.get("confidence", {}).get("overall", 0),
+            min_samples=self.calibration_min_samples,
+        )
+        if cal_result.get("calibrated_available"):
+            decision["confidence"]["overall"] = cal_result["calibrated"]
+            decision["confidence"]["label"] = (
+                "عالية" if cal_result["calibrated"] >= 0.7
+                else "متوسطة" if cal_result["calibrated"] >= 0.45 else "منخفضة"
+            )
+        decision["confidence"]["calibration"] = cal_result
+
+        entry_price = float(row["close"]) if "close" in row else 0.0
+        mgmt_preview = _trade_management_plan(
+            decision, row, statistical,
+        )
+        sl_preview = mgmt_preview.get("stop_loss")
+        spread_r = 0.0
+        if tick and entry_price > 0:
+            bid = float(tick.get("bid") or 0)
+            ask = float(tick.get("ask") or 0)
+            if bid > 0 and ask > 0:
+                spread_r = spread_cost_in_r_units(ask - bid, entry_price, sl_preview or entry_price * 0.995)
+
+        ev_base = compute_expected_value(
+            statistical.get("target_hit_probability", 0.5),
+            statistical.get("risk_reward_ratio", 2.0),
+            spread_cost_pct=spread_r,
+        )
+        kelly = kelly_fraction(
+            statistical.get("target_hit_probability", 0.5),
+            statistical.get("risk_reward_ratio", 2.0),
+        )
+        expected_value_section = {**ev_base, **kelly, "spread_cost_r": round(spread_r, 4)}
+
+        plugin_layers = run_registered_layers(df, row, config=self._full_config)
+        session_section = plugin_layers.get("session") or {}
+        if session_section.get("recommendation") == "avoid":
+            audit = decision.setdefault("audit", {})
+            audit["session_gate"] = "avoid"
+            decision.setdefault("reasons", []).append({
+                "source": "session",
+                "reason": session_section.get("note", "جلسة ضعيفة"),
+                "weight": -0.15,
+            })
         ai_discoveries = _build_ai_discoveries(
             candle, statistical, behavioral, structural, mtf, patterns, ai_patterns, decision,
         )
@@ -109,9 +177,25 @@ class AdvancedTradingIntelligenceEngine:
             "14_trade_management_plan": _trade_management_plan(decision, row, statistical),
             "15_reasons_behind_decision": decision.get("reasons", []),
             "16_learning_updates": learning_updates,
+            "17_layer_breakdown": layer_breakdown,
+            "18_decision_audit": decision.get("audit", {}),
+            "19_mtf_detail": _build_mtf_report_section(mtf_data, mtf),
+            "20_expected_value": expected_value_section,
+            "21_calibration": {
+                **cal_result,
+                "reliability_diagram": build_reliability_diagram(self.knowledge._data),
+            },
+            "23_session": session_section,
+            "24_position_sizing": {
+                "method": "half_kelly",
+                "recommended_risk_pct": expected_value_section.get("recommended_risk_pct"),
+                "full_kelly": expected_value_section.get("full_kelly"),
+                "spread_cost_r": expected_value_section.get("spread_cost_r"),
+            },
             "layer_scores": layer_scores,
             "new_knowledge": new_knowledge,
             "prediction_id": None,
+            "report_version": 4,
         }
 
         try:
@@ -121,7 +205,7 @@ class AdvancedTradingIntelligenceEngine:
                 "scenario": decision.get("decision", {}).get("primary_scenario", ""),
                 "layers_used": list(layer_scores.keys()),
                 "price": float(row["close"]) if "close" in row else None,
-                "horizon_hours": 4,
+                "horizon_hours": self.prediction_horizon_hours,
             })
             report["prediction_id"] = pred_id
             # ملاحظة: التعلّم من التحليل يتم عبر schedule_knowledge_update لدى المُستدعي
@@ -216,36 +300,8 @@ class AdvancedTradingIntelligenceEngine:
         }
 
     def fuse_with_llm_signal(self, atie_report: dict, llm_signal: dict) -> dict:
-        """دمج قرار ATIE مع إشارة LLM."""
-        if not atie_report or not atie_report.get("enabled"):
-            return llm_signal
-
-        atie_action = atie_report.get("12_trading_decision", {}).get("action", "HOLD")
-        atie_conf = atie_report.get("10_confidence_score", {}).get("overall", 0)
-        llm_action = llm_signal.get("signal", "HOLD")
-        llm_conf = float(llm_signal.get("confidence", 5))
-        if llm_conf > 10:
-            llm_conf = llm_conf / 10
-
-        fused = dict(llm_signal)
-        if atie_action == llm_action and atie_action != "HOLD":
-            fused_conf = min(10, (atie_conf * 10 + llm_conf) / 2 * 1.1)
-            fused["confidence"] = round(fused_conf, 1)
-            fused["atie_boost"] = True
-            fused["reason"] = (fused.get("reason", "") + " | تأكيد محرك الذكاء التداولي.").strip()
-        elif atie_action != "HOLD" and llm_action == "HOLD" and atie_conf >= self.min_confidence:
-            fused["signal"] = atie_action
-            fused["confidence"] = round(atie_conf * 10, 1)
-            fused["atie_override"] = True
-            fused["reason"] = atie_report.get("15_reasons_behind_decision", [{}])[0].get("reason", "إشارة ATIE")
-        elif atie_action != llm_action and atie_action != "HOLD" and llm_action != "HOLD":
-            fused["confidence"] = round(min(llm_conf, atie_conf * 10) * 0.7, 1)
-            fused["atie_conflict"] = True
-            fused["reason"] = (fused.get("reason", "") + " | تعارض بين ATIE وLLM — حذر.").strip()
-
-        fused["atie_decision"] = atie_action
-        fused["atie_confidence"] = round(atie_conf, 3)
-        return fused
+        """دمج قرار ATIE مع إشارة LLM — مسار موحّد عبر atie_decision."""
+        return fuse_llm_atie_signals(llm_signal, atie_report, self.min_confidence)
 
 
 # ─── Candlestick Intelligence ────────────────────────────────────────────────
@@ -340,6 +396,8 @@ def _analyze_statistical(df: pd.DataFrame, row: pd.Series) -> dict:
     rr_ratio = reward / risk if risk > 0 else 0
 
     return {
+        "_trend": trend,
+        "trend_direction": "BUY" if trend > 0 else "SELL" if trend < 0 else "NEUTRAL",
         "trend_continuation_probability": round(trend_continuation, 3),
         "reversal_probability": round(reversal_prob, 3),
         "target_hit_probability": round(target_prob, 3),
@@ -981,77 +1039,52 @@ def _volume_price_correlation(df: pd.DataFrame) -> float:
 
 # ─── Decision Engine ─────────────────────────────────────────────────────────
 
-def _knowledge_layer_score(knowledge_ctx: dict) -> float:
-    """درجة طبقة المعرفة من الأنماط المطابقة (إصلاح P7).
 
-    تجمع اتجاه كل نمط مطابق مرجّحاً بمعدّل نجاحه وثقته بدل القيمة الثابتة 0.5.
-    """
-    if not knowledge_ctx:
-        return 0.5
-    pats = list(knowledge_ctx.get("matching_patterns", [])) + list(knowledge_ctx.get("current_patterns", []))
-    num = 0.0
-    den = 0.0
-    for p in pats:
-        if not isinstance(p, dict):  # active_patterns قد تكون أسماء نصّية — تُتجاهَل
+def _build_mtf_report_section(mtf_data: dict, mtf_layer: dict) -> dict:
+    """قسم MTF للتقرير والDashboard."""
+    if not mtf_data and not mtf_layer.get("available"):
+        return {"available": False, "summary": "بيانات MTF غير متوفرة"}
+    raw_tfs = (mtf_data or {}).get("timeframes", {})
+    rows = []
+    for tf, data in raw_tfs.items():
+        if not isinstance(data, dict):
             continue
-        direction = str(p.get("direction", "")).upper()
-        if direction not in ("BUY", "SELL", "BULLISH", "BEARISH"):
-            continue
-        sr = float(p.get("success_rate", 0.5) or 0.5)
-        conf = float(p.get("confidence", 0.5) or 0.5)
-        bullish = direction in ("BUY", "BULLISH")
-        # انحراف عن الحياد بحسب جودة النمط
-        bias = 0.5 + (sr - 0.5) * (1 if bullish else -1)
-        num += bias * conf
-        den += conf
-    return round(num / den, 3) if den > 0 else 0.5
-
-
-def _score_layers(candle, statistical, behavioral, structural, mtf, patterns, knowledge_ctx=None) -> dict:
-    def _bias_score(bias: str) -> float:
-        return {"BUY": 0.8, "SELL": 0.2, "NEUTRAL": 0.5, "BULLISH": 0.75, "BEARISH": 0.25}.get(bias, 0.5)
-
+        rows.append({
+            "timeframe": tf,
+            "trend": data.get("trend", "NEUTRAL"),
+            "rsi": data.get("rsi"),
+            "macd": data.get("macd_signal"),
+            "adx": data.get("adx"),
+            "close": data.get("close"),
+            "pattern": data.get("candle_pattern"),
+        })
     return {
-        "candlestick": _bias_score(candle.get("bias", "NEUTRAL")),
-        "statistical": statistical.get("trend_continuation_probability", 0.5),
-        "behavioral": _bias_score(behavioral.get("bias", "NEUTRAL")),
-        "structural": _bias_score(structural.get("bias", "NEUTRAL")),
-        "mtf": mtf.get("confluence_score", 50) / 100 if mtf.get("available") else 0.5,
-        "patterns": max((p.get("success_rate", 0.5) for p in patterns.get("discovered_patterns", [])), default=0.5),
-        "knowledge": _knowledge_layer_score(knowledge_ctx),
+        "available": bool(mtf_layer.get("available") or rows),
+        "confluence_score": (mtf_data or {}).get("confluence_score", mtf_layer.get("confluence_score")),
+        "recommended_action": (mtf_data or {}).get("recommended_action", mtf_layer.get("consensus_action")),
+        "primary_trend": mtf_layer.get("primary_trend"),
+        "signal_alignment": mtf_layer.get("signal_alignment"),
+        "timeframes": rows,
+        "layer_bias": mtf_layer.get("bias"),
+        "summary": mtf_layer.get("summary", ""),
     }
 
 
 def _build_decision(
     layer_scores, weights, candle, statistical, behavioral,
     structural, mtf, patterns, knowledge_ctx, llm_signal,
+    layer_breakdown=None,
 ) -> dict:
-    weighted_sum = 0.0
-    total_weight = 0.0
-    for layer, score in layer_scores.items():
-        w = weights.get(layer, 0.1)
-        weighted_sum += score * w
-        total_weight += w
-    composite = weighted_sum / total_weight if total_weight > 0 else 0.5
-
-    if llm_signal:
-        llm_conf = float(llm_signal.get("confidence", 5))
-        if llm_conf > 10:
-            llm_conf /= 10
-        llm_dir = llm_signal.get("signal", "HOLD")
-        llm_score = 0.8 if llm_dir == "BUY" else 0.2 if llm_dir == "SELL" else 0.5
-        composite = 0.6 * composite + 0.4 * llm_score
-
-    if composite >= 0.62:
-        action = "BUY"
-    elif composite <= 0.38:
-        action = "SELL"
-    else:
-        action = "HOLD"
-
+    composite = compute_composite(layer_scores, weights, llm_signal, llm_blend=0.35 if llm_signal else 0.0)
+    action = score_to_signal(composite)
     confidence = abs(composite - 0.5) * 2
     primary_scenario = _primary_scenario(action, statistical, behavioral, structural)
     alternatives = _alternative_scenarios(statistical, behavioral, structural, mtf)
+
+    layer_conflicts = [
+        row for row in (layer_breakdown or [])
+        if row.get("direction") not in ("NEUTRAL",) and row.get("signal") != action and action != "HOLD"
+    ]
 
     reasons = []
     if candle.get("bias") != "NEUTRAL":
@@ -1064,6 +1097,18 @@ def _build_decision(
         reasons.append({"source": "MTF", "reason": mtf.get("summary", ""), "weight": weights.get("mtf", 0.15)})
     for p in patterns.get("discovered_patterns", [])[:2]:
         reasons.append({"source": "نمط مكتشف", "reason": f"{p['name']} (نجاح {p.get('success_rate', 0):.0%})", "weight": weights.get("patterns", 0.15)})
+
+    audit = {
+        "composite_score": composite,
+        "layer_conflicts_count": len(layer_conflicts),
+        "layer_conflicts": layer_conflicts[:5],
+        "llm_influenced": bool(llm_signal),
+        "dominant_layers": sorted(
+            layer_breakdown or [],
+            key=lambda r: abs(r.get("contribution", 0.5) - 0.5),
+            reverse=True,
+        )[:3],
+    }
 
     return {
         "confidence": {
@@ -1079,6 +1124,7 @@ def _build_decision(
         },
         "alternatives": alternatives,
         "reasons": reasons,
+        "audit": audit,
     }
 
 

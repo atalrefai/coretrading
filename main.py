@@ -91,9 +91,9 @@ def build_model(config: dict, model_path: str = None, gpu_layers: int = None) ->
 
 
 def run_analyze(config: dict, symbol: str, model_path: str, gpu_layers: int) -> None:
-    """تحليل مرة واحدة بدون تنفيذ — مع محرك ATIE."""
+    """تحليل مرة واحدة بدون تنفيذ — نفس مسار لوحة التحكم."""
     trading = config.get("trading", {})
-    tf      = trading.get("timeframe", "H1")
+    symbol = symbol or trading.get("symbol", "XAUUSD")
 
     mt5_cfg = config.get("mt5", {})
     password = get_mt5_password(
@@ -108,70 +108,36 @@ def run_analyze(config: dict, symbol: str, model_path: str, gpu_layers: int) -> 
         raise SystemExit(1)
 
     try:
-        from src.indicators import (
-            find_support_resistance, detect_candle_patterns,
-            detect_rsi_divergence, calculate_fibonacci_levels,
-        )
-        from src.atie_runner import ATIERunner
+        from src.analyze_runner import run_sync_market_analysis
 
-        df = fetch_historical_data(symbol, tf, bars=500)
-        if not validate_data_quality(df, min_bars=200):
-            raise SystemExit(1)
+        def _get_model():
+            return build_model(config, model_path, gpu_layers), None
 
-        df = add_technical_indicators(df)
-        df = enrich_advanced_indicators(df)
-        row = df.iloc[-2]
-
-        mtf = MTFAnalyzer(symbol).analyze_all_timeframes()
-        memory = TradeMemoryEngine()
-        calendar = EconomicCalendar()
-        from src.learning_bridge import build_unified_prompt_context
-        condition = get_market_condition(df)
-
-        precomputed = {
-            "levels": find_support_resistance(df),
-            "patterns": detect_candle_patterns(df),
-            "rsi_div": detect_rsi_divergence(df["close"], df["RSI"]),
-            "daily_high": float(df["high"].tail(24).max()),
-            "daily_low": float(df["low"].tail(24).min()),
-            "fib": calculate_fibonacci_levels(
-                float(df["high"].tail(24).max()), float(df["low"].tail(24).min())
-            ),
-        }
-
-        atie_runner = ATIERunner.get(config)
-        atie_report = atie_runner.analyze_sync(
-            df=df, row=row, symbol=symbol, timeframe=tf,
-            condition=condition, mtf_data=mtf, precomputed=precomputed,
-        )
-        atie_runner.schedule_knowledge_update(atie_report)
-
-        model = build_model(config, model_path, gpu_layers)
-        prompt = convert_to_text_prompt(
-            row, df, symbol=symbol,
-            mtf_data=mtf,
-            trade_memory_context=build_unified_prompt_context(row, condition, memory, config) or memory.format_for_prompt(),
-            calendar_context=calendar.format_for_prompt(),
-            use_few_shot=config.get("model", {}).get("use_few_shot", False),
-        )
-
-        signal = model.analyze_market(prompt, entry_price=float(row["close"]))
-        if atie_report.get("enabled"):
-            signal = atie_runner.fuse_signal(atie_report, signal)
-
+        result = run_sync_market_analysis(config, _get_model, symbol=symbol)
+        signal = result["signal"]
+        atie_report = result.get("atie_report") or {}
         exec_sum = atie_report.get("1_executive_summary", {}) if atie_report.get("enabled") else {}
+        mqs = result.get("market_quality") or {}
+        regime = result.get("market_regime") or {}
 
         click.echo("\n═══ نتيجة التحليل ═══")
         click.echo(f"الرمز:        {symbol}")
-        click.echo(f"حالة السوق:   {condition}")
+        click.echo(f"حالة السوق:   {result.get('market_condition')}")
+        if regime.get("ar"):
+            click.echo(f"النظام:       {regime.get('ar')}")
+        if mqs.get("enabled"):
+            click.echo(f"جودة السوق:  MQS {mqs.get('score')} ({mqs.get('grade')})")
         if exec_sum:
             click.echo(f"ATIE:         {exec_sum.get('headline', '—')}")
         click.echo(f"الإشارة:      {signal['signal']}")
-        click.echo(f"الثقة:        {signal['confidence']}/10")
+        click.echo(f"الثقة:        {signal.get('adjusted_confidence', signal.get('confidence'))}/10")
+        if signal.get("calibration"):
+            cal = signal["calibration"]
+            click.echo(f"معايرة:       ×{cal.get('multiplier')} (WR {cal.get('win_rate')}%)")
         click.echo(f"وقف الخسارة: {signal.get('stop_loss', '—')}")
         click.echo(f"جني الأرباح: {signal.get('take_profit', '—')}")
         click.echo(f"السبب:        {signal.get('reason', '—')}")
-        click.echo(f"وقت المعالجة: {signal.get('inference_ms', 0)}ms")
+        click.echo(f"وقت المعالجة: {result.get('total_duration_ms', 0)}ms")
         click.echo("")
         click.echo("💡 نفس التحليل متاح في لوحة التحكم:")
         web = config.get("web", {})
@@ -226,6 +192,118 @@ def run_backtest(
         )
         backtester.run(df)
 
+    finally:
+        shutdown_mt5()
+
+
+def run_train_ml(config: dict, symbol: str, bars: int = None) -> None:
+    """تدريب نماذج ML + RL على بيانات MT5 (Rolling Window)."""
+    from src.data_fetcher import fetch_historical_data, initialize_mt5, shutdown_mt5, validate_data_quality
+    from src.indicators import add_technical_indicators, enrich_advanced_indicators
+    from src.ml_trainer import MLTrainer
+    from src.ml_rl_agent import RLTradingAgent
+    from src.ml_features import available_feature_columns
+    from src.external_data import ExternalDataFetcher
+    from src.ml_predictor import MLPredictorEngine
+
+    trading = config.get("trading", {})
+    tf = trading.get("timeframe", "H1")
+    bars = bars or config.get("ml_engine", {}).get("rolling_window_bars", 5000)
+    mt5_cfg = config.get("mt5", {})
+
+    if not initialize_mt5(
+        login=mt5_cfg.get("login", 0),
+        password=get_mt5_password(
+            mt5_cfg.get("password", ""),
+            use_keyring=config.get("security", {}).get("use_keyring", False),
+        ),
+        server=mt5_cfg.get("server", ""),
+    ):
+        raise SystemExit(1)
+
+    try:
+        df = fetch_historical_data(symbol, tf, bars=bars)
+        if not validate_data_quality(df, min_bars=500):
+            raise SystemExit(1)
+        df = add_technical_indicators(df)
+        df = enrich_advanced_indicators(df)
+
+        from src.ml_features import apply_ml_feature_pipeline
+
+        ext = ExternalDataFetcher(config)
+        dxy = ext.fetch_dxy_series(len(df))
+        spot = float(df["close"].iloc[-1]) if len(df) else 0.0
+        gc_spread = ext.fetch_gc_spot_spread(spot) if spot > 0 else None
+        gc_series = ext.fetch_gc_spread_series(len(df), df["close"])
+        df = apply_ml_feature_pipeline(
+            df, config=config, dxy_series=dxy, gc_spread=gc_spread,
+            gc_spread_series=gc_series, symbol=symbol, timeframe=tf,
+        )
+
+        trainer = MLTrainer(config)
+        result = trainer.train_all(df, dxy_series=dxy, gc_spread=gc_spread, gc_spread_series=gc_series)
+        logger.info(f"✅ تدريب ML: {len(result.get('models', {}))} نموذج")
+
+        rl_cfg = config.get("ml_engine", {}).get("reinforcement_learning", {})
+        rl_result = None
+        if rl_cfg.get("enabled", True):
+            rl = RLTradingAgent(config)
+            rl_result = rl.train(df, available_feature_columns(df))
+            result["rl"] = rl_result
+            if rl_result.get("policy_network"):
+                result.setdefault("quality", {})["rl_policy_net"] = True
+            logger.info(f"✅ تدريب RL: {rl_result}")
+
+        wf = trainer.walk_forward_validate(df, dxy_series=dxy, gc_spread=gc_spread, gc_spread_series=gc_series)
+        result["walk_forward"] = wf
+        logger.info(f"Walk-Forward: دقة {wf['mean_accuracy']:.2%} ± {wf['std_accuracy']:.2%}")
+
+        meta_path = Path(result.get("meta_path", ""))
+        if meta_path.exists():
+            import json as _json
+            from src.json_utils import json_safe
+            meta = _json.loads(meta_path.read_text(encoding="utf-8"))
+            meta["walk_forward"] = wf
+            if rl_result is not None:
+                meta["rl"] = rl_result
+            from src.ml_features import get_pipeline_health
+            meta["pipeline_health"] = get_pipeline_health(meta)
+            meta_path.write_text(
+                _json.dumps(json_safe(meta), indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+
+        MLPredictorEngine.get(config).load_models(force=True)
+        logger.info("📦 النماذج جاهزة للاستدلال")
+    finally:
+        shutdown_mt5()
+
+
+def run_train_vision_cnn(config: dict, symbol: str) -> None:
+    """تدريب CNN لصور الشارت من بيانات MT5."""
+    from src.data_fetcher import initialize_mt5, shutdown_mt5
+    from src.vision_cnn_trainer import VisionCNNTrainer
+
+    mt5_cfg = config.get("mt5", {})
+    if not initialize_mt5(
+        login=mt5_cfg.get("login", 0),
+        password=get_mt5_password(
+            mt5_cfg.get("password", ""),
+            use_keyring=config.get("security", {}).get("use_keyring", False),
+        ),
+        server=mt5_cfg.get("server", ""),
+    ):
+        raise SystemExit(1)
+    try:
+        result = VisionCNNTrainer(config).train()
+        if result.get("enabled"):
+            logger.info(
+                f"✅ Vision CNN: val_acc={result.get('val_accuracy', 0):.1%} "
+                f"samples={result.get('samples', 0)}"
+            )
+        else:
+            logger.error(f"❌ Vision CNN: {result.get('error', 'unknown')}")
+            raise SystemExit(1)
     finally:
         shutdown_mt5()
 
@@ -337,7 +415,7 @@ def run_trading(
 @click.command()
 @click.option(
     "--mode", "-m",
-    type=click.Choice(["backtest", "demo", "live", "analyze", "dashboard"]),
+    type=click.Choice(["backtest", "demo", "live", "analyze", "dashboard", "train-ml", "train-vision-cnn"]),
     default="analyze",
     help="Run mode",
 )
@@ -383,6 +461,12 @@ def main(
 
     elif mode == "dashboard":
         run_dashboard(cfg, host=host or "127.0.0.1", port=port or 8080, config_path=config)
+
+    elif mode == "train-ml":
+        run_train_ml(cfg, symbol, bars=bars)
+
+    elif mode == "train-vision-cnn":
+        run_train_vision_cnn(cfg, symbol)
 
 
 if __name__ == "__main__":

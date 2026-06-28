@@ -13,6 +13,32 @@ let continuousAnalysis = false;
 let continuousAtieAnalysis = false;
 let lastAnalyzeStatus = null;
 let atieWatchdogInterval = null;
+const workflowScrollKeys = {};
+let lastRenderedAtieReportKey = '';
+
+function atieReportFingerprint(report) {
+  if (!report?.enabled) return '';
+  return JSON.stringify({
+    id: report.prediction_id || '',
+    action: report['12_trading_decision']?.action || '',
+    conf: report['10_confidence_score']?.overall ?? '',
+    headline: report['1_executive_summary']?.headline || '',
+  });
+}
+
+function scrollWorkflowStageIntoView(stagesEl, currentEl) {
+  if (!stagesEl || !currentEl || stagesEl.scrollHeight <= stagesEl.clientHeight) return;
+  const elTop = currentEl.offsetTop;
+  const elBottom = elTop + currentEl.offsetHeight;
+  const viewTop = stagesEl.scrollTop;
+  const viewBottom = viewTop + stagesEl.clientHeight;
+  if (elTop < viewTop || elBottom > viewBottom) {
+    stagesEl.scrollTo({
+      top: Math.max(0, elTop - (stagesEl.clientHeight - currentEl.offsetHeight) / 2),
+      behavior: 'smooth',
+    });
+  }
+}
 let marketLiveInterval = null;
 let monitorInterval = null;
 let profitLiveInterval = null;
@@ -20,8 +46,17 @@ let chartLiveInterval = null;
 let chartOverlays = [];
 let chartLiveEnabled = true;
 let chartViewport = null;
-let overviewChartTf = null;
+let overviewChartTf = 'M5';
 let overviewChartSymbol = null;
+
+const CHART_BARS_PER_DAY = {
+  M1: 1440, M5: 288, M15: 96, M30: 48, H1: 24, H4: 6, D1: 1, W1: 1,
+};
+
+function chartBarsForOneDay(tf) {
+  const bpd = CHART_BARS_PER_DAY[String(tf || '').toUpperCase()] ?? 24;
+  return Math.max(1, Math.ceil(bpd));
+}
 // علم: تحديث برمجي للمخطط جارٍ — لمنع أحداث Plotly التلقائية من اعتبارها تكبيراً يدوياً
 let chartUpdating = false;
 
@@ -50,7 +85,14 @@ function switchToTab(tabId) {
   if (tabId === 'analysis') refreshAnalysisView();
   if (tabId === 'intelligence') loadIntelligence();
   if (tabId === 'memory') loadMemory();
-  if (tabId === 'overview') setTimeout(resizeChart, 100);
+  if (tabId === 'overview') {
+    setTimeout(resizeChart, 100);
+    scheduleOverviewInsightsRefresh(lastAnalyzeStatus);
+  }
+  if (tabId === 'chart-vision') loadChartVision();
+  if (tabId === 'projection-history' && typeof window.initProjectionHistoryTab === 'function') {
+    window.initProjectionHistoryTab();
+  }
 }
 
 // ─── Tabs ───────────────────────────────────────────────
@@ -61,6 +103,7 @@ function initTabs() {
       const tab = btn.dataset.tab;
       if (tab === 'config') loadConfig();
       if (tab === 'system') { loadSystemHealth(); loadProject(); }
+      if (tab === 'monitoring') loadMonitoring(false);
       if (tab === 'backtests') loadBacktests();
       if (tab === 'positions') loadPositions();
       if (tab === 'transparency') loadTransparency();
@@ -69,6 +112,11 @@ function initTabs() {
       if (tab === 'trading') loadTradingStatus();
       if (tab === 'gguf') loadGgufCatalog();
       if (tab === 'performance') loadPerformance();
+      if (tab === 'ml-engine') loadMLEngine();
+      if (tab === 'chart-vision') loadChartVision();
+      if (tab === 'projection-history' && typeof window.initProjectionHistoryTab === 'function') {
+        window.initProjectionHistoryTab();
+      }
       if (tab === 'memory') loadMemory();
     });
   });
@@ -98,8 +146,19 @@ async function api(url, opts = {}) {
     if (body == null) body = '{}';
   }
 
-  const res = await fetch(url, { ...opts, method, headers, body });
+  const res = await fetch(url, { ...opts, method, headers, body, credentials: 'same-origin' });
   const contentType = res.headers.get('content-type') || '';
+
+  if (res.status === 401) {
+    let data = {};
+    if (contentType.includes('application/json')) {
+      try { data = await res.json(); } catch (_) {}
+    }
+    if (data.auth_required && !window.location.pathname.startsWith('/login')) {
+      window.location.href = '/login?next=' + encodeURIComponent(window.location.pathname);
+    }
+    throw new Error(data.error || 'غير مصرح — سجّل الدخول');
+  }
 
   if (!contentType.includes('application/json')) {
     const text = await res.text();
@@ -118,6 +177,21 @@ async function apiRaw(url, opts = {}) {
   const res = await fetch(url, opts);
   const data = await res.json();
   return { ok: res.ok, status: res.status, data };
+}
+
+const _externalDataCache = { data: null, ts: 0, TTL: 10 * 60 * 1000 };
+
+async function fetchExternalDataCached(force = false) {
+  const now = Date.now();
+  if (!force && _externalDataCache.data && now - _externalDataCache.ts < _externalDataCache.TTL) {
+    return _externalDataCache.data;
+  }
+  const data = await api('/api/external-data').catch(() => null);
+  if (data && !data.error) {
+    _externalDataCache.data = data;
+    _externalDataCache.ts = now;
+  }
+  return data;
 }
 
 // ─── Toast + Ops Console ────────────────────────────────
@@ -441,9 +515,9 @@ function updateChartFromLive(data) {
   if (!data?.tick) return;
 
   const price = data.price ?? data.tick.bid;
-  const priceEl = document.getElementById('ov-price');
+  const priceEl = document.getElementById('chart-price');
   if (priceEl) priceEl.textContent = Number(price).toFixed(2);
-  const spreadEl = document.getElementById('ov-spread');
+  const spreadEl = document.getElementById('chart-spread');
   if (spreadEl) {
     spreadEl.textContent = 'Bid: ' + data.tick.bid.toFixed(2) + ' | Ask: ' + data.tick.ask.toFixed(2);
   }
@@ -489,7 +563,7 @@ function updateChartFromLive(data) {
         high: [[candle.high]],
         low: [[candle.low]],
         close: [[candle.close]],
-      }, [0], 320).then(() => {
+      }, [0], chartBarsForOneDay(getOverviewChartTf())).then(() => {
         // بدون تكبير يدوي: أبقِ المخطط على المدى الكامل بدل التكبير على آخر الشموع
         if (chartViewport?.locked) return applyChartViewport(el);
         return Plotly.relayout(el, { 'xaxis.autorange': true, 'yaxis.autorange': true });
@@ -508,14 +582,66 @@ async function pollLiveChart() {
   } catch (_) { /* ignore */ }
 }
 
+const CHART_DEFAULT_TF = 'M5';
+
 function getOverviewChartTf() {
-  return overviewChartTf || configRaw?.trading?.timeframe || 'H1';
+  return overviewChartTf || configRaw?.web?.chart_default_timeframe || configRaw?.trading?.timeframe || CHART_DEFAULT_TF;
+}
+
+function applyDefaultChartTimeframe() {
+  overviewChartTf = configRaw?.web?.chart_default_timeframe || CHART_DEFAULT_TF;
+  setChartTfActive(overviewChartTf);
 }
 
 function setChartTfActive(tf) {
   document.querySelectorAll('.chart-tf-btn').forEach(btn => {
     btn.classList.toggle('active', btn.dataset.tf === tf);
   });
+}
+
+let projectionRefreshInFlight = false;
+let projectionAutoRefreshTimer = null;
+
+async function refreshProjectionChart({ silent = false } = {}) {
+  if (projectionRefreshInFlight) return null;
+  const wrap = document.getElementById('overview-projection-chart');
+  const summaryEl = document.getElementById('overview-projection-summary');
+  projectionRefreshInFlight = true;
+  if (!silent && summaryEl) {
+    summaryEl.dataset.refreshing = '1';
+    const badge = summaryEl.querySelector('.proj-refresh-badge');
+    if (!badge) {
+      summaryEl.insertAdjacentHTML('beforeend', '<span class="proj-refresh-badge muted xs"> · جاري التحديث...</span>');
+    }
+  }
+  try {
+    const resp = await api('/api/projection/refresh', { method: 'POST' });
+    const proj = resp.projection;
+    if (proj?.enabled) {
+      if (lastAnalyzeStatus) lastAnalyzeStatus.price_projection = proj;
+      cachedOverviewInsights.price_projection = proj;
+      renderPriceProjection({ price_projection: proj }, { skipAutoRefresh: true });
+      return resp;
+    }
+  } catch (e) {
+    if (!silent && wrap && !wrap.data) {
+      wrap.innerHTML = '<div class="chart-placeholder muted xs">تعذر تحديث التوقعات: ' + (e.message || e) + '</div>';
+    }
+  } finally {
+    projectionRefreshInFlight = false;
+    summaryEl?.querySelector('.proj-refresh-badge')?.remove();
+    if (summaryEl) delete summaryEl.dataset.refreshing;
+  }
+  return null;
+}
+
+function scheduleProjectionAutoRefresh() {
+  if (projectionAutoRefreshTimer) clearTimeout(projectionAutoRefreshTimer);
+  projectionAutoRefreshTimer = setTimeout(() => refreshProjectionChart({ silent: true }), 400);
+}
+
+function initProjectionControls() {
+  bindClick('btn-projection-refresh', () => refreshProjectionChart({ silent: false }));
 }
 
 function initChartTimeframeSelector() {
@@ -527,6 +653,7 @@ function initChartTimeframeSelector() {
     const tf = btn.dataset.tf;
     if (tf === getOverviewChartTf()) return;
     overviewChartTf = tf;
+    chartViewport = null;
     setChartTfActive(tf);
     loadMarket(true);
   });
@@ -565,10 +692,8 @@ function updateNavbarAccount(account) {
     const profitEl = document.getElementById('ov-profit');
     if (profitEl) {
       profitEl.textContent = (account.profit >= 0 ? '+' : '') + '$' + fmt(account.profit);
-      profitEl.className = 'stat-value ' + (account.profit >= 0 ? 'positive' : 'negative');
+      profitEl.className = 'header-profit-value ' + (account.profit >= 0 ? 'positive' : 'negative');
     }
-    const marginEl = document.getElementById('ov-margin');
-    if (marginEl) marginEl.textContent = 'Margin: $' + fmt(account.margin);
   }
   updateAccountBar(account);
 }
@@ -643,12 +768,12 @@ async function loadStatus(connect = false) {
       }
     }
 
-    setElText('nav-symbol', s.symbol + ' / ' + s.timeframe);
     setElText('chart-symbol', s.symbol);
     overviewChartSymbol = s.symbol;
-    if (!overviewChartTf) {
-      overviewChartTf = s.timeframe || 'H1';
-      setChartTfActive(overviewChartTf);
+    if (connect && s.mt5_connected) {
+      await onMt5Connected();
+    } else if (!overviewChartTf) {
+      applyDefaultChartTimeframe();
     }
     updateBotUI(s.trading_bot);
     updateBacktestProgress(s.backtest_job);
@@ -662,17 +787,17 @@ async function loadMarket(includeChart = true) {
   if (tableEl) tableEl.innerHTML = '<div class="loading"><div class="spinner"></div> جاري التحميل...</div>';
   const tf = getOverviewChartTf();
   const symbol = overviewChartSymbol || configRaw?.trading?.symbol || '';
-  const qs = new URLSearchParams({ bars: '500', timeframe: tf });
+  const qs = new URLSearchParams({ bars: String(chartBarsForOneDay(tf)), timeframe: tf });
   if (symbol) qs.set('symbol', symbol);
   try {
     const data = await api('/api/market?' + qs.toString());
     if (!chartLiveEnabled || includeChart) {
-      const priceEl = document.getElementById('ov-price');
+      const priceEl = document.getElementById('chart-price');
       if (priceEl) priceEl.textContent = data.latest.close.toFixed(2);
-      const spreadEl = document.getElementById('ov-spread');
+      const spreadEl = document.getElementById('chart-spread');
       if (spreadEl) spreadEl.textContent = 'Bid: ' + data.tick.bid.toFixed(2) + ' | Ask: ' + data.tick.ask.toFixed(2);
     }
-    const condEl = document.getElementById('ov-condition');
+    const condEl = document.getElementById('chart-condition');
     if (condEl) condEl.textContent = CONDITION_AR[data.market_condition] || data.market_condition;
     const sessEl = document.getElementById('chart-session');
     if (sessEl && data.session) sessEl.textContent = data.session;
@@ -680,20 +805,24 @@ async function loadMarket(includeChart = true) {
       overviewChartSymbol = data.symbol;
       setElText('chart-symbol', data.symbol);
     }
-    if (data.timeframe) {
-      overviewChartTf = data.timeframe;
+    if (data.timeframe && data.timeframe === getOverviewChartTf()) {
       setChartTfActive(data.timeframe);
     }
     if (data.next_event) {
-      const evEl = document.getElementById('ov-event');
-      if (evEl) evEl.textContent = data.next_event.event + ' (' + data.next_event.minutes_until + 'm)';
+      const evEl = document.getElementById('ldb-event');
+      if (evEl) {
+        const label = data.next_event.event + ' (' + data.next_event.minutes_until + 'm)';
+        evEl.textContent = label;
+        evEl.title = label;
+      }
     }
     try {
       const mtf = await api('/api/mtf/analysis');
-      const mtfEl = document.getElementById('ov-mtf');
+      const mtfEl = document.getElementById('ldb-mtf');
       if (mtfEl) mtfEl.textContent = (mtf.confluence_score || 0) + '% — ' + (mtf.recommended_action || '');
     } catch (_) {}
     if (includeChart) {
+      chartViewport = null;
       renderChart(data.candles, [...(data.market_levels || []), ...chartOverlays]);
     }
     renderMarketSummary(data);
@@ -768,6 +897,10 @@ function resizeChart() {
     markChartUpdating(Plotly.Plots.resize(el));
     if (chartViewport?.locked) applyChartViewport(el);
   }
+  const projEl = document.getElementById('overview-projection-chart');
+  if (projEl && projEl.data && window.Plotly) {
+    Plotly.Plots.resize(projEl);
+  }
 }
 
 function captureChartViewport(el) {
@@ -838,7 +971,7 @@ function bindChartViewportListeners(el) {
   el.on('plotly_doubleclick', () => { chartViewport = null; });
 }
 
-function renderChart(candles, overlays = []) {
+function renderChart(candles, overlays = [], { preserveViewport = false } = {}) {
   const el = document.getElementById('price-chart');
   if (!el) return;
 
@@ -848,7 +981,13 @@ function renderChart(candles, overlays = []) {
     return;
   }
 
-  if (el.layout && el.data?.length) captureChartViewport(el);
+  let savedViewport = null;
+  if (preserveViewport && el.layout && el.data?.length) {
+    captureChartViewport(el);
+    savedViewport = chartViewport;
+  } else {
+    chartViewport = null;
+  }
   el.innerHTML = '';
   const dates = candles.map(c => c.datetime || c.index);
   const lastCandle = candles[candles.length - 1];
@@ -922,7 +1061,13 @@ function renderChart(candles, overlays = []) {
   }, { responsive: true, displayModeBar: true, modeBarButtonsToRemove: ['lasso2d', 'select2d'] })
     .then(() => {
       bindChartViewportListeners(el);
-      if (chartViewport?.locked) applyChartViewport(el);
+      if (preserveViewport && savedViewport?.locked) {
+        chartViewport = savedViewport;
+        applyChartViewport(el);
+      } else {
+        chartViewport = null;
+        markChartUpdating(Plotly.relayout(el, { 'xaxis.autorange': true, 'yaxis.autorange': true }));
+      }
       setTimeout(() => markChartUpdating(Plotly.Plots.resize(el)), 150);
     });
 }
@@ -1099,6 +1244,7 @@ async function refreshAnalysisView() {
   try {
     const st = await api('/api/analyze/status');
     lastAnalyzeStatus = st;
+    stashOverviewInsights(st);
     updateContinuousRunBadges(st);
     renderAnalysisWorkflow(st);
     renderAtieWorkflow(st);
@@ -1210,108 +1356,189 @@ function toggleContinuousAtieAnalysis() {
   enableAtieContinuous(false);
 }
 
-function pollAnalysis() {
+let analysisEventSource = null;
+
+function stopAnalysisStream() {
+  if (analysisEventSource) {
+    analysisEventSource.close();
+    analysisEventSource = null;
+  }
+  if (analysisPolling) {
+    clearInterval(analysisPolling);
+    analysisPolling = null;
+  }
+}
+
+function applyAnalysisStatus(st) {
+  lastAnalyzeStatus = st;
+  stashOverviewInsights(st);
+  updateContinuousRunBadges(st);
+  renderAnalysisWorkflow(st);
+  renderAtieWorkflow(st);
+  renderLiveDecisionsBar(st);
+  renderOverviewHeaderStatus(st);
+  if (st.atie_report?.enabled) {
+    const reportKey = atieReportFingerprint(st.atie_report);
+    if (reportKey !== lastRenderedAtieReportKey) renderAtieReport(st.atie_report, false, st);
+  }
+  renderAtieDecisionMeta(st);
+  if (st.signal) renderAnalysisResult(st);
+
+  if (st.running && st.current_stage_label) {
+    const stageKey = st.current_stage + (st.current_atie_stage || '');
+    if (pollAnalysis._lastStage !== stageKey) {
+      pollAnalysis._lastStage = stageKey;
+      opsLogClient(
+        `${st.parallel_status?.llm === 'running' ? 'LLM ' : ''}${st.parallel_status?.atie === 'running' ? 'ATIE ' : ''}${st.current_stage_label}`,
+        'analysis', 'pipeline'
+      );
+    }
+  }
+
+  if (!(st.running || st.explanation_loading)) {
+    finishAnalysisCycle(st);
+  }
+}
+
+function finishAnalysisCycle(st) {
+  stopAnalysisStream();
+  const btn = document.getElementById('btn-analyze');
+  const btnOv = document.getElementById('btn-analyze-overview');
+  const btnAtie = document.getElementById('btn-atie-analyze');
+  if (btn) btn.textContent = 'تحليل فوري';
+  if (btnOv) btnOv.textContent = 'تحليل فوري';
+  if (btnAtie) btnAtie.textContent = 'تحليل ATIE';
+
+  if (st.error) {
+    toast('خطأ: ' + st.error, 'err');
+    const isAtieRun = st.mode === 'atie';
+    if (continuousAnalysis && !isAtieRun) {
+      continuousAnalysis = false;
+      toggleContinuousAnalysisUI(false);
+    }
+    if (continuousAtieAnalysis && isAtieRun) {
+      setTimeout(() => runAtieAnalysis(true), 3000);
+    }
+    return;
+  }
+
+  const atieComplete = st.mode === 'atie' && st.atie_report?.enabled;
+  if (atieComplete) {
+    loadMarket();
+    loadStatus();
+    if (continuousAtieAnalysis) {
+      const action = st.atie_report['12_trading_decision']?.action || 'HOLD';
+      const conf = ((st.atie_report['10_confidence_score']?.overall || 0) * 100).toFixed(0);
+      opsLogClient(`ATIE — ${action} (${conf}%) — إعادة التحليل...`, 'information', 'atie');
+    } else if (!st.signal) {
+      const action = st.atie_report['12_trading_decision']?.action || 'HOLD';
+      const conf = ((st.atie_report['10_confidence_score']?.overall || 0) * 100).toFixed(0);
+      toast(`اكتمل تحليل ATIE — ${action} (${conf}%)`, 'ok');
+    }
+  }
+
+  const silentCycle = continuousAnalysis || continuousAtieAnalysis;
+  if (st.signal) {
+    lastSignal = st.signal;
+    const tr = st.trade_result;
+    if (!silentCycle) {
+      if (tr?.success) {
+        toast(`تم فتح صفقة ${st.signal.signal}${tr.dry_run ? ' (تجريبي)' : ''}`, 'ok');
+      } else if (tr && !tr.success) {
+        toast(`إشارة ${st.signal.signal} — لم تُنفَّذ: ${tr.reason}`, 'warn');
+      } else if (st.signal.signal === 'HOLD') {
+        toast('اكتمل التحليل — انتظار: ' + (st.signal.reason || 'لا إشارة واضحة'), 'info');
+      } else {
+        toast('اكتمل التحليل — ' + st.signal.signal, 'ok');
+      }
+    }
+    if (!atieComplete) {
+      loadMarket();
+      loadStatus();
+    }
+  }
+
+  if (document.getElementById('tab-chart-vision')?.classList.contains('active')) {
+    loadChartVision(false);
+  }
+
+  if (continuousAtieAnalysis || continuousAnalysis) {
+    const delay = 1500;
+    const parallelMode = continuousAnalysis && continuousAtieAnalysis;
+    if (parallelMode || continuousAnalysis) {
+      if (!silentCycle && st.signal) {
+        opsLogClient(
+          `Signal Updated — ${st.signal.signal} (${st.signal.confidence})`,
+          'signal', 'fusion'
+        );
+      }
+      setTimeout(() => runAnalysis(true), delay);
+    } else if (continuousAtieAnalysis) {
+      setTimeout(() => runAtieAnalysis(true), delay);
+    }
+  }
+}
+
+function streamAnalysis() {
+  stopAnalysisStream();
+  if (typeof EventSource === 'undefined') {
+    pollAnalysisFallback();
+    return;
+  }
+  try {
+    analysisEventSource = new EventSource('/api/analyze/stream');
+    analysisEventSource.onmessage = (ev) => {
+      try {
+        const st = JSON.parse(ev.data);
+        applyAnalysisStatus(st);
+      } catch (_) { /* ignore parse */ }
+    };
+    analysisEventSource.onerror = () => {
+      stopAnalysisStream();
+      pollAnalysisFallback();
+    };
+  } catch (_) {
+    pollAnalysisFallback();
+  }
+}
+
+function pollAnalysisFallback() {
   if (analysisPolling) clearInterval(analysisPolling);
   analysisPolling = setInterval(async () => {
     try {
       const st = await api('/api/analyze/status');
-      lastAnalyzeStatus = st;
-      updateContinuousRunBadges(st);
-      renderAnalysisWorkflow(st);
-      renderAtieWorkflow(st);
-      renderLiveDecisionsBar(st);
-      if (st.atie_report?.enabled) renderAtieReport(st.atie_report);
-      if (st.signal) renderAnalysisResult(st);
-
-      if (st.running && st.current_stage_label) {
-        const stageKey = st.current_stage + (st.current_atie_stage || '');
-        if (pollAnalysis._lastStage !== stageKey) {
-          pollAnalysis._lastStage = stageKey;
-          opsLogClient(
-            `${st.parallel_status?.llm === 'running' ? 'LLM ' : ''}${st.parallel_status?.atie === 'running' ? 'ATIE ' : ''}${st.current_stage_label}`,
-            'analysis', 'pipeline'
-          );
-        }
-      }
-
-      const stillBusy = st.running || st.explanation_loading;
-      if (!stillBusy) {
-        clearInterval(analysisPolling);
-        analysisPolling = null;
-        const btn = document.getElementById('btn-analyze');
-        const btnOv = document.getElementById('btn-analyze-overview');
-        const btnAtie = document.getElementById('btn-atie-analyze');
-        if (btn) btn.textContent = 'تحليل فوري';
-        if (btnOv) btnOv.textContent = 'تحليل فوري';
-        if (btnAtie) btnAtie.textContent = 'تحليل ATIE';
-        if (st.error) {
-          toast('خطأ: ' + st.error, 'err');
-          const isAtieRun = st.mode === 'atie';
-          if (continuousAnalysis && !isAtieRun) {
-            continuousAnalysis = false;
-            toggleContinuousAnalysisUI(false);
-          }
-          if (continuousAtieAnalysis && isAtieRun) {
-            setTimeout(() => runAtieAnalysis(true), 3000);
-          }
-          return;
-        }
-
-        const atieComplete = st.mode === 'atie' && st.atie_report?.enabled;
-        if (atieComplete) {
-          loadMarket();
-          loadStatus();
-          if (continuousAtieAnalysis) {
-            const action = st.atie_report['12_trading_decision']?.action || 'HOLD';
-            const conf = ((st.atie_report['10_confidence_score']?.overall || 0) * 100).toFixed(0);
-            toast(`ATIE — ${action} (${conf}%) — إعادة التحليل...`, 'info');
-          } else if (!st.signal) {
-            const action = st.atie_report['12_trading_decision']?.action || 'HOLD';
-            const conf = ((st.atie_report['10_confidence_score']?.overall || 0) * 100).toFixed(0);
-            toast(`اكتمل تحليل ATIE — ${action} (${conf}%)`, 'ok');
-          }
-        }
-
-        const silentCycle = continuousAnalysis || continuousAtieAnalysis;
-
-        if (st.signal) {
-          lastSignal = st.signal;
-          const tr = st.trade_result;
-          if (!silentCycle) {
-            if (tr?.success) {
-              toast(`تم فتح صفقة ${st.signal.signal}${tr.dry_run ? ' (تجريبي)' : ''}`, 'ok');
-            } else if (tr && !tr.success) {
-              toast(`إشارة ${st.signal.signal} — لم تُنفَّذ: ${tr.reason}`, 'warn');
-            } else if (st.signal.signal === 'HOLD') {
-              toast('اكتمل التحليل — انتظار: ' + (st.signal.reason || 'لا إشارة واضحة'), 'info');
-            } else {
-              toast('اكتمل التحليل — ' + st.signal.signal, 'ok');
-            }
-          }
-          if (!atieComplete) {
-            loadMarket();
-            loadStatus();
-          }
-        }
-
-        if (continuousAtieAnalysis || continuousAnalysis) {
-          const delay = 1500;
-          const parallelMode = continuousAnalysis && continuousAtieAnalysis;
-          if (parallelMode || continuousAnalysis) {
-            if (!silentCycle && st.signal) {
-              opsLogClient(
-                `Signal Updated — ${st.signal.signal} (${st.signal.confidence})`,
-                'signal', 'fusion'
-              );
-            }
-            setTimeout(() => runAnalysis(true), delay);
-          } else if (continuousAtieAnalysis) {
-            setTimeout(() => runAtieAnalysis(true), delay);
-          }
-        }
-      }
+      applyAnalysisStatus(st);
     } catch (e) { /* ignore */ }
   }, 800);
+}
+
+function pollAnalysis() {
+  streamAnalysis();
+}
+
+function renderExplainTree(st) {
+  const wrap = document.getElementById('analysis-explain-tree-wrap');
+  const el = document.getElementById('analysis-explain-tree');
+  if (!wrap || !el) return;
+  const tree = st?.explainable_tree || st?.decision_meta?.explainable_tree;
+  if (!tree?.enabled) {
+    wrap.hidden = true;
+    return;
+  }
+  wrap.hidden = false;
+  let html = '';
+  if (tree.summary_lines?.length) {
+    html += '<div class="explain-tree-summary">' +
+      tree.summary_lines.map(l => `<div>${escHtml(l)}</div>`).join('') +
+      '</div>';
+  }
+  html += (tree.nodes || []).filter(n => n.level > 0).map(n => {
+    const cls = n.warn ? 'warn' : n.agrees ? 'agree' : '';
+    return `<div class="explain-tree-line ${cls}"><strong>${escHtml(n.label)}</strong>` +
+      (n.detail ? `<span class="muted xs"> — ${escHtml(n.detail)}</span>` : '') +
+      '</div>';
+  }).join('');
+  el.innerHTML = html || '<p class="muted xs">—</p>';
 }
 
 function toggleContinuousAnalysisUI(on) {
@@ -1345,10 +1572,22 @@ function formatStageDuration(s) {
   return '';
 }
 
+function _workflowCurrentStage(st, stagesKey) {
+  const stages = st[stagesKey] || [];
+  const active = stages.find(s => s.status === 'active');
+  if (active) return active.id;
+  if (!st.running) {
+    const last = [...stages].reverse().find(s => s.status === 'done' || s.status === 'error');
+    return last?.id || '';
+  }
+  return '';
+}
+
 function renderWorkflowPanel(st, prefix) {
   const fill = document.getElementById(prefix + '-progress-fill');
   const label = document.getElementById(prefix + '-progress-label');
   const stagesEl = document.getElementById(prefix + '-stages');
+  const pointerEl = document.getElementById(prefix + '-workflow-pointer');
   if (!fill || !label || !stagesEl) return;
 
   fill.style.width = (st.progress || 0) + '%';
@@ -1357,20 +1596,78 @@ function renderWorkflowPanel(st, prefix) {
     ? `${st.current_stage_label} (${st.progress || 0}%)${total}`
     : (st.running ? 'جاري التحليل...' : '—');
 
-  if (st.stages?.length) {
-    stagesEl.innerHTML = st.stages.map(s => `
-      <div class="workflow-stage ${s.status}">
-        <span class="stage-icon">${s.status === 'done' ? '✓' : s.status === 'active' ? '●' : s.status === 'error' ? '✗' : '○'}</span>
-        <div class="stage-body">
-          <div class="stage-row"><strong>${s.label}</strong><span class="stage-duration">${formatStageDuration(s)}</span></div>
-          <p class="muted xs">${s.detail}</p>
+  const currentId = st.current_stage || '';
+  const stages = st.stages || [];
+  let currentIdx = -1;
+  if (stages.length) {
+    currentIdx = stages.findIndex(s => s.status === 'active' || (currentId && s.id === currentId));
+    if (currentIdx < 0 && !st.running) {
+      currentIdx = [...stages].reverse().findIndex(s => s.status === 'done' || s.status === 'error');
+      if (currentIdx >= 0) currentIdx = stages.length - 1 - currentIdx;
+    }
+    const currentStage = currentIdx >= 0 ? stages[currentIdx] : null;
+
+    if (pointerEl) {
+      if (currentStage) {
+        pointerEl.hidden = false;
+        pointerEl.className = 'workflow-pointer' + (st.running ? ' running' : '');
+        pointerEl.innerHTML = `
+          <span class="workflow-pointer-dot" aria-hidden="true"></span>
+          <span class="workflow-pointer-step">المرحلة ${currentIdx + 1} من ${stages.length}</span>
+          <span class="workflow-pointer-label">${currentStage.label}</span>
+          <span class="stage-current-marker">${st.running ? '● هنا الآن' : '◆ آخر نقطة'}</span>`;
+      } else {
+        pointerEl.hidden = true;
+        pointerEl.innerHTML = '';
+      }
+    }
+
+    stagesEl.innerHTML = stages.map((s, idx) => {
+      const isCurrent = idx === currentIdx;
+      const statusCls = s.status || 'pending';
+      const icon = statusCls === 'done' ? '✓' : statusCls === 'active' ? '●' : statusCls === 'error' ? '✗' : '○';
+      const pin = isCurrent ? '<span class="stage-pin">▼</span>' : '';
+      const marker = isCurrent
+        ? `<span class="stage-current-marker">${st.running ? 'هنا الآن' : 'آخر نقطة'}</span>`
+        : '';
+      const ring = isCurrent ? '<span class="stage-selected-ring" aria-hidden="true"></span>' : '';
+      return `
+      <div class="workflow-stage ${statusCls}${isCurrent ? ' current' : ''}${statusCls === 'active' ? ' active' : ''}"
+           data-stage-id="${s.id || ''}" ${isCurrent ? 'aria-current="step"' : ''}>
+        ${ring}
+        <div class="stage-icon-wrap">
+          <span class="stage-icon">${icon}</span>
+          ${pin}
         </div>
-      </div>`).join('');
+        <div class="stage-body">
+          <div class="stage-row">
+            <strong>${marker}${idx + 1}. ${s.label}</strong>
+            <span class="stage-duration">${formatStageDuration(s)}</span>
+          </div>
+          <p class="muted xs">${s.detail || ''}</p>
+        </div>
+      </div>`;
+    }).join('');
+
+    if (currentIdx >= 0) {
+      const currentEl = stagesEl.querySelector('.workflow-stage.current');
+      const stageScrollKey = `${currentId}:${currentIdx}:${st.running ? 'run' : 'idle'}`;
+      if (currentEl && workflowScrollKeys[prefix] !== stageScrollKey) {
+        workflowScrollKeys[prefix] = stageScrollKey;
+        requestAnimationFrame(() => scrollWorkflowStageIntoView(stagesEl, currentEl));
+      }
+    }
+  } else if (pointerEl) {
+    pointerEl.hidden = true;
   }
 }
 
 function renderAnalysisWorkflow(st) {
-  renderWorkflowPanel(st, 'analysis');
+  const wf = {
+    ...st,
+    current_stage: _workflowCurrentStage(st, 'stages') || (st.mode !== 'atie' ? (st.current_stage || '') : ''),
+  };
+  renderWorkflowPanel(wf, 'analysis');
 
   if (st.prompt_preview) {
     document.getElementById('prompt-preview').textContent = st.prompt_preview;
@@ -1391,6 +1688,7 @@ function renderAnalysisWorkflow(st) {
 function renderAtieWorkflow(st) {
   const wf = {
     progress: st.atie_progress ?? st.progress ?? 0,
+    current_stage: _workflowCurrentStage(st, 'atie_stages') || st.current_atie_stage || st.current_stage || '',
     current_stage_label: st.current_atie_stage_label || st.current_stage_label,
     total_duration_ms: st.total_duration_ms,
     running: st.running,
@@ -1438,6 +1736,173 @@ const SIGNAL_BILINGUAL = {
   HOLD: { ar: 'انتظار', en: 'HOLD' },
 };
 
+function conditionTone(condition) {
+  const c = String(condition || '').toLowerCase();
+  if (c.includes('trending_up') || c.includes('صاعد')) return 'bullish';
+  if (c.includes('trending_down') || c.includes('هابط')) return 'bearish';
+  return 'neutral';
+}
+
+function signalTone(signal) {
+  const s = String(signal || 'HOLD').toUpperCase();
+  if (s === 'BUY') return 'bullish';
+  if (s === 'SELL') return 'bearish';
+  return 'neutral';
+}
+
+function applyMetricTone(wrapEl, tone) {
+  if (!wrapEl) return;
+  wrapEl.classList.remove('tone-bullish', 'tone-bearish', 'tone-neutral');
+  wrapEl.classList.add('tone-' + (tone || 'neutral'));
+}
+
+function fmtLevelPrice(v) {
+  if (v == null || v === '' || v === '—') return '—';
+  const n = Number(v);
+  return Number.isFinite(n) ? n.toFixed(2) : String(v);
+}
+
+function formatDecisionShort(decision, scale) {
+  if (!decision?.signal) return '—';
+  const bi = SIGNAL_BILINGUAL[decision.signal] || { ar: decision.signal };
+  const conf = scale === 1
+    ? `${(Number(decision.confidence) * 100).toFixed(0)}%`
+    : `${normalizeConfidence10(decision.confidence).toFixed(1)}/10`;
+  return `${bi.ar} (${conf})`;
+}
+
+function getLlmTradeLevels(st) {
+  const sig = st?.llm_signal || st?.signal;
+  if (!sig) return { sl: '—', tp: '—', tp2: null };
+  return {
+    sl: fmtLevelPrice(sig.stop_loss),
+    tp: fmtLevelPrice(sig.take_profit ?? sig.take_profit_1),
+    tp2: sig.take_profit_2 != null ? fmtLevelPrice(sig.take_profit_2) : null,
+  };
+}
+
+function getAtieTradeLevels(st) {
+  const mgmt = st?.atie_report?.['14_trade_management_plan'] || {};
+  return {
+    sl: fmtLevelPrice(mgmt.stop_loss),
+    tp: fmtLevelPrice(mgmt.take_profit_1),
+    tp2: mgmt.take_profit_2 != null ? fmtLevelPrice(mgmt.take_profit_2) : null,
+  };
+}
+
+function renderDecisionLevels(elId, levels) {
+  const el = document.getElementById(elId);
+  if (!el) return;
+  if (!levels || (levels.sl === '—' && levels.tp === '—')) {
+    el.innerHTML = '<p class="muted xs">وقف وجني — يظهر بعد التحليل</p>';
+    return;
+  }
+  let html = `
+    <div class="decision-level-item sl"><span class="lbl">وقف الخسارة</span><span class="val">${levels.sl}</span></div>
+    <div class="decision-level-item tp"><span class="lbl">جني الأرباح</span><span class="val">${levels.tp}</span></div>`;
+  if (levels.tp2 && levels.tp2 !== '—') {
+    html += `<div class="decision-level-item tp"><span class="lbl">جني 2</span><span class="val">${levels.tp2}</span></div>`;
+  }
+  el.innerHTML = html;
+}
+
+function renderOverviewHeaderStatus(st) {
+  const conditionRaw = st?.market_condition;
+  const conditionLabel = conditionRaw
+    ? (CONDITION_AR[conditionRaw] || conditionRaw)
+    : '—';
+  const condEl = document.getElementById('ov-market-condition');
+  if (condEl) condEl.textContent = conditionLabel;
+  applyMetricTone(document.getElementById('ov-condition-wrap'), conditionRaw ? conditionTone(conditionRaw) : 'neutral');
+
+  const regime = st?.market_regime || {};
+  const mqs = st?.market_quality || {};
+  const regimeEl = document.getElementById('ov-regime');
+  const mqsEl = document.getElementById('ov-mqs');
+  if (regimeEl) {
+    regimeEl.textContent = regime.ar || '—';
+    applyMetricTone(document.getElementById('ov-regime-wrap'), regime.class?.includes('volatile') ? 'bearish' : regime.class?.includes('trending') ? 'bullish' : 'neutral');
+  }
+  if (mqsEl && mqs.enabled) {
+    mqsEl.textContent = `${mqs.score} (${mqs.grade || '—'})`;
+    const mqsTone = mqs.score >= 75 ? 'bullish' : mqs.score >= 45 ? 'neutral' : 'bearish';
+    applyMetricTone(document.getElementById('ov-mqs-wrap'), mqsTone);
+  } else if (mqsEl) {
+    mqsEl.textContent = '—';
+  }
+
+  const llm = st ? getLlmSignal(st) : null;
+  const atie = st ? getAtieSignal(st) : null;
+  const llmDecEl = document.getElementById('ov-llm-decision');
+  const atieDecEl = document.getElementById('ov-atie-decision');
+  if (llmDecEl) llmDecEl.textContent = formatDecisionShort(llm, 10);
+  if (atieDecEl) atieDecEl.textContent = formatDecisionShort(atie, 1);
+  applyMetricTone(document.getElementById('ov-llm-decision-wrap'), llm?.signal ? signalTone(llm.signal) : 'neutral');
+  applyMetricTone(document.getElementById('ov-atie-decision-wrap'), atie?.signal ? signalTone(atie.signal) : 'neutral');
+
+  const sig = st?.signal;
+  const infEl = document.getElementById('ov-inference-time');
+  if (infEl) {
+    const infMs = sig?.inference_ms ? `${sig.inference_ms}ms` : '—';
+    const totalMs = st?.total_duration_ms ? `${(st.total_duration_ms / 1000).toFixed(1)}s` : '';
+    infEl.textContent = totalMs ? `${infMs} · ${totalMs}` : infMs;
+  }
+
+  renderOverviewVisionMetric(st);
+  renderOverviewMlMetric(st);
+}
+
+function getVisionSignal(st) {
+  return st?.vision_signal || null;
+}
+
+function renderOverviewVisionMetric(st) {
+  const wrap = document.getElementById('ov-vision-decision-wrap');
+  const arEl = document.querySelector('#ov-vision-decision .vision-ar');
+  const enEl = document.querySelector('#ov-vision-decision .vision-en');
+  if (!arEl || !enEl) return;
+
+  const v = getVisionSignal(st);
+  if (!v?.enabled) {
+    arEl.textContent = '—';
+    enEl.textContent = '—';
+    applyMetricTone(wrap, 'neutral');
+    return;
+  }
+
+  const sig = (v.signal || 'HOLD').toUpperCase();
+  const bi = SIGNAL_BILINGUAL[sig] || { ar: sig, en: sig };
+  arEl.textContent = bi.ar;
+  enEl.textContent = bi.en;
+  applyMetricTone(wrap, signalTone(sig));
+}
+
+function renderOverviewMlMetric(st) {
+  const wrap = document.getElementById('ov-ml-decision-wrap');
+  const arEl = document.querySelector('#ov-ml-decision .vision-ar');
+  const enEl = document.querySelector('#ov-ml-decision .vision-en');
+  if (!arEl || !enEl) return;
+
+  const ml = st?.ml_signal || cachedOverviewInsights.ml_signal;
+  if (!ml?.enabled || !ml?.signal) {
+    if (ml?.error) {
+      arEl.textContent = 'خطأ';
+      enEl.textContent = 'ERROR';
+    } else {
+      arEl.textContent = '—';
+      enEl.textContent = '—';
+    }
+    applyMetricTone(wrap, 'neutral');
+    return;
+  }
+
+  const sig = (ml.signal || 'HOLD').toUpperCase();
+  const bi = SIGNAL_BILINGUAL[sig] || { ar: sig, en: sig };
+  arEl.textContent = bi.ar;
+  enEl.textContent = bi.en;
+  applyMetricTone(wrap, signalTone(sig));
+}
+
 function setBilingualSignalLabel(parentEl, sig) {
   if (!parentEl) return;
   const bi = sig
@@ -1451,6 +1916,28 @@ function setBilingualSignalLabel(parentEl, sig) {
     enEl.textContent = bi.en;
   } else if (labelEl) {
     labelEl.textContent = `${bi.ar} / ${bi.en}`;
+  }
+}
+
+function updateLdbMlSignal(ml) {
+  const sigEl = document.getElementById('ldb-ml-signal');
+  const confEl = document.getElementById('ldb-ml-conf');
+  if (!sigEl) return;
+  if (!ml?.enabled || !ml?.signal) {
+    sigEl.className = 'ldb-signal hold';
+    sigEl.querySelector('.sig-ar').textContent = ml?.error ? 'خطأ' : '—';
+    sigEl.querySelector('.sig-en').textContent = ml?.error ? 'ERROR' : '—';
+    if (confEl) confEl.textContent = ml?.error ? '' : '—';
+    return;
+  }
+  const sig = ml.signal || 'HOLD';
+  const bi = SIGNAL_BILINGUAL[sig] || { ar: sig, en: sig };
+  sigEl.className = 'ldb-signal ' + sig.toLowerCase();
+  sigEl.querySelector('.sig-ar').textContent = bi.ar;
+  sigEl.querySelector('.sig-en').textContent = bi.en;
+  if (confEl) {
+    const confRaw = Number(ml.confidence);
+    confEl.textContent = Number.isFinite(confRaw) ? `${(confRaw * 100).toFixed(0)}%` : '—';
   }
 }
 
@@ -1502,6 +1989,241 @@ function renderLiveDecisionsBar(st) {
 
   setSignal('ldb-market', llm, 10);
   setSignal('ldb-atie', atie, 1);
+  updateLdbMlSignal(st?.ml_signal || cachedOverviewInsights.ml_signal);
+
+  const anBadge = document.getElementById('ldb-anomaly-badge');
+  if (anBadge) {
+    const ar = st?.anomaly_report;
+    if (!ar?.enabled) {
+      anBadge.textContent = '—';
+      anBadge.className = 'ldb-anomaly-badge none';
+    } else {
+      const sev = ar.severity || 'none';
+      const labels = { none: 'طبيعي', info: 'ملاحظة', warning: 'تحذير', critical: 'حرج' };
+      anBadge.textContent = ar.count ? `${labels[sev] || sev} (${ar.count})` : (labels[sev] || 'طبيعي');
+      anBadge.className = 'ldb-anomaly-badge ' + sev;
+    }
+  }
+
+  scheduleOverviewInsightsRefresh(st);
+  renderOverviewHeaderStatus(st);
+  renderAnalysisMLInline(st);
+}
+
+let overviewInsightsTimer = null;
+let overviewInsightsInFlight = false;
+const cachedOverviewInsights = {
+  ml_signal: null,
+  anomaly_report: null,
+  external_data: null,
+  rl_signal: null,
+  price_projection: null,
+};
+
+function stashOverviewInsights(st) {
+  if (!st) return;
+  if (st.ml_signal && (st.ml_signal.enabled || st.ml_signal.signal)) {
+    cachedOverviewInsights.ml_signal = st.ml_signal;
+  }
+  if (st.anomaly_report?.enabled) cachedOverviewInsights.anomaly_report = st.anomaly_report;
+  if (st.external_data && !st.external_data.error) cachedOverviewInsights.external_data = st.external_data;
+  if (st.rl_signal?.enabled) cachedOverviewInsights.rl_signal = st.rl_signal;
+  if (st.price_projection?.enabled) cachedOverviewInsights.price_projection = st.price_projection;
+}
+
+function withCachedOverviewInsights(st) {
+  const merged = { ...(st || {}) };
+  if (!merged.ml_signal && cachedOverviewInsights.ml_signal) merged.ml_signal = cachedOverviewInsights.ml_signal;
+  if (!merged.anomaly_report && cachedOverviewInsights.anomaly_report) {
+    merged.anomaly_report = cachedOverviewInsights.anomaly_report;
+  }
+  if (!merged.external_data && cachedOverviewInsights.external_data) {
+    merged.external_data = cachedOverviewInsights.external_data;
+  }
+  if (!merged.rl_signal && cachedOverviewInsights.rl_signal) merged.rl_signal = cachedOverviewInsights.rl_signal;
+  if (!merged.price_projection && cachedOverviewInsights.price_projection) {
+    merged.price_projection = cachedOverviewInsights.price_projection;
+  }
+  return merged;
+}
+
+function scheduleOverviewInsightsRefresh(st, proj) {
+  if (overviewInsightsTimer) clearTimeout(overviewInsightsTimer);
+  overviewInsightsTimer = setTimeout(() => refreshOverviewFutureInsights(st, proj), 200);
+}
+
+async function refreshOverviewFutureInsights(st, proj) {
+  const base = withCachedOverviewInsights({ ...(st || lastAnalyzeStatus || {}) });
+  const needMl = !base.ml_signal || base.ml_signal.enabled !== true || !!base.ml_signal.error;
+  const needAnomaly = !base.anomaly_report?.enabled || !!base.anomaly_report?.error;
+  const needExt = !base.external_data?.dxy;
+
+  if (needMl || needAnomaly || needExt) {
+    if (overviewInsightsInFlight) {
+      renderOverviewFutureInsights(base, proj ?? base.price_projection, { refreshing: true });
+      return;
+    }
+    overviewInsightsInFlight = true;
+    renderOverviewFutureInsights(base, proj ?? base.price_projection, { refreshing: true });
+    try {
+      const fetches = await Promise.all([
+        needMl
+          ? api('/api/ml/predict').catch(e => ({ enabled: false, error: e.message || 'فشل ML' }))
+          : Promise.resolve(base.ml_signal),
+        needAnomaly
+          ? apiRaw('/api/anomaly/status').then(r => (r.ok ? r.data : { ...r.data, enabled: false, error: r.data?.error || 'فشل الشذوذ' }))
+          : Promise.resolve(base.anomaly_report),
+        needExt
+          ? fetchExternalDataCached().catch(() => null)
+          : Promise.resolve(base.external_data),
+      ]);
+      const [ml, an, ext] = fetches;
+      if (ml) {
+        base.ml_signal = ml;
+        if (lastAnalyzeStatus) lastAnalyzeStatus.ml_signal = ml;
+        updateLdbMlSignal(ml);
+        renderOverviewMlMetric(base);
+        renderAnalysisMLInline(base);
+      }
+      if (an) base.anomaly_report = an;
+      if (ext && !ext.error) base.external_data = ext;
+      stashOverviewInsights(base);
+    } catch (_) {
+      /* ignore */
+    } finally {
+      overviewInsightsInFlight = false;
+    }
+  }
+
+  stashOverviewInsights(base);
+  renderOverviewFutureInsights(base, proj ?? base.price_projection);
+}
+
+function renderOverviewAnomalySummary(report) {
+  const sevEl = document.getElementById('overview-anomaly-severity');
+  const listEl = document.getElementById('overview-anomaly-list');
+  if (!listEl) return false;
+  if (report?.error && !report?.enabled) {
+    if (sevEl) { sevEl.textContent = '—'; sevEl.className = 'anomaly-badge none'; }
+    listEl.innerHTML = `<p class="muted xs negative">${report.error}</p>`;
+    return false;
+  }
+  if (!report?.enabled) {
+    if (sevEl) { sevEl.textContent = '—'; sevEl.className = 'anomaly-badge none'; }
+    listEl.innerHTML = '<p class="muted xs">لا بيانات بعد — شغّل التحليل</p>';
+    return false;
+  }
+  const sev = report.severity || 'none';
+  const labels = { none: 'طبيعي', info: 'ملاحظة', warning: 'تحذير', critical: 'حرج' };
+  if (sevEl) {
+    sevEl.textContent = labels[sev] || sev;
+    sevEl.className = 'anomaly-badge ' + sev;
+  }
+  const items = report.anomalies || [];
+  if (!items.length) {
+    listEl.innerHTML = '<p class="muted xs positive">لا شذوذ مكتشف — السوق ضمن النطاق الطبيعي</p>';
+    return true;
+  }
+  listEl.innerHTML = items.map(a => `
+    <div class="anomaly-item ${a.severity || 'info'}">
+      <strong>${a.type || 'anomaly'}</strong>
+      <div>${a.message || ''}</div>
+    </div>`).join('');
+  if (report.should_pause) {
+    listEl.innerHTML += '<p class="negative xs" style="margin-top:.5rem">إيقاف التداول — شذوذ حرج</p>';
+  }
+  return true;
+}
+
+function renderOverviewFutureInsights(st, proj, { refreshing = false } = {}) {
+  st = withCachedOverviewInsights(st);
+  const emptyEl = document.getElementById('overview-future-empty');
+  const mlEl = document.getElementById('overview-ml-summary');
+  const detailsEl = document.getElementById('overview-projection-details');
+  const ml = st?.ml_signal;
+  const rl = st?.rl_signal;
+  const ext = st?.external_data;
+  const sig = st?.signal;
+
+  let hasContent = false;
+
+  if (mlEl) {
+    let html = '';
+    if (ml?.error) {
+      hasContent = true;
+      html += `<p class="muted xs negative">${ml.error}</p>`;
+    } else if (ml?.enabled || (ml?.signal && ml.signal !== 'HOLD')) {
+      hasContent = true;
+      const conf = Math.round((ml.confidence || 0) * 100);
+      html += `<div class="ml-overview-chip"><div class="val">${ml.signal || 'HOLD'}</div><div class="lbl">إشارة ML ${conf}%</div></div>`;
+      if (ml.models_count) {
+        html += `<div class="ml-overview-chip"><div class="val">${ml.models_count}</div><div class="lbl">نماذج مشاركة</div></div>`;
+      }
+      const votes = Array.isArray(ml.votes) ? ml.votes : [];
+      if (votes.length) {
+        html += votes.map(v => `
+          <div class="ml-overview-chip">
+            <div class="val xs">${v.signal || '—'}</div>
+            <div class="lbl">${v.model || 'model'} · ${Math.round((v.confidence || 0) * 100)}%</div>
+          </div>`).join('');
+      }
+      if (ml.method) {
+        html += `<div class="ml-overview-chip"><div class="val xs">${ml.method}</div><div class="lbl">طريقة الدمج</div></div>`;
+      }
+    } else if (ml?.enabled && ml?.signal === 'HOLD') {
+      hasContent = true;
+      const conf = Math.round((ml.confidence || 0) * 100);
+      html += `<div class="ml-overview-chip"><div class="val hold-text">HOLD</div><div class="lbl">انتظار · ${conf}%</div></div>`;
+      const votes = Array.isArray(ml.votes) ? ml.votes : [];
+      if (votes.length) {
+        html += votes.map(v => `
+          <div class="ml-overview-chip">
+            <div class="val xs">${v.signal || '—'}</div>
+            <div class="lbl">${v.model || 'model'} · ${Math.round((v.confidence || 0) * 100)}%</div>
+          </div>`).join('');
+      }
+    } else if (ml && ml.enabled === false && !ml.error) {
+      html += '<p class="muted xs">محرك ML معطّل — فعّله من الإعدادات</p>';
+    } else if (!html && !refreshing) {
+      html += '<p class="muted xs">لا توقعات ML — شغّل التحليل أو اضغط «تنبؤ فوري»</p>';
+    }
+    if (refreshing && hasContent) {
+      html += '<p class="overview-ml-refreshing muted xs"><span class="spinner-inline"></span> جاري التحديث...</p>';
+    }
+    if (rl?.enabled) {
+      hasContent = true;
+      html += `<div class="ml-overview-chip"><div class="val">${rl.signal || '—'}</div><div class="lbl">RL ${Math.round((rl.confidence || 0) * 100)}%</div></div>`;
+    }
+    if (ext?.dxy) {
+      hasContent = true;
+      html += `<div class="ml-overview-chip"><div class="val">${ext.dxy}</div><div class="lbl">DXY ${ext.dxy_bias || ''}</div></div>`;
+    }
+    if (sig?.ml_decision) {
+      hasContent = true;
+      html += `<div class="ml-overview-chip"><div class="val xs">${sig.ml_confirms === true ? 'متوافق' : sig.ml_confirms === false ? 'متعارض' : sig.ml_decision}</div><div class="lbl">دمج ML في القرار</div></div>`;
+    }
+    if (html) {
+      mlEl.innerHTML = html;
+    } else if (refreshing && mlEl.childElementCount) {
+      /* إبقاء العرض الحالي أثناء التحديث */
+    } else {
+      mlEl.innerHTML = '<p class="muted xs">جاري تحميل توقعات ML...</p>';
+    }
+  }
+
+  if (renderOverviewAnomalySummary(st?.anomaly_report)) hasContent = true;
+
+  if (proj?.enabled) {
+    hasContent = true;
+    if (detailsEl) detailsEl.style.display = 'block';
+  } else if (detailsEl) {
+    detailsEl.style.display = 'none';
+  }
+
+  if (emptyEl) {
+    if (hasContent) emptyEl.setAttribute('hidden', '');
+    else emptyEl.removeAttribute('hidden');
+  }
 }
 
 function renderDecisionBox(decision, elementId, { scale = 10 } = {}) {
@@ -1548,6 +2270,8 @@ function renderOverviewDecisions(st) {
   wrap.style.display = 'grid';
   renderDecisionBox(llm, 'overview-market-signal', { scale: 10 });
   renderDecisionBox(atie, 'overview-atie-signal', { scale: 1 });
+  renderDecisionLevels('overview-market-levels', getLlmTradeLevels(st));
+  renderDecisionLevels('overview-atie-levels', getAtieTradeLevels(st));
 
   if (conflictEl) {
     const llmAction = llm?.signal;
@@ -1562,13 +2286,13 @@ function renderOverviewDecisions(st) {
       conflictEl.style.borderColor = 'rgba(234,179,8,.35)';
       conflictEl.style.background = 'rgba(234,179,8,.08)';
       conflictEl.style.color = '#fbbf24';
-      conflictEl.textContent = '⚠ تعارض بين قرار تحليل السوق وقرار ATIE — يُنصح بالحذر قبل التنفيذ';
+      conflictEl.textContent = 'تعارض بين قرار تحليل السوق وقرار ATIE — يُنصح بالحذر قبل التنفيذ';
     } else if (st?.signal?.atie_boost) {
       conflictEl.style.display = 'block';
       conflictEl.style.borderColor = 'rgba(34,197,94,.35)';
       conflictEl.style.background = 'rgba(34,197,94,.08)';
       conflictEl.style.color = '#4ade80';
-      conflictEl.textContent = '✓ اتفاق بين تحليل السوق وATIE — تأكيد مزدوج';
+      conflictEl.textContent = 'اتفاق بين تحليل السوق وATIE — تأكيد مزدوج';
     } else {
       conflictEl.style.display = 'none';
     }
@@ -1576,49 +2300,23 @@ function renderOverviewDecisions(st) {
 }
 
 function renderAnalyzeSummary(st) {
-  const sig = st?.signal;
-  if (!sig) return;
+  if (!st) return;
 
-  const extracted = st.extracted_info || {};
-  const symbol = extracted.symbol || document.getElementById('chart-symbol')?.textContent || '—';
-  const condition = st.market_condition || '—';
-  const llm = getLlmSignal(st);
-  const atie = getAtieSignal(st);
-  const formatDecision = (decision, scale) => {
-    if (!decision?.signal) return '—';
-    const bi = SIGNAL_BILINGUAL[decision.signal] || { ar: decision.signal, en: decision.signal };
-    const conf = scale === 1
-      ? `${(Number(decision.confidence) * 100).toFixed(0)}%`
-      : `${normalizeConfidence10(decision.confidence).toFixed(1)}/10`;
-    return `${bi.ar} / ${bi.en} (${conf})`;
-  };
-  const infMs = sig.inference_ms ? `${sig.inference_ms}ms` : '—';
-  const totalMs = st.total_duration_ms ? `${(st.total_duration_ms / 1000).toFixed(1)}s` : '';
+  renderOverviewHeaderStatus(st);
+  renderOverviewDecisions(st);
 
-  const rows = [
-    ['الرمز', symbol],
-    ['حالة السوق', condition],
-    ['قرار تحليل السوق', llm ? formatDecision(llm, 10) : '—'],
-    ['قرار ATIE', atie ? formatDecision(atie, 1) : '—'],
-    ['وقف الخسارة', sig.stop_loss ?? '—'],
-    ['جني الأرباح', sig.take_profit ?? '—'],
-    ['وقت الاستدلال', infMs + (totalMs ? ` | المسار: ${totalMs}` : '')],
-    ['السبب', sig.reason || '—'],
-  ];
+  const sig = st.signal;
+  const atieReport = st.atie_report;
+  if (!sig && !atieReport?.enabled) return;
 
-  const metricRows = rows.slice(0, -1);
-  const reasonRow = rows[rows.length - 1];
-  const rowHtml = ([label, value]) => `
-    <div class="analyze-summary-row">
-      <div class="label">${label}</div>
-      <div class="value">${value}</div>
-    </div>`;
-
+  const reason = sig?.reason
+    || atieReport?.['15_reasons_behind_decision']?.[0]?.reason
+    || atieReport?.['1_executive_summary']?.headline
+    || '—';
   const html = `
-    <div class="analyze-summary-metrics">${metricRows.map(rowHtml).join('')}</div>
     <div class="analyze-summary-row wide">
-      <div class="label">${reasonRow[0]}</div>
-      <div class="value">${reasonRow[1]}</div>
+      <div class="label">السبب</div>
+      <div class="value">${String(reason).replace(/</g, '&lt;')}</div>
     </div>`;
 
   const targets = ['analyze-summary', 'overview-analyze-summary'];
@@ -1632,33 +2330,46 @@ function renderAnalyzeSummary(st) {
   const panel = document.getElementById('analyze-summary-panel');
   if (panel) panel.style.display = 'block';
 
-  const ovCond = document.getElementById('ov-condition');
-  if (ovCond && condition !== '—') ovCond.textContent = condition;
+  const ovCond = document.getElementById('chart-condition');
+  const condition = st.market_condition || '—';
+  if (ovCond && condition !== '—') {
+    ovCond.textContent = CONDITION_AR[condition] || condition;
+  }
 }
 
-function renderPriceProjection(st) {
+function renderPriceProjection(st, { skipAutoRefresh = false } = {}) {
   const proj = st?.price_projection;
-  const panel = document.getElementById('overview-projection-panel');
-  if (!panel) return;
+  const detailsEl = document.getElementById('overview-projection-details');
+  const chartWrap = document.getElementById('overview-projection-chart');
+
+  scheduleOverviewInsightsRefresh(st, proj);
+
   if (!proj?.enabled) {
-    panel.style.display = 'none';
+    if (chartWrap && !chartWrap.data) {
+      chartWrap.innerHTML = '<div class="chart-placeholder">يظهر بعد تشغيل التحليل الفوري</div>';
+    }
+    if (detailsEl) detailsEl.style.display = 'none';
     return;
   }
-  panel.style.display = 'block';
+
+  if (detailsEl) detailsEl.style.display = 'block';
 
   const summaryEl = document.getElementById('overview-projection-summary');
   if (summaryEl) {
     const tf = proj.chart_data?.timeframe || '';
+    const tracker = proj.tracker || {};
+    const ver = tracker.version ? ` · إصدار v${tracker.version}` : '';
     summaryEl.innerHTML = `
       <div class="projection-chart-legend">
         <span class="projection-legend-item"><span class="projection-legend-swatch hist"></span> آخر 20 شمعة فعلية</span>
         <span class="projection-legend-item"><span class="projection-legend-swatch pred"></span> 3 شموع متوقعة</span>
       </div>
       <span>السعر الحالي: <strong>${proj.current_price}</strong></span>
-      <span class="muted xs" style="margin-right:1rem"> | الإطار: ${tf || '—'} | الثقة: <strong>${proj.confidence_score}%</strong></span>`;
+      <span class="muted xs" style="margin-right:1rem"> | الإطار: ${tf || '—'} | الثقة: <strong>${proj.confidence_score}%</strong>${ver}</span>`;
   }
 
   renderProjectionChart(proj);
+  if (!skipAutoRefresh) scheduleProjectionAutoRefresh();
 
   const candlesEl = document.getElementById('overview-projection-candles');
   if (candlesEl && proj.candles?.length) {
@@ -1704,6 +2415,8 @@ function renderPriceProjection(st) {
     const factors = (proj.factors_used || []).join(' • ');
     explEl.innerHTML = `<strong>Prediction Explanation:</strong> ${proj.prediction_explanation || '—'}<br><span class="muted">العوامل: ${factors}</span>`;
   }
+
+  setTimeout(resizeChart, 120);
 }
 
 async function renderProjectionChart(proj) {
@@ -1831,16 +2544,92 @@ async function renderProjectionChart(proj) {
   window.addEventListener('resize', () => {
     if (wrap && wrap.data) Plotly.Plots.resize(wrap);
   }, { once: true });
+  setTimeout(resizeChart, 120);
+}
+
+function renderAnalysisContext(st) {
+  const bar = document.getElementById('analysis-context-bar');
+  const regimeEl = document.getElementById('regime-badge');
+  const mqsEl = document.getElementById('mqs-badge');
+  const stabEl = document.getElementById('stability-badge');
+  if (!bar) return;
+
+  const regime = st?.market_regime || {};
+  const mqs = st?.market_quality || {};
+  const delta = st?.decision_delta || {};
+  const sig = st?.signal || {};
+
+  if (regime.ar || st.market_condition) {
+    bar.hidden = false;
+    if (regimeEl) {
+      regimeEl.textContent = regime.ar || st.market_condition || '—';
+      regimeEl.className = 'regime-badge ' + (regime.class || 'regime-neutral');
+    }
+  }
+
+  if (mqsEl && mqs.enabled) {
+    bar.hidden = false;
+    mqsEl.textContent = `MQS ${mqs.score}`;
+    mqsEl.className = 'mqs-badge ' + (mqs.score >= 75 ? 'mqs-good' : mqs.score >= 45 ? 'mqs-warn' : 'mqs-bad');
+  }
+
+  if (stabEl) {
+    const unstable = sig.stability_hold || sig.pending_direction;
+    stabEl.textContent = unstable ? '↔ غير مستقر' : '● مستقر';
+    stabEl.className = 'stability-badge ' + (unstable ? 'stability-unstable' : 'stability-stable');
+  }
+
+  const warnEl = document.getElementById('analysis-risk-warnings');
+  const warnings = st?.pre_trade_warnings || [];
+  if (warnEl) {
+    if (warnings.length) {
+      warnEl.hidden = false;
+      warnEl.innerHTML = warnings.map(w =>
+        `<div class="warn-item ${w.level === 'high' ? 'high' : ''}">${escHtml(w.text)}</div>`
+      ).join('');
+    } else {
+      warnEl.hidden = true;
+      warnEl.innerHTML = '';
+    }
+  }
+
+  const breakdownEl = document.getElementById('confidence-breakdown');
+  const barsEl = document.getElementById('conf-bars');
+  const breakdown = st?.confidence_breakdown || sig.confidence_breakdown;
+  if (breakdownEl && barsEl && breakdown?.sources?.length) {
+    breakdownEl.hidden = false;
+    barsEl.innerHTML = breakdown.sources.map(s => {
+      const pct = Math.min(100, Math.round(s.weight_pct || s.prob_action || 0));
+      return `<div class="conf-bar-row">
+        <span>${s.source.toUpperCase()}</span>
+        <div class="conf-bar-track"><div class="conf-bar-fill" style="width:${pct}%"></div></div>
+        <span>${s.action || '—'}</span>
+      </div>`;
+    }).join('');
+  } else if (breakdownEl) {
+    breakdownEl.hidden = true;
+  }
+
+  const deltaEl = document.getElementById('analysis-delta');
+  if (deltaEl && delta.has_previous) {
+    deltaEl.hidden = false;
+    const ch = delta.signal_changed ? `تغيّر ${delta.previous_signal} → ${delta.current_signal}` : 'نفس الاتجاه';
+    deltaEl.textContent = `Δ منذ آخر تحليل: ${ch} | Δثقة ${delta.confidence_delta >= 0 ? '+' : ''}${delta.confidence_delta}`;
+  } else if (deltaEl) {
+    deltaEl.hidden = true;
+  }
 }
 
 function renderAnalysisResult(st) {
   const sig = st.signal;
   if (!sig) return;
   const display = st.signal_display || {};
-  const conf10 = display.confidence_10 ?? (sig.confidence > 10 ? sig.confidence / 10 : sig.confidence);
+  const confRaw = sig.adjusted_confidence ?? sig.confidence ?? display.confidence_10;
+  const conf10 = confRaw > 10 ? confRaw / 10 : confRaw;
 
+  renderAnalysisContext(st);
+  renderExplainTree(st);
   renderSignal(sig, 'analysis-signal');
-  renderOverviewDecisions(st);
   renderPriceProjection(st);
   document.getElementById('analysis-confidence').textContent =
     `الثقة: ${conf10}/10 — ${display.confidence_label || ''}`;
@@ -1919,8 +2708,10 @@ function renderAnalysisResult(st) {
 
   if (st.chart_overlays?.length) chartOverlays = st.chart_overlays;
   if (st.atie_report) renderAtieReport(st.atie_report);
+  stashOverviewInsights(st);
   renderAnalyzeSummary(st);
   renderLiveDecisionsBar(st);
+  renderAnalysisMLInline(st);
 }
 
 function initAtieTabs() {
@@ -2199,15 +2990,21 @@ function initPatternDrawer() {
   });
 }
 
-function renderAtieReport(report) {
+function renderAtieReport(report, force = false, analyzeSt = null) {
   const panel = document.getElementById('atie-panel');
   const empty = document.getElementById('atie-empty-state');
   if (!panel || !report?.enabled) {
     if (panel) panel.style.display = 'none';
     if (empty) empty.style.display = 'block';
-    if (!report?.enabled) lastAtieReport = null;
+    if (!report?.enabled) {
+      lastAtieReport = null;
+      lastRenderedAtieReportKey = '';
+    }
     return;
   }
+  const reportKey = atieReportFingerprint(report);
+  if (!force && reportKey === lastRenderedAtieReportKey) return;
+  lastRenderedAtieReportKey = reportKey;
   lastAtieReport = report;
   if (empty) empty.style.display = 'none';
   panel.style.display = 'block';
@@ -2297,6 +3094,7 @@ function renderAtieReport(report) {
   ]);
 
   renderAtieSection('atie-tab-statistical', report['4_statistical_analysis'], [
+    ['اتجاه الاتجاه', v => v.trend_direction],
     ['استمرار الاتجاه', v => ((v.trend_continuation_probability || 0) * 100).toFixed(0) + '%'],
     ['احتمال الانعكاس', v => ((v.reversal_probability || 0) * 100).toFixed(0) + '%'],
     ['تحقق الهدف', v => ((v.target_hit_probability || 0) * 100).toFixed(0) + '%'],
@@ -2371,8 +3169,25 @@ function renderAtieReport(report) {
         <div class="atie-card"><div class="atie-card-label">TP2</div><div class="atie-card-value">${mgmt.take_profit_2 || '—'}</div></div>
       </div>
       <div class="atie-section-title" style="margin-top:1rem">أسباب القرار</div>
-      ${reasons.map(r => `<div class="reasoning-item"><strong>${r.source}</strong><p class="xs">${r.reason}</p></div>`).join('')}`;
+      ${reasons.map(r => `<div class="reasoning-item"><strong>${r.source}</strong><p class="xs">${r.reason}</p></div>`).join('')}
+      ${(report['13_alternative_scenarios'] || []).length ? `
+      <div class="atie-section-title" style="margin-top:1rem">سيناريوهات بديلة</div>
+      ${(report['13_alternative_scenarios'] || []).map(s => `
+        <div class="atie-scenario"><strong>${s.scenario}</strong> — احتمال ${((s.probability || 0) * 100).toFixed(0)}%
+          <span class="muted xs"> | محفّز: ${s.trigger || ''}</span></div>`).join('')}` : ''}
+      <div class="atie-section-title" style="margin-top:1rem">المركّب (${((conf.composite_score || 0) * 100).toFixed(0)}%)</div>
+      <div class="atie-composite-bar"><div class="atie-composite-fill" style="width:${((conf.composite_score || 0.5) * 100).toFixed(0)}%"></div></div>`;
   }
+
+  renderAtieLayerBreakdown(report);
+  renderAtieMtfDetail(report);
+  renderAtieKnowledgeTab(report);
+  renderAtieAuditTab(report);
+  renderAtieEvTab(report);
+  renderAtieCalibrationTab(report);
+  renderAtiePerformanceTab(report);
+  renderAtieSessionTab(report);
+  renderAtieFusionTab(analyzeSt || lastAnalyzeStatus);
 
   const learning = report['16_learning_updates'] || {};
   const learnEl = document.getElementById('atie-tab-learning');
@@ -2402,6 +3217,275 @@ function renderAtieSection(elId, data, fields) {
   }).join('')}</div>`;
 }
 
+function renderAtieLayerBreakdown(report) {
+  const el = document.getElementById('atie-tab-layers');
+  if (!el) return;
+  const rows = report['17_layer_breakdown'] || [];
+  if (!rows.length) {
+    el.innerHTML = '<p class="muted xs">لا تفاصيل طبقات — شغّل تحليل ATIE</p>';
+    return;
+  }
+  el.innerHTML = `
+    <p class="muted xs">كل شريط = score اتجاهي (0% بيع قوي ← → 100% شراء قوي). العرض = مساهمة في القرار.</p>
+    <div class="atie-layer-bars">${rows.map(r => {
+      const pct = Math.round((r.score || 0.5) * 100);
+      const dirClass = r.direction === 'BUY' ? 'buy' : r.direction === 'SELL' ? 'sell' : 'neutral';
+      return `<div class="atie-layer-row">
+        <div class="atie-layer-head"><span>${r.label || r.layer}</span>
+          <span class="atie-layer-meta">w ${((r.weight || 0) * 100).toFixed(0)}% · مساهمة ${(r.contribution_pct || 0).toFixed(1)}%</span></div>
+        <div class="atie-layer-track"><div class="atie-layer-fill ${dirClass}" style="width:${pct}%"></div></div>
+        <div class="atie-layer-foot"><span>${r.signal || '—'}</span><span>${pct}%</span></div>
+      </div>`;
+    }).join('')}</div>`;
+}
+
+function renderAtieMtfDetail(report) {
+  const el = document.getElementById('atie-tab-mtf');
+  if (!el) return;
+  const mtf = report['19_mtf_detail'] || {};
+  if (!mtf.available) {
+    el.innerHTML = '<p class="muted xs">بيانات MTF غير متوفرة</p>';
+    return;
+  }
+  const tfs = mtf.timeframes || [];
+  el.innerHTML = `
+    <div class="atie-grid">
+      <div class="atie-card"><div class="atie-card-label">توافق MTF</div><div class="atie-card-value">${mtf.confluence_score ?? '—'}%</div></div>
+      <div class="atie-card"><div class="atie-card-label">التوصية</div><div class="atie-card-value xs">${mtf.recommended_action || '—'}</div></div>
+      <div class="atie-card"><div class="atie-card-label">الاتجاه الرئيسي</div><div class="atie-card-value">${mtf.primary_trend || '—'}</div></div>
+      <div class="atie-card"><div class="atie-card-label">محاذاة</div><div class="atie-card-value">${((mtf.signal_alignment || 0) * 100).toFixed(0)}%</div></div>
+    </div>
+    <div class="atie-section-title" style="margin-top:1rem">الأطر الزمنية (شموع مغلقة)</div>
+    <div class="atie-mtf-table">${tfs.map(tf => `
+      <div class="atie-pattern-row">
+        <div class="pattern-name">${tf.timeframe}</div>
+        <div class="pattern-meta">${tf.trend} | RSI ${tf.rsi} | MACD ${tf.macd} | ADX ${tf.adx} | ${tf.pattern || '—'}</div>
+      </div>`).join('') || '<p class="muted xs">—</p>'}</div>
+    <p class="muted xs" style="margin-top:.75rem">${mtf.summary || ''}</p>`;
+}
+
+function renderAtieKnowledgeTab(report) {
+  const el = document.getElementById('atie-tab-knowledge');
+  if (!el) return;
+  const kn = report['9_learned_knowledge'] || {};
+  const store = kn.store_status || {};
+  const matching = kn.matching_patterns || [];
+  const rules = kn.learned_rules || [];
+  el.innerHTML = `
+    <div class="atie-grid">
+      <div class="atie-card"><div class="atie-card-label">أنماط إجمالي</div><div class="atie-card-value">${store.total_patterns || 0}</div></div>
+      <div class="atie-card"><div class="atie-card-label">مُتحقَّق</div><div class="atie-card-value">${store.validated_patterns || 0}</div></div>
+      <div class="atie-card"><div class="atie-card-label">قواعد</div><div class="atie-card-value">${store.learned_rules || 0}</div></div>
+      <div class="atie-card"><div class="atie-card-label">توقّعات</div><div class="atie-card-value">${store.predictions_tracked || 0}</div></div>
+    </div>
+    <div class="atie-section-title" style="margin-top:1rem">أنماط مطابقة (${matching.length})</div>
+    ${matching.length ? matching.map(p => `
+      <div class="atie-pattern-row">
+        <div class="pattern-name">${p.name || p.id || '—'}</div>
+        <div class="pattern-meta">تشابه ${((p.similarity || 0) * 100).toFixed(0)}% | نجاح ${((p.success_rate || 0) * 100).toFixed(0)}% | ${p.direction || '—'}</div>
+      </div>`).join('') : '<p class="muted xs">لا مطابقات في هذه الجلسة</p>'}
+    <div class="atie-section-title" style="margin-top:1rem">قواعد متعلّمة</div>
+    ${rules.length ? rules.map(r => `
+      <div class="reasoning-item"><strong>${r.rule || '—'}</strong><p class="muted xs">ثقة ${((r.confidence || 0) * 100).toFixed(0)}%</p></div>`).join('') : '<p class="muted xs">—</p>'}`;
+}
+
+function renderAtieAuditTab(report) {
+  const el = document.getElementById('atie-tab-audit');
+  if (!el) return;
+  const audit = report['18_decision_audit'] || {};
+  const conflicts = audit.layer_conflicts || [];
+  const dominant = audit.dominant_layers || [];
+  el.innerHTML = `
+    <div class="atie-grid">
+      <div class="atie-card"><div class="atie-card-label">المركّب</div><div class="atie-card-value">${((audit.composite_score || 0) * 100).toFixed(1)}%</div></div>
+      <div class="atie-card"><div class="atie-card-label">تعارضات طبقات</div><div class="atie-card-value">${audit.layer_conflicts_count || 0}</div></div>
+      <div class="atie-card"><div class="atie-card-label">تأثير LLM</div><div class="atie-card-value xs">${audit.llm_influenced ? 'نعم' : 'لا'}</div></div>
+      <div class="atie-card"><div class="atie-card-label">إصدار التقرير</div><div class="atie-card-value">v${report.report_version || 1}</div></div>
+    </div>
+    <div class="atie-section-title" style="margin-top:1rem">طبقات مهيمنة</div>
+    ${dominant.length ? dominant.map(d => `
+      <div class="atie-pattern-row"><div class="pattern-name">${d.label || d.layer}</div>
+        <div class="pattern-meta">${d.direction} | score ${((d.score || 0) * 100).toFixed(0)}% | مساهمة ${(d.contribution_pct || 0).toFixed(1)}%</div></div>`).join('') : '<p class="muted xs">—</p>'}
+    <div class="atie-section-title" style="margin-top:1rem">تعارضات مع القرار النهائي</div>
+    ${conflicts.length ? conflicts.map(c => `
+      <div class="atie-pattern-row atie-conflict-row"><div class="pattern-name">${c.label || c.layer}</div>
+        <div class="pattern-meta">إشارة الطبقة: ${c.signal} ≠ القرار</div></div>`).join('') : '<p class="muted xs">لا تعارضات — اتساق جيد بين الطبقات</p>'}`;
+}
+
+function renderAtieEvTab(report) {
+  const el = document.getElementById('atie-tab-ev');
+  if (!el) return;
+  const ev = report['20_expected_value'] || {};
+  if (!Object.keys(ev).length) {
+    el.innerHTML = '<p class="muted xs">لا بيانات EV — شغّل تحليل ATIE</p>';
+    return;
+  }
+  const edgeClass = ev.positive_edge ? 'atie-risk-low' : 'atie-risk-high';
+  el.innerHTML = `
+    <div class="atie-grid">
+      <div class="atie-card"><div class="atie-card-label">احتمال الفوز</div><div class="atie-card-value">${((ev.win_probability || 0) * 100).toFixed(0)}%</div></div>
+      <div class="atie-card"><div class="atie-card-label">R:R</div><div class="atie-card-value">${ev.risk_reward ?? '—'}</div></div>
+      <div class="atie-card"><div class="atie-card-label">Expected Value (R)</div><div class="atie-card-value ${edgeClass}">${ev.expected_value_r ?? '—'}</div></div>
+      <div class="atie-card"><div class="atie-card-label">Edge Ratio</div><div class="atie-card-value">${ev.edge_ratio ?? '—'}</div></div>
+      <div class="atie-card"><div class="atie-card-label">Kelly كامل</div><div class="atie-card-value">${((ev.full_kelly || 0) * 100).toFixed(1)}%</div></div>
+      <div class="atie-card"><div class="atie-card-label">Half-Kelly (مُوصى)</div><div class="atie-card-value">${ev.recommended_risk_pct ?? '—'}%</div></div>
+      <div class="atie-card"><div class="atie-card-label">تكلفة السبريد (R)</div><div class="atie-card-value">${ev.spread_cost_r ?? ev.spread_cost_pct ?? '—'}</div></div>
+    </div>
+    <p class="muted xs" style="margin-top:.75rem">${ev.positive_edge ? 'Edge إيجابي — قيمة متوقعة موجبة' : 'Edge سلبي — حذر من الدخول'}</p>
+    ${report['24_position_sizing']?.recommended_risk_pct != null ? `<p class="muted xs">حجم الصفقة المقترح: ${report['24_position_sizing'].recommended_risk_pct}% من الرصيد (Half-Kelly)</p>` : ''}`;
+}
+
+function renderAtieSessionTab(report) {
+  const el = document.getElementById('atie-tab-session');
+  if (!el) return;
+  const sess = report['23_session'] || {};
+  if (!sess.available) {
+    el.innerHTML = '<p class="muted xs">لا بيانات جلسة — شغّل تحليل ATIE</p>';
+    return;
+  }
+  const recClass = sess.recommendation === 'trade' ? 'atie-risk-low'
+    : sess.recommendation === 'caution' ? 'atie-risk-medium' : 'atie-risk-high';
+  el.innerHTML = `
+    <div class="atie-grid">
+      <div class="atie-card"><div class="atie-card-label">الجلسة</div><div class="atie-card-value xs">${sess.current_session || '—'}</div></div>
+      <div class="atie-card"><div class="atie-card-label">نقاط الجلسة</div><div class="atie-card-value">${((sess.session_score || 0) * 100).toFixed(0)}%</div></div>
+      <div class="atie-card"><div class="atie-card-label">قابلة للتداول</div><div class="atie-card-value">${sess.tradable ? 'نعم' : 'لا'}</div></div>
+      <div class="atie-card"><div class="atie-card-label">توصية</div><div class="atie-card-value ${recClass}">${sess.recommendation || '—'}</div></div>
+      <div class="atie-card"><div class="atie-card-label">حجم vs المتوسط</div><div class="atie-card-value">${sess.volume_vs_average ?? '—'}x</div></div>
+      <div class="atie-card"><div class="atie-card-label">تداخل جلسات</div><div class="atie-card-value">${sess.overlap ? 'نعم' : 'لا'}</div></div>
+    </div>
+    <p class="muted xs" style="margin-top:.75rem">${sess.note || ''}</p>`;
+}
+
+function renderAtieFusionTab(st) {
+  const el = document.getElementById('atie-tab-fusion');
+  if (!el) return;
+  const meta = st?.decision_meta || {};
+  const signal = st?.signal || {};
+  const mqs = meta.market_quality || st?.market_quality || {};
+  const breakdown = meta.confidence_breakdown || st?.confidence_breakdown || {};
+  const votes = meta.votes_summary || breakdown.votes || [];
+  const warnings = meta.pre_trade_warnings || st?.pre_trade_warnings || [];
+  if (!mqs.enabled && !votes.length && !signal.signal) {
+    el.innerHTML = '<p class="muted xs">شغّل تحليل ATIE أو تحليلاً كاملاً لعرض القرار الموحّد</p>';
+    return;
+  }
+  el.innerHTML = `
+    <div class="atie-grid">
+      <div class="atie-card"><div class="atie-card-label">الإشارة النهائية</div><div class="atie-card-value">${signal.signal || '—'}</div></div>
+      <div class="atie-card"><div class="atie-card-label">الثقة</div><div class="atie-card-value">${signal.confidence ?? '—'}</div></div>
+      <div class="atie-card"><div class="atie-card-label">MQS</div><div class="atie-card-value">${mqs.score ?? '—'}</div></div>
+      <div class="atie-card"><div class="atie-card-label">نظام السوق</div><div class="atie-card-value xs">${meta.market_regime?.label || st?.market_regime?.label || '—'}</div></div>
+      <div class="atie-card"><div class="atie-card-label">حجم اللوت</div><div class="atie-card-value">${signal.position_lot ?? '—'}</div></div>
+      <div class="atie-card"><div class="atie-card-label">مخاطرة %</div><div class="atie-card-value">${signal.resolved_risk_pct ?? '—'}</div></div>
+    </div>
+    <div class="atie-section-title" style="margin-top:1rem">أصوات المصادر</div>
+    ${votes.length ? votes.map(v => `
+      <div class="atie-pattern-row"><div class="pattern-name">${v.source || v.label || '—'}</div>
+        <div class="pattern-meta">${v.action || v.signal || '—'} ${v.confidence != null ? '| ثقة ' + v.confidence : ''}</div></div>`).join('')
+      : '<p class="muted xs">—</p>'}
+    <div class="atie-section-title" style="margin-top:1rem">تحذيرات ما قبل التداول</div>
+    ${warnings.length ? warnings.map(w => `
+      <div class="reasoning-item ${w.level === 'high' ? 'atie-conflict-row' : ''}"><strong>${w.level || 'info'}</strong><p class="xs">${w.text || ''}</p></div>`).join('')
+      : '<p class="muted xs">لا تحذيرات</p>'}`;
+}
+
+function renderAtieDecisionMeta(st) {
+  const panel = document.getElementById('atie-decision-meta-panel');
+  const body = document.getElementById('atie-decision-meta-body');
+  if (!panel || !body) return;
+  const meta = st?.decision_meta;
+  const signal = st?.signal;
+  if (!meta && !signal?.signal) {
+    panel.style.display = 'none';
+    return;
+  }
+  panel.style.display = 'block';
+  renderAtieFusionTab(st);
+  const mqs = meta?.market_quality || st?.market_quality || {};
+  body.innerHTML = `
+    <div class="atie-card"><div class="atie-card-label">إشارة</div><div class="atie-card-value">${signal?.signal || '—'}</div></div>
+    <div class="atie-card"><div class="atie-card-label">MQS</div><div class="atie-card-value">${mqs.score ?? '—'}</div></div>
+    <div class="atie-card"><div class="atie-card-label">Kelly %</div><div class="atie-card-value">${signal?.resolved_risk_pct ?? st?.atie_report?.['24_position_sizing']?.recommended_risk_pct ?? '—'}</div></div>
+    <div class="atie-card"><div class="atie-card-label">Lot</div><div class="atie-card-value">${signal?.position_lot ?? '—'}</div></div>`;
+  const warnEl = document.getElementById('atie-decision-warnings');
+  const votesEl = document.getElementById('atie-decision-votes');
+  const warnings = meta?.pre_trade_warnings || [];
+  const votes = meta?.votes_summary || [];
+  if (warnEl) {
+    warnEl.innerHTML = warnings.length
+      ? warnings.map(w => `<div class="reasoning-item"><strong>${w.level}</strong><p class="xs">${w.text}</p></div>`).join('')
+      : '';
+  }
+  if (votesEl) {
+    votesEl.innerHTML = votes.length
+      ? `<div class="atie-section-title">أصوات</div>${votes.map(v => `<span class="badge">${v.source}: ${v.action}</span> `).join('')}`
+      : '';
+  }
+  renderExplainTree(st);
+}
+
+function renderAtieCalibrationTab(report) {
+  const el = document.getElementById('atie-tab-calibration');
+  if (!el) return;
+  const cal = report['21_calibration'] || report['10_confidence_score']?.calibration || {};
+  const diagram = cal.reliability_diagram || [];
+  el.innerHTML = `
+    <div class="atie-grid">
+      <div class="atie-card"><div class="atie-card-label">ثقة خام</div><div class="atie-card-value">${((cal.raw || 0) * 100).toFixed(0)}%</div></div>
+      <div class="atie-card"><div class="atie-card-label">ثقة مُعايرة</div><div class="atie-card-value">${((cal.calibrated ?? cal.raw ?? 0) * 100).toFixed(0)}%</div></div>
+      <div class="atie-card"><div class="atie-card-label">تعديل</div><div class="atie-card-value">${cal.adjustment != null ? (cal.adjustment * 100).toFixed(1) + '%' : '—'}</div></div>
+      <div class="atie-card"><div class="atie-card-label">عيّنات bucket</div><div class="atie-card-value">${cal.samples ?? 0}</div></div>
+    </div>
+    <div class="atie-section-title" style="margin-top:1rem">Predicted vs Actual</div>
+    <div class="atie-reliability-chart">${diagram.length ? diagram.map(b => {
+      const w = b.actual != null ? Math.round(b.actual * 100) : 0;
+      return `<div class="atie-rel-row"><span class="atie-rel-label">${(b.lo * 100).toFixed(0)}–${(b.hi * 100).toFixed(0)}%</span>
+        <div class="atie-layer-track"><div class="atie-layer-fill buy" style="width:${w}%"></div></div>
+        <span class="atie-rel-meta">n=${b.count}</span></div>`;
+    }).join('') : '<p class="muted xs">يُبنى مع التعلّm الذاتي</p>'}</div>`;
+}
+
+function renderAtiePerformanceTab(report) {
+  const el = document.getElementById('atie-tab-performance');
+  if (!el) return;
+  el.innerHTML = '<p class="muted xs">جاري تحميل الأداء...</p>';
+}
+
+function renderAtieGlobalPerformance(status) {
+  const body = document.getElementById('atie-global-performance-body');
+  const rel = document.getElementById('atie-reliability-chart');
+  const timeline = document.getElementById('atie-performance-timeline');
+  if (!body) return;
+  const cal = status?.calibration || {};
+  const k = status?.knowledge || {};
+  const drift = cal.concept_drift || {};
+  body.innerHTML = `
+    <div class="atie-card"><div class="atie-card-label">Brier Score</div><div class="atie-card-value">${cal.brier_score ?? '—'}</div></div>
+    <div class="atie-card"><div class="atie-card-label">دقة التعلّm</div><div class="atie-card-value">${((k.stats?.self_learning_accuracy || 0) * 100).toFixed(0)}%</div></div>
+    <div class="atie-card"><div class="atie-card-label">Concept Drift</div><div class="atie-card-value xs ${drift.detected ? 'atie-risk-high' : 'atie-risk-low'}">${drift.detected ? 'مُكتشَف' : 'مستقر'}</div></div>
+    <div class="atie-card"><div class="atie-card-label">عيّنات</div><div class="atie-card-value">${cal.history_count ?? 0}</div></div>`;
+  if (rel && cal.reliability_diagram?.length) {
+    rel.innerHTML = cal.reliability_diagram.map(b => {
+      const w = b.actual != null ? Math.round(b.actual * 100) : 0;
+      return `<div class="atie-rel-row"><span class="atie-rel-label">${(b.lo * 100).toFixed(0)}–${(b.hi * 100).toFixed(0)}%</span>
+        <div class="atie-layer-track"><div class="atie-layer-fill neutral" style="width:${w}%"></div></div>
+        <span class="atie-rel-meta">${b.count}</span></div>`;
+    }).join('');
+  }
+  if (timeline && cal.performance_snapshots?.length) {
+    timeline.innerHTML = '<div class="atie-section-title">تطور الأداء</div>' +
+      cal.performance_snapshots.slice(-15).map(s =>
+        `<div class="atie-pattern-row"><div class="pattern-name">${(s.timestamp || '').slice(0, 16)}</div>
+          <div class="pattern-meta">دقة ${((s.accuracy || 0) * 100).toFixed(0)}% | Brier ${s.brier ?? '—'}</div></div>`
+      ).join('');
+  }
+  const perfEl = document.getElementById('atie-tab-performance');
+  if (perfEl && cal.performance_snapshots?.length) {
+    perfEl.innerHTML = timeline?.innerHTML || '<p class="muted xs">—</p>';
+  }
+}
+
 function renderSignal(signal, id) {
   const el = document.getElementById(id);
   if (!el || !signal) return;
@@ -2426,6 +3510,7 @@ async function loadIntelligence() {
       api('/api/intelligence/status'),
       api('/api/intelligence/knowledge'),
     ]);
+    renderAtieGlobalPerformance(status);
     if (status.last_atie_report?.enabled) {
       lastAtieReport = status.last_atie_report;
     }
@@ -2466,12 +3551,13 @@ async function loadIntelligence() {
       ).join('') : '<p class="muted xs">لا قواعد متعلّمة بعد</p>';
     }
     if (status.last_atie_report?.enabled) {
-      renderAtieReport(status.last_atie_report);
+      renderAtieReport(status.last_atie_report, false, analyzeSt);
     } else if (analyzeSt?.atie_report?.enabled) {
-      renderAtieReport(analyzeSt.atie_report);
+      renderAtieReport(analyzeSt.atie_report, false, analyzeSt);
     } else {
       renderAtieReport(null);
     }
+    if (analyzeSt) renderAtieDecisionMeta(analyzeSt);
   } catch (e) {
     toast('فشل تحميل بيانات ATIE: ' + e.message, 'err');
   }
@@ -2697,11 +3783,133 @@ function _kv(label, val) {
   return `<div class="kv-row"><span class="muted">${label}:</span> <strong>${val}</strong></div>`;
 }
 
+function _pct(v) {
+  if (v == null || Number.isNaN(Number(v))) return '—';
+  return Math.round(Number(v) * 100) + '%';
+}
+
+function renderTrainingTransparency(training) {
+  const el = document.getElementById('xai-training');
+  const narrEl = document.getElementById('xai-training-narrative');
+  if (!el) return;
+  const job = training?.job || {};
+  const d = training?.details || {};
+  let h = '';
+
+  if (job.running) {
+    h += `<div class="training-status running"><span class="spinner sm"></span> ${job.message || 'جاري التدريب...'}</div>`;
+    h += `<div class="progress-bar" style="margin:.5rem 0"><div class="progress-fill" style="width:${job.progress || 10}%"></div></div>`;
+  } else if (job.error) {
+    h += `<p class="negative">${job.error}</p>`;
+  }
+
+  const durationMs = job.duration_ms
+    ?? (job.started_at && job.finished_at
+      ? new Date(job.finished_at) - new Date(job.started_at) : null);
+  const avgAcc = (d.models || []).filter(m => !m.error && (m.test_accuracy != null || m.train_accuracy != null));
+  const meanAcc = avgAcc.length
+    ? avgAcc.reduce((s, m) => s + (m.test_accuracy ?? m.train_accuracy ?? 0), 0) / avgAcc.length
+    : null;
+
+  if (narrEl) {
+    if (job.running) {
+      narrEl.innerHTML = '<p class="transparency-plain">جاري تدريب النماذج الآن — سيُحدَّث الملخص عند الاكتمال.</p>';
+    } else if (d.trained_at) {
+      let n = `آخر تدريب كان في <strong>${new Date(d.trained_at).toLocaleString('ar')}</strong>`;
+      if (durationMs != null) n += ` واستغرق <strong>${formatStageDuration({ duration_ms: durationMs })}</strong>`;
+      n += `. استُخدمت <strong>${d.samples ?? '—'}</strong> عيّنة و<strong>${d.features_count ?? '—'}</strong> ميزة.`;
+      if (meanAcc != null) n += ` متوسط دقة النماذج: <strong>${_pct(meanAcc)}</strong>.`;
+      if (d.walk_forward?.mean_accuracy != null) {
+        n += ` تحسين Walk-Forward: دقة متوسطة <strong>${_pct(d.walk_forward.mean_accuracy)}</strong>.`;
+      }
+      narrEl.innerHTML = `<p class="transparency-plain">${n}</p>`;
+    } else {
+      narrEl.innerHTML = '<p class="muted xs">لم يُنفَّذ تدريب بعد — اضغط «تدريب الآن» في محرك ML.</p>';
+    }
+  }
+
+  h += '<div class="training-metrics-grid transparency-kv-grid">';
+  h += `<div class="transparency-kv"><span class="lbl">تاريخ التدريب</span><span class="val">${d.trained_at ? new Date(d.trained_at).toLocaleString('ar') : '—'}</span></div>`;
+  h += `<div class="transparency-kv"><span class="lbl">مدة التدريب</span><span class="val">${durationMs != null ? formatStageDuration({ duration_ms: durationMs }) : (job.running ? 'جاري…' : '—')}</span></div>`;
+  h += `<div class="transparency-kv"><span class="lbl">عيّنات التدريب</span><span class="val">${d.samples ?? '—'}</span></div>`;
+  h += `<div class="transparency-kv"><span class="lbl">عدد الميزات</span><span class="val">${d.features_count ?? '—'}</span></div>`;
+  h += `<div class="transparency-kv"><span class="lbl">نافذة Rolling</span><span class="val">${d.rolling_window ?? '—'}</span></div>`;
+  if (meanAcc != null) {
+    h += `<div class="transparency-kv"><span class="lbl">متوسط دقة النماذج</span><span class="val">${_pct(meanAcc)}</span></div>`;
+  }
+  h += '</div>';
+
+  if (!d.trained_at && !job.running) {
+    h += '<p class="muted xs">لم يُنفَّذ تدريب بعد — اضغط «تدريب الآن» في محرك ML</p>';
+  }
+
+  if ((d.features || []).length) {
+    h += `<p class="muted xs" style="margin-top:.4rem">الميزات: ${d.features.slice(0, 14).join(' · ')}${d.features_count > 14 ? ' …' : ''}</p>`;
+  }
+
+  if (d.walk_forward) {
+    const wf = d.walk_forward;
+    h += '<div style="margin-top:.6rem;padding-top:.6rem;border-top:1px solid rgba(255,255,255,.08)">';
+    h += '<strong class="xs">التحسينات — Walk-Forward</strong>';
+    h += '<div class="training-metrics-grid transparency-kv-grid" style="margin-top:.4rem">';
+    h += `<div class="transparency-kv"><span class="lbl">متوسط الدقة</span><span class="val">${_pct(wf.mean_accuracy)}</span></div>`;
+    h += `<div class="transparency-kv"><span class="lbl">الانحراف</span><span class="val">${wf.std_accuracy != null ? '±' + _pct(wf.std_accuracy) : '—'}</span></div>`;
+    h += '</div>';
+    if ((wf.fold_scores || []).length) {
+      h += `<p class="muted xs">الطيات: ${wf.fold_scores.map(s => _pct(s)).join(' · ')}</p>`;
+    }
+    h += '</div>';
+    renderTrainingChart(d);
+  } else {
+    renderTrainingChart({});
+  }
+
+  if (d.rl && typeof d.rl === 'object') {
+    h += '<div style="margin-top:.6rem;padding-top:.6rem;border-top:1px solid rgba(255,255,255,.08)">';
+    h += '<strong class="xs">تعلّم معزّز (RL)</strong>';
+    h += _kv('الحلقات', d.rl.episodes ?? '—');
+    h += _kv('متوسط المكافأة', d.rl.avg_reward != null ? Number(d.rl.avg_reward).toFixed(4) : '—');
+    h += '</div>';
+  }
+
+  if (d.pytorch_note) h += `<p class="muted xs">${d.pytorch_note}</p>`;
+
+  if ((d.models || []).length) {
+    h += '<div class="ml-training-table" style="margin-top:.6rem">';
+    d.models.forEach(m => {
+      if (m.error) {
+        h += `<div class="ml-model-row"><span>${m.name}</span><span class="ml-model-acc err">فشل</span></div>`;
+        return;
+      }
+      const acc = m.test_accuracy ?? m.train_accuracy;
+      const pct = acc != null ? _pct(acc) : '—';
+      const cls = acc >= 0.55 ? 'ml-model-acc' : acc >= 0.45 ? 'ml-model-acc warn' : 'ml-model-acc err';
+      let extra = '';
+      if (m.f1 != null) extra = ` · F1 ${_pct(m.f1)}`;
+      h += `<div class="ml-model-row"><span>${m.name} <span class="muted xs">(${m.type || '—'})</span></span><span class="${cls}">${pct}${extra}</span></div>`;
+    });
+    h += '</div>';
+  }
+
+  const tail = job.output_tail || [];
+  if (tail.length) {
+    h += '<details style="margin-top:.8rem"><summary class="muted sm">سجل التدريب الأخير</summary>';
+    h += `<pre class="training-log">${tail.map(l => String(l).replace(/</g, '&lt;')).join('\n')}</pre></details>`;
+  }
+
+  el.innerHTML = h || '<p class="muted">لا بيانات تدريب</p>';
+}
+
+let mlTrainPoll = null;
+
 async function loadTransparency() {
   const elL = document.getElementById('xai-learned');
   const elU = document.getElementById('xai-understood');
   const elW = document.getElementById('xai-why');
   const elQ = document.getElementById('xai-quant');
+  const narrL = document.getElementById('xai-learned-narrative');
+  const narrU = document.getElementById('xai-understood-narrative');
+  const narrW = document.getElementById('xai-why-narrative');
   try {
     const d = await api('/api/transparency');
 
@@ -2729,7 +3937,17 @@ async function loadTransparency() {
       lh += _kv('قيد التقييم', sl.unresolved ?? '—');
       lh += '<button class="btn btn-sm btn-secondary" style="margin-top:.4rem" onclick="runSelfLearning()">مراجعة الآن</button>';
       lh += '</div>';
-    } catch (_) {}
+      if (narrL) {
+        const patN = ks.patterns_discovered ?? 0;
+        const tradeN = ks.total_trades_learned ?? 0;
+        narrL.innerHTML = `<p class="transparency-plain">من <strong>${tradeN}</strong> صفقة و<strong>${patN}</strong> نمط، بنى النظام قاعدة معرفة تتطور مع كل تحليل. دقّة التوقّعات الذاتية حالياً: <strong>${Math.round((sl.accuracy || 0) * 100)}%</strong>.</p>`;
+      }
+    } catch (_) {
+      if (narrL) {
+        const patN = ks.patterns_discovered ?? 0;
+        narrL.innerHTML = `<p class="transparency-plain">اكتشف النظام <strong>${patN}</strong> نمطاً من التحليلات السابقة ويُحدّث قواعده مع كل دورة.</p>`;
+      }
+    }
     elL.innerHTML = lh || '<p class="muted">لا بيانات بعد</p>';
 
     // 2) ماذا فهم
@@ -2745,6 +3963,16 @@ async function loadTransparency() {
       const cp = U.conditional_probabilities;
       const rows = Object.keys(cp).slice(0, 5).map(k => `<li>${k}: صعود ${Math.round(cp[k].p_up * 100)}% (n=${cp[k].n})</li>`).join('');
       if (rows) uh += '<div style="margin-top:.6rem"><span class="muted">احتمالات شرطية:</span><ul>' + rows + '</ul></div>';
+    }
+    if (narrU) {
+      const parts = [];
+      if (U.market_condition) parts.push(`السوق في حالة <strong>${U.market_condition}</strong>`);
+      if (U.session) parts.push(`جلسة <strong>${U.session}</strong>`);
+      if (U.regime?.regime) parts.push(`نظام <strong>${U.regime.regime}</strong>`);
+      if (U.candles?.reading) parts.push(`قراءة الشموع: <strong>${U.candles.reading}</strong>`);
+      narrU.innerHTML = parts.length
+        ? `<p class="transparency-plain">${parts.join(' — ')}.</p>`
+        : '<p class="muted xs">شغّل تحليلاً لعرض ما فهمه النظام من السوق الحالي.</p>';
     }
     elU.innerHTML = uh || '<p class="muted">لا بيانات بعد</p>';
 
@@ -2764,18 +3992,72 @@ async function loadTransparency() {
       }).join('');
       wh += '</div>';
     }
+    const atieReasons = (W.atie_reasons || []).slice(0, 4);
+    if (atieReasons.length) {
+      wh += '<div style="margin-top:.6rem"><span class="muted">أسباب ATIE:</span><ul>' +
+        atieReasons.map(r => `<li>${r.reason || r}</li>`).join('') + '</ul></div>';
+    }
+    if ((W.decision_logic || []).length) {
+      wh += '<div style="margin-top:.6rem"><span class="muted">خطوات المنطق:</span><ul class="xs">' +
+        W.decision_logic.slice(0, 5).map(l => `<li>${l.step || l.factor || ''}: ${l.detail || l.reason || ''}</li>`).join('') +
+        '</ul></div>';
+    }
     const ff = W.fusion_flags || {};
     const flags = [];
     if (ff.atie_boost) flags.push('تأكيد ATIE');
     if (ff.atie_override) flags.push('تجاوز ATIE');
     if (ff.atie_conflict) flags.push('تعارض ATIE/LLM');
     if (flags.length) wh += _kv('حالة الدمج', flags.join(' · '));
+    if (narrW) {
+      const topFactor = (W.factor_contributions || [])[0];
+      let nw = W.final_signal
+        ? `قرّر النظام <strong>${W.final_signal}</strong>`
+        : 'لم يُتخذ قرار بعد';
+      if (W.confidence != null) nw += ` بثقة <strong>${Math.round(Number(W.confidence) * (Number(W.confidence) > 1 ? 1 : 100))}%</strong>`;
+      if (topFactor) nw += `. العامل الأقوى: <strong>${topFactor.factor}</strong> (${topFactor.contribution_pct}%)`;
+      if (flags.length) nw += `. ${flags.join(' · ')}`;
+      narrW.innerHTML = `<p class="transparency-plain">${nw}.</p>`;
+    }
     elW.innerHTML = wh || '<p class="muted">شغّل تحليلاً لعرض أسباب القرار</p>';
 
     // 4) التحليل الكمّي
     renderQuant(elQ, await api('/api/quant/analysis'));
+
+    renderTrainingTransparency(d.training);
+
+  // 5) ملخص ML مبسّط (التفاصيل التقنية في تبويب ML)
+    const elM = document.getElementById('xai-ml');
+    if (elM) {
+      try {
+        const st = await api('/api/analyze/status');
+        const sig = st.ml_signal;
+        const sigMain = st.signal;
+        let mlHtml = '';
+        if (sig?.enabled) {
+          const voteSummary = (sig.votes || []).slice(0, 3)
+            .map(v => `${v.model}: ${v.signal}`)
+            .join(' · ');
+          mlHtml += `<p class="transparency-plain">رأى النظام أن السوق يميل إلى <strong>${sig.signal}</strong> بثقة ${Math.round((sig.confidence || 0) * 100)}%.</p>`;
+          if (voteSummary) mlHtml += `<p class="muted xs">أبرز آراء النماذج: ${voteSummary}</p>`;
+          if (sigMain?.ml_confirms === true) mlHtml += '<p class="positive xs">✓ يؤكد القرار الرئيسي</p>';
+          else if (sigMain?.ml_confirms === false) mlHtml += '<p class="negative xs">✗ يتعارض مع القرار الرئيسي — خُفّضت الثقة</p>';
+        } else {
+          mlHtml += '<p class="muted">لم يُدرَّب النموذج بعد أو لا توجد تنبؤات — شغّل التدريب من محرك ML.</p>';
+        }
+        if (st.anomaly_report?.enabled && st.anomaly_report.should_pause) {
+          mlHtml += '<p class="negative xs">⚠ شذوذ في السوق — يُنصح بالحذر</p>';
+        }
+        mlHtml += '<button type="button" class="btn btn-secondary btn-sm" style="margin-top:.5rem" onclick="switchToTab(\'ml-engine\')">التفاصيل التقنية في محرك ML ←</button>';
+        elM.innerHTML = mlHtml;
+      } catch (e) {
+        elM.innerHTML = '<p class="negative">' + e.message + '</p>';
+      }
+    }
   } catch (e) {
-    [elL, elU, elW, elQ].forEach(el => { if (el) el.innerHTML = '<p class="negative">' + e.message + '</p>'; });
+    const elT = document.getElementById('xai-training');
+    [elL, elU, elW, elQ, elT, narrL, narrU, narrW].forEach(el => {
+      if (el) el.innerHTML = '<p class="negative">' + e.message + '</p>';
+    });
   }
 }
 
@@ -2795,7 +4077,11 @@ function renderQuant(el, q) {
   let h = '<div class="grid-3" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:.8rem">';
   const b = q.bayesian || {}, mc = q.monte_carlo || {}, rr = q.risk_reward || {}, sq = q.signal_quality || {}, sig = q.significance || {};
   h += `<div class="stat-card"><div class="muted">بايزي — احتمال الصعود</div><div class="stat-value">${Math.round((b.posterior_up || 0.5) * 100)}%</div><div class="muted sm">قبلي ${Math.round((b.prior_up || 0.5) * 100)}%</div></div>`;
-  if (mc.enabled) h += `<div class="stat-card"><div class="muted">مونت كارلو</div><div class="stat-value">${Math.round((mc.p_tp_before_sl || 0) * 100)}%</div><div class="muted sm">P(TP قبل SL) · EV ${mc.expected_value_R}R</div></div>`;
+  if (mc.enabled) {
+    const ev = mc.expected_value_R;
+    const evTxt = ev == null || Number.isNaN(Number(ev)) ? '—' : `${ev}R`;
+    h += `<div class="stat-card"><div class="muted">مونت كارلو</div><div class="stat-value">${Math.round((mc.p_tp_before_sl || 0) * 100)}%</div><div class="muted sm">P(TP قبل SL) · EV ${evTxt}</div></div>`;
+  }
   h += `<div class="stat-card"><div class="muted">جودة الإشارة</div><div class="stat-value">${sq.score || '—'}</div><div class="muted sm">${sq.grade || ''}</div></div>`;
   if (rr.available) h += `<div class="stat-card"><div class="muted">Kelly / RR</div><div class="stat-value">${(rr.kelly_fraction*100||0).toFixed(1)}%</div><div class="muted sm">RR ${rr.current_rr} · ${rr.verdict}</div></div>`;
   if (sig.available) h += `<div class="stat-card"><div class="muted">دلالة الأداء</div><div class="stat-value">${Math.round((sig.win_rate||0)*100)}%</div><div class="muted sm">n=${sig.n} · p=${sig.p_value} ${sig.better_than_random ? '✓' : ''}</div></div>`;
@@ -2812,23 +4098,64 @@ async function loadBacktests() {
   try {
     const data = await api('/api/backtests');
     if (!data.results.length) {
-      el.innerHTML = '<div class="glass-panel"><p class="muted">لا توجد نتائج — شغّل Backtest من الزر أعلاه</p></div>';
+      el.innerHTML = '<div class="glass-panel"><p class="muted">لا توجد نتائج — شغّل Backtest من الأزرار أعلاه</p></div>';
       return;
     }
-    el.innerHTML = data.results.map(r => `
+    const typeLabel = (r) => {
+      const t = r.backtest_type || (r.filename?.startsWith('ml_') ? 'ml' : 'llm');
+      const map = {
+        llm: 'LLM', ml: 'ML', ml_walk_forward: 'ML-WF', llm_walk_forward: 'LLM-WF',
+        atie: 'ATIE', atie_walk_forward: 'ATIE-WF',
+      };
+      return map[t] || t.toUpperCase();
+    };
+    el.innerHTML = data.results.map(r => {
+      window._backtestResultsCache = window._backtestResultsCache || {};
+      window._backtestResultsCache[r.filename] = r;
+      return `
       <div class="glass-panel backtest-card">
-        <div class="panel-title">${r.filename}
-          ${r.html_report ? `<a class="btn btn-xs btn-secondary" href="/api/backtests/reports/${r.html_report}" target="_blank" style="margin-right:.5rem" onclick="event.stopPropagation()">تقرير HTML</a>` : ''}
+        <div class="panel-title">
+          <span class="backtest-type-badge ${r.backtest_type || 'llm'}">${typeLabel(r)}</span>
+          ${r.filename}
+          ${r.html_report ? `<a class="btn btn-xs btn-secondary" href="/api/backtests/reports/${r.html_report}" target="_blank" style="margin-right:.5rem" onclick="event.stopPropagation()">HTML</a>` : ''}
         </div>
-        <div class="grid grid-4" onclick="loadBacktestTrades('${r.filename}')">
+        <div class="grid grid-4" onclick="loadBacktestDetail('${r.filename}')">
           <div><span class="muted xs">نسبة الربح</span><br><strong class="positive">${r['نسبة الربح %']||'—'}</strong></div>
           <div><span class="muted xs">العائد</span><br><strong>${r['العائد الكلي %']||'—'}</strong></div>
-          <div><span class="muted xs">Drawdown</span><br><strong class="negative">${r['أقصى تراجع %']||'—'}</strong></div>
-          <div><span class="muted xs">الصفقات</span><br><strong>${r['إجمالي الصفقات']||'—'}</strong></div>
+          <div><span class="muted xs">Sharpe</span><br><strong>${r['Sharpe Ratio']||'—'}</strong></div>
+          <div><span class="muted xs">الصفقات</span><br><strong>${r['إجمالي الصفقات']||r.trade_count||r.segment_count||'—'}</strong></div>
         </div>
-      </div>`).join('');
+      </div>`;
+    }).join('');
   } catch (e) { el.innerHTML = '<p class="negative">' + e.message + '</p>'; }
 }
+
+async function loadBacktestDetail(filename) {
+  const r = (window._backtestResultsCache || {})[filename] || {};
+  await loadBacktestTrades(filename);
+  const segments = r.segments || [];
+  const wfCard = document.getElementById('backtest-wf-card');
+  const wfTable = document.getElementById('backtest-wf-table');
+  if (!segments || !segments.length) {
+    if (wfCard) wfCard.style.display = 'none';
+    return;
+  }
+  if (wfCard) wfCard.style.display = 'block';
+  if (wfTable) {
+    wfTable.innerHTML = `<table><thead><tr>
+      <th>تدريب من</th><th>اختبار من</th><th>اختبار إلى</th><th>صفقات</th><th>Win%</th><th>Sharpe</th>
+    </tr></thead><tbody>${segments.map(s => `<tr>
+      <td>${(s.train_from||'').slice(0,10)}</td>
+      <td>${(s.test_from||'').slice(0,10)}</td>
+      <td>${(s.test_to||'').slice(0,10)}</td>
+      <td>${s.trades_count ?? s.metrics?.total_trades ?? '—'}</td>
+      <td>${s.metrics?.win_rate != null ? s.metrics.win_rate.toFixed(1) + '%' : '—'}</td>
+      <td>${s.metrics?.sharpe_ratio != null ? s.metrics.sharpe_ratio.toFixed(2) : '—'}</td>
+    </tr>`).join('')}</tbody></table>`;
+  }
+}
+
+window.loadBacktestTrades = loadBacktestTrades;
 
 async function loadBacktestTrades(filename) {
   const card = document.getElementById('backtest-trades-card');
@@ -2861,7 +4188,24 @@ async function runBacktest(walkForward = false) {
     if (!r.ok) throw new Error(r.data.message);
     toast(r.data.message, 'ok');
     document.getElementById('backtest-progress-panel').style.display = 'block';
-    pollBacktest();
+    pollBacktest('llm');
+  } catch (e) { toast(e.message, 'err'); }
+  finally { btn.disabled = false; }
+}
+
+async function runMLBacktest(walkForward = false) {
+  const btn = walkForward ? document.getElementById('btn-run-ml-walkforward') : document.getElementById('btn-run-ml-backtest');
+  btn.disabled = true;
+  try {
+    const r = await apiRaw('/api/ml/backtest/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ walk_forward: !!walkForward }),
+    });
+    if (!r.ok) throw new Error(r.data.message || r.data.error);
+    toast(r.data.message, 'ok');
+    document.getElementById('backtest-progress-panel').style.display = 'block';
+    pollBacktest('ml');
   } catch (e) { toast(e.message, 'err'); }
   finally { btn.disabled = false; }
 }
@@ -2871,7 +4215,9 @@ function updateBacktestProgress(job) {
   const panel = document.getElementById('backtest-progress-panel');
   if (job.running || job.progress > 0) panel.style.display = 'block';
   document.getElementById('backtest-progress-fill').style.width = (job.progress || 0) + '%';
-  document.getElementById('backtest-progress-msg').textContent = job.message || '—';
+  const eng = job.engine || job.job_type || '';
+  const prefix = String(eng).includes('ml') ? '[ML] ' : eng === 'atie' || String(eng).includes('atie') ? '[ATIE] ' : eng === 'llm' ? '[LLM] ' : '';
+  document.getElementById('backtest-progress-msg').textContent = prefix + (job.message || '—');
   if (job.error) document.getElementById('backtest-progress-msg').textContent = 'خطأ: ' + job.error;
   if (!job.running && job.progress === 100) {
     toast('اكتمل Backtest', 'ok');
@@ -2879,11 +4225,52 @@ function updateBacktestProgress(job) {
   }
 }
 
-async function pollBacktest() {
+async function runAtieBacktest(walkForward = false) {
+  const btn = walkForward ? document.getElementById('btn-run-atie-walkforward') : document.getElementById('btn-run-atie-backtest');
+  const btnTab = document.getElementById('btn-atie-backtest');
+  if (btn) btn.disabled = true;
+  if (btnTab) btnTab.disabled = true;
   try {
-    const job = await api('/api/backtests/status');
+    const r = await apiRaw('/api/intelligence/backtest/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ walk_forward: !!walkForward }),
+    });
+    if (!r.ok) throw new Error(r.data.message || r.data.error);
+    toast(r.data.message, 'ok');
+    document.getElementById('backtest-progress-panel').style.display = 'block';
+    const tabPanel = document.getElementById('atie-backtest-progress');
+    if (tabPanel) tabPanel.style.display = 'block';
+    pollBacktest('atie');
+  } catch (e) { toast(e.message, 'err'); }
+  finally {
+    if (btn) btn.disabled = false;
+    if (btnTab) btnTab.disabled = false;
+  }
+}
+
+function updateAtieBacktestProgress(job) {
+  const panel = document.getElementById('atie-backtest-progress');
+  if (!panel || !job) return;
+  if (job.running || job.progress > 0) panel.style.display = 'block';
+  const fill = document.getElementById('atie-backtest-fill');
+  const msg = document.getElementById('atie-backtest-msg');
+  if (fill) fill.style.width = (job.progress || 0) + '%';
+  if (msg) msg.textContent = job.message || '—';
+  if (job.error && msg) msg.textContent = 'خطأ: ' + job.error;
+}
+
+async function pollBacktest(engine = 'llm') {
+  try {
+    const url = engine === 'ml' ? '/api/ml/backtest/status'
+      : engine === 'atie' ? '/api/intelligence/backtest/status'
+      : '/api/backtests/status';
+    const job = await api(url);
+    if (job.job_type === 'ml_backtest') job.engine = 'ml';
+    if (job.job_type === 'atie_backtest') job.engine = 'atie';
     updateBacktestProgress(job);
-    if (job.running) setTimeout(pollBacktest, 2000);
+    if (engine === 'atie') updateAtieBacktestProgress(job);
+    if (job.running) setTimeout(() => pollBacktest(engine), 2000);
   } catch (e) { /* ignore */ }
 }
 
@@ -3031,15 +4418,192 @@ async function saveConfig() {
 // ─── System Health ──────────────────────────────────────
 async function loadSystemHealth() {
   const grid = document.getElementById('system-health-grid');
+  const summaryEl = document.getElementById('system-health-summary');
   grid.innerHTML = '<div class="loading"><div class="spinner"></div></div>';
+  if (summaryEl) summaryEl.innerHTML = '';
   try {
     const data = await api('/api/system/health');
+    const s = data.summary || {};
+    const readyClass = data.ready ? 'ok' : 'warn';
+    const readyLabel = data.ready ? 'النظام جاهز للتشغيل' : 'يوجد نواقص تحتاج انتباه';
+    if (summaryEl) {
+      summaryEl.innerHTML = `
+        <div class="glass-panel system-summary-card ${readyClass}">
+          <div class="system-summary-main">
+            <strong>${readyLabel}</strong>
+            <span class="muted xs">آخر تحديث: ${s.updated_at ? new Date(s.updated_at).toLocaleString('ar-EG') : '—'}</span>
+          </div>
+          <div class="system-summary-stats">
+            <span class="health-stat ok">${s.ok || 0} سليم</span>
+            <span class="health-stat warn">${s.warn || 0} تحذير</span>
+            <span class="health-stat err">${s.err || 0} خطأ</span>
+            <span class="health-stat info">${s.info || 0} معلومة</span>
+          </div>
+        </div>`;
+    }
     grid.innerHTML = data.checks.map(c => `
       <div class="health-card ${c.status}">
         <h4>${c.title}</h4>
         <p>${c.detail}</p>
       </div>`).join('');
   } catch (e) { grid.innerHTML = '<p class="negative">' + e.message + '</p>'; }
+}
+
+function _monitorBadge(status) {
+  const labels = { ok: 'سليم', warn: 'تحذير', err: 'خطأ', info: 'معلومة' };
+  return `<span class="monitor-health-badge ${status}">${labels[status] || status}</span>`;
+}
+
+function _monitorRow(label, value) {
+  return `<div class="monitor-row"><span class="monitor-label">${label}</span><span class="monitor-value">${value}</span></div>`;
+}
+
+function renderMonitoringData(data) {
+  const summaryEl = document.getElementById('monitoring-summary');
+  const extGrid = document.getElementById('monitor-external-grid');
+  const s = data.sections || {};
+  const alertClass = (data.alerts || 0) > 0 ? 'warn' : 'ok';
+  if (summaryEl) {
+    summaryEl.innerHTML = `
+      <div class="glass-panel system-summary-card ${alertClass}">
+        <div class="system-summary-main">
+          <strong>${data.probed ? 'تم فحص المصادر' : 'تحديث سريع — اضغط «فحص المصادر» للتحقق الحي'}</strong>
+          <span class="muted xs">${data.updated_at ? new Date(data.updated_at).toLocaleString('ar-EG') : '—'}</span>
+        </div>
+        <div class="system-summary-stats">
+          <span class="health-stat ${alertClass}">${data.alerts || 0} تنبيه مصدر</span>
+        </div>
+      </div>`;
+  }
+  const feeds = s.external_feeds?.feeds || [];
+  if (extGrid) {
+    extGrid.innerHTML = feeds.length
+      ? feeds.map(f => {
+        const cacheHint = f.cache
+          ? `<span class="muted xs"> · ${f.cache.stale ? 'قديم' : 'مخزّن'} ${f.cache.age_sec ?? '?'}s</span>`
+          : '';
+        return `
+        <div class="health-card ${f.status || 'info'}">
+          <h4>${f.title} ${_monitorBadge(f.status || 'info')}</h4>
+          <p>${f.detail || '—'}${cacheHint}</p>
+        </div>`;
+      }).join('')
+      : '<p class="muted">لا بيانات</p>';
+  }
+
+  const ml = s.ml_quality || {};
+  const ph = ml.pipeline_health || {};
+  const bt = ml.backtests || {};
+  const latest = bt.latest;
+  document.getElementById('monitor-ml-panel').innerHTML = [
+    _monitorRow('الحالة', ml.loaded ? 'نماذج محمّلة' : 'غير محمّلة'),
+    _monitorRow('صحة الأنبوب', ph.score_pct != null ? `${ph.score_pct}% (${ph.passed || 0}/${ph.total || 0})` : '—'),
+    _monitorRow('آخر تدريب', ml.last_training ? new Date(ml.last_training).toLocaleString('ar-EG') : '—'),
+    _monitorRow('Sklearn', (ml.sklearn_models || []).join(', ') || '—'),
+    _monitorRow('Deep', (ml.deep_models || []).join(', ') || '—'),
+    _monitorRow('Backtests', `${bt.llm || 0} LLM · ${bt.ml || 0} ML`),
+    latest ? _monitorRow('آخر Backtest', `${latest.file} — win ${latest.win_rate ?? '—'}%`) : '',
+  ].join('');
+
+  const ctx = s.context || {};
+  const llm = ctx.llm || {};
+  const news = ctx.news || {};
+  const an = ctx.analysis || {};
+  const nd = news.last_direction || {};
+  document.getElementById('monitor-context-panel').innerHTML = [
+    _monitorRow('ملف GGUF', llm.file_exists ? llm.path : 'غير موجود'),
+    _monitorRow('LLM في الذاكرة', llm.loaded ? 'نعم' : 'لا'),
+    _monitorRow('حد السياق', ctx.model_context_limit || '—'),
+    _monitorRow('مجدول الأخبار', news.scheduler_active ? 'نشط' : 'متوقف'),
+    _monitorRow('اتجاه الأخبار', nd.label || nd.direction || '—'),
+    _monitorRow('آخر تحليل', an.running ? 'قيد التشغيل...' : (an.last_signal || '—')),
+    _monitorRow('بيانات خارجية في التحليل', an.has_external ? 'نعم' : 'لا'),
+    _monitorRow('MTF في التحليل', an.has_mtf ? 'نعم' : 'لا'),
+  ].join('');
+
+  const bot = s.trading_bot || {};
+  document.getElementById('monitor-bot-panel').innerHTML = [
+    _monitorRow('الحالة', bot.running ? `يعمل (${bot.mode || ''})` : 'متوقف'),
+    _monitorRow('الدورات', bot.cycles ?? 0),
+    _monitorRow('Demo', bot.dry_run ? 'نعم' : 'لا'),
+    _monitorRow('آخر إشارة', bot.last_signal || '—'),
+    bot.last_error ? _monitorRow('آخر خطأ', bot.last_error) : '',
+  ].join('');
+
+  const n = s.notifications || {};
+  document.getElementById('monitor-notify-panel').innerHTML = [
+    _monitorRow('مفعّل', n.enabled ? 'نعم' : 'لا'),
+    _monitorRow('Telegram', n.telegram_configured ? 'مضبوط' : 'ناقص Token/Chat'),
+    _monitorRow('جاهز للإرسال', n.telegram_ready ? 'نعم' : 'لا'),
+    _monitorRow('صوت', n.sound_enabled ? 'نعم' : 'لا'),
+    _monitorRow('ملاحظة', n.detail || '—'),
+  ].join('');
+
+  const ops = s.ops_log || {};
+  document.getElementById('monitor-ops-panel').innerHTML = [
+    _monitorRow('الرسائل', ops.messages ?? '—'),
+    _monitorRow('تحليلات', ops.analyses ?? '—'),
+    _monitorRow('إشارات', ops.signals ?? '—'),
+    _monitorRow('صفقات', ops.trades ?? '—'),
+    _monitorRow('حجم الملف', ops.file_kb != null ? `${ops.file_kb} KB` : '—'),
+  ].join('');
+}
+
+async function loadMonitoring(probe = false) {
+  const extGrid = document.getElementById('monitor-external-grid');
+  if (extGrid) extGrid.innerHTML = '<div class="loading"><div class="spinner"></div></div>';
+  try {
+    const data = await api('/api/monitoring/overview?probe=' + (probe ? '1' : '0'));
+    renderMonitoringData(data);
+  } catch (e) {
+    if (extGrid) extGrid.innerHTML = '<p class="negative">' + e.message + '</p>';
+  }
+}
+
+function initMonitoringControls() {
+  document.getElementById('btn-monitoring-refresh')?.addEventListener('click', () => loadMonitoring(false));
+  document.getElementById('btn-monitoring-probe')?.addEventListener('click', () => loadMonitoring(true));
+
+  document.getElementById('monitor-telegram-test')?.addEventListener('click', async () => {
+    const btn = document.getElementById('monitor-telegram-test');
+    if (btn) btn.disabled = true;
+    try {
+      const r = await api('/api/notifications/telegram/test', { method: 'POST', body: '{}' });
+      toast(r.message || 'تم إرسال رسالة الاختبار', 'ok');
+    } catch (e) {
+      toast(e.message || 'فشل اختبار Telegram', 'error');
+    } finally {
+      if (btn) btn.disabled = false;
+      loadMonitoring(false);
+    }
+  });
+
+  document.getElementById('monitor-ops-trim')?.addEventListener('click', async () => {
+    if (!confirm('أرشفة الرسائل القديمة والإبقاء على آخر 2000؟')) return;
+    const r = await api('/api/ops/trim', { method: 'POST', body: JSON.stringify({ keep: 2000 }) });
+    toast(`أُزيل ${r.removed} رسالة — متبقٍ ${r.remaining}`, 'ok');
+    loadMonitoring(false);
+  });
+  document.getElementById('monitor-ops-clear')?.addEventListener('click', async () => {
+    if (!confirm('مسح رسائل Ops Log؟')) return;
+    await api('/api/ops/clear', { method: 'POST', body: JSON.stringify({ scope: 'messages' }) });
+    toast('تم مسح الرسائل', 'info');
+    loadMonitoring(false);
+  });
+  document.getElementById('monitor-ops-clear-all')?.addEventListener('click', async () => {
+    if (!confirm('مسح كل سجل Ops (رسائل + تحليلات + إشارات + صفقات)؟')) return;
+    await api('/api/ops/clear', { method: 'POST', body: JSON.stringify({ scope: 'all' }) });
+    toast('تم مسح السجل بالكامل', 'info');
+    loadMonitoring(false);
+  });
+  document.getElementById('monitor-ops-export')?.addEventListener('click', async () => {
+    const data = await api('/api/ops/export');
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'ops-log-' + new Date().toISOString().slice(0, 19).replace(/:/g, '-') + '.json';
+    a.click();
+  });
 }
 
 async function loadProject() {
@@ -3066,6 +4630,16 @@ async function loadLogs(type) {
   } catch (e) { el.textContent = e.message; }
 }
 
+async function onMt5Connected() {
+  applyDefaultChartTimeframe();
+  await loadMarket(true);
+  try {
+    await refreshVisionFromMt5({ silent: true });
+  } catch (e) {
+    console.warn('Chart Vision on MT5 connect:', e);
+  }
+}
+
 // ─── Connect MT5 ────────────────────────────────────────
 async function connectMT5() {
   const btn = document.getElementById('btn-connect');
@@ -3074,7 +4648,6 @@ async function connectMT5() {
     const res = await api('/api/connect', { method:'POST' });
     toast(res.message, 'ok');
     await loadStatus(true);
-    await loadMarket();
     startLiveFeeds();
   } catch (e) { toast('فشل: ' + e.message, 'err'); }
   finally { btn.disabled = false; btn.textContent = 'اتصال MT5'; }
@@ -3185,10 +4758,9 @@ async function saveMt5Settings() {
     if (!r.ok) throw new Error(r.data.message);
     showMt5Status(r.data.message, 'ok');
     toast(r.data.message, 'ok');
-    overviewChartTf = data.timeframe;
-    setChartTfActive(overviewChartTf);
     await loadConfig();
     await loadStatus();
+    await onMt5Connected();
     setTimeout(closeMt5Drawer, 800);
   } catch (e) { showMt5Status(e.message, 'err'); toast(e.message, 'err'); }
   finally { btn.disabled = false; }
@@ -3206,7 +4778,8 @@ async function testMt5Connection() {
       ? ` | الرمز ${r.data.symbol} متاح`
       : ` | ${r.data.symbol_message || ''}`;
     showMt5Status(`${r.data.message} — ${acc.login} | $${fmt(acc.balance)}${symInfo}`, r.data.symbol_valid === false ? 'err' : 'ok');
-    await loadStatus(); await loadMarket();
+    await loadStatus();
+    await onMt5Connected();
   } catch (e) { showMt5Status(e.message, 'err'); }
   finally { btn.disabled = false; }
 }
@@ -3499,6 +5072,7 @@ function setNewsPanelVisible(visible, persist = true) {
   const shell = document.getElementById('app-shell');
   if (!shell) return;
   shell.classList.toggle('news-panel-collapsed', !visible);
+  document.body.classList.toggle('news-panel-collapsed', !visible);
   updateNewsToggleButton(visible);
   if (persist) {
     try { localStorage.setItem(NEWS_PANEL_STORAGE_KEY, visible ? '1' : '0'); } catch (_) { /* ignore */ }
@@ -3711,6 +5285,1535 @@ async function toggleNewsScheduler() {
   } catch (e) { toast(e.message, 'err'); }
 }
 
+// ─── ML Engine Dashboard ─────────────────────────────────
+const ML_PIPELINE_STEPS = [
+  { n: 1, kind: 'what', q: 'ماذا يقرأ؟', short: 'المدخلات' },
+  { n: 2, kind: 'how', q: 'كيف يقرأ؟', short: 'المعالجة' },
+  { n: 3, kind: 'what', q: 'ماذا يتعلم؟', short: 'الهدف' },
+  { n: 4, kind: 'how', q: 'كيف يتعلم؟', short: 'التدريب' },
+  { n: 5, kind: 'what', q: 'ماذا يفهم؟', short: 'الفهم' },
+  { n: 6, kind: 'how', q: 'كيف يفهم؟', short: 'التفسير' },
+  { n: 7, kind: 'what', q: 'ماذا يستنتج؟', short: 'الاستنتاج' },
+  { n: 8, kind: 'how', q: 'كيف يستنتج؟', short: 'القرار' },
+];
+
+function _mlPlotlyLayout(title) {
+  return {
+    title: { text: title || '', font: { size: 12, color: '#94a3b8' } },
+    paper_bgcolor: 'rgba(0,0,0,0)', plot_bgcolor: 'rgba(0,0,0,0)',
+    font: { family: 'inherit', color: '#94a3b8', size: 11 },
+    margin: { t: 36, r: 12, b: 40, l: 44 },
+    xaxis: { gridcolor: 'rgba(255,255,255,.06)', tickangle: -25 },
+    yaxis: { gridcolor: 'rgba(255,255,255,.06)', tickformat: '.0%' },
+    showlegend: false,
+  };
+}
+
+function renderMLFlowTrack(highlightStep) {
+  const el = document.getElementById('ml-flow-track');
+  if (!el) return;
+  const hi = highlightStep || 5;
+  el.innerHTML = ML_PIPELINE_STEPS.map(s =>
+    `<div class="ml-flow-node ${s.kind}${s.n === hi ? ' current' : ''}" title="${s.q}">
+      <span class="ml-flow-num">${s.n}</span>${s.short}</div>`).join('');
+}
+
+function renderMLCharts(pred, trainDetails) {
+  const accEl = document.getElementById('ml-chart-accuracy');
+  const voteEl = document.getElementById('ml-chart-votes');
+  if (!window.Plotly) return;
+
+  const models = trainDetails?.models || [];
+  if (accEl) {
+    const withAcc = models.filter(m => !m.error && (m.test_accuracy != null || m.val_accuracy != null || m.train_accuracy != null));
+    if (!withAcc.length) {
+      accEl.innerHTML = '<p class="muted xs">يظهر بعد التدريب</p>';
+    } else {
+      accEl.innerHTML = '';
+      Plotly.newPlot(accEl, [{
+        type: 'bar',
+        x: withAcc.map(m => m.name),
+        y: withAcc.map(m => m.test_accuracy ?? m.val_accuracy ?? m.train_accuracy ?? 0),
+        marker: {
+          color: withAcc.map(m => {
+            const a = m.test_accuracy ?? m.val_accuracy ?? m.train_accuracy ?? 0;
+            return a >= 0.55 ? '#22c55e' : a >= 0.45 ? '#eab308' : '#ef4444';
+          }),
+        },
+        text: withAcc.map(m => {
+          const a = m.test_accuracy ?? m.val_accuracy ?? m.train_accuracy;
+          const tag = m.test_accuracy != null ? 'OOS' : m.val_accuracy != null ? 'val' : 'train';
+          return `${_pct(a)} (${tag})`;
+        }),
+        textposition: 'outside',
+      }], _mlPlotlyLayout(''), { responsive: true, displayModeBar: false });
+    }
+  }
+
+  if (voteEl) {
+    const votes = pred?.votes || [];
+    if (!votes.length) {
+      voteEl.innerHTML = '<p class="muted xs">يظهر بعد التنبؤ</p>';
+    } else {
+      voteEl.innerHTML = '';
+      const colors = { BUY: '#22c55e', SELL: '#ef4444', HOLD: '#94a3b8' };
+      Plotly.newPlot(voteEl, [{
+        type: 'pie',
+        labels: votes.map(v => v.model),
+        values: votes.map(v => v.confidence || 0.01),
+        text: votes.map(v => `${v.signal} ${Math.round((v.confidence || 0) * 100)}%`),
+        textinfo: 'text',
+        marker: { colors: votes.map(v => colors[v.signal] || '#64748b') },
+        hole: 0.42,
+      }], {
+        ..._mlPlotlyLayout(''),
+        margin: { t: 24, r: 8, b: 8, l: 8 },
+      }, { responsive: true, displayModeBar: false });
+    }
+  }
+}
+
+function renderTrainingChart(trainDetails) {
+  const el = document.getElementById('xai-training-chart');
+  if (!el || !window.Plotly) return;
+  const folds = trainDetails?.walk_forward?.fold_scores || [];
+  if (!folds.length) { el.innerHTML = ''; return; }
+  el.innerHTML = '';
+  Plotly.newPlot(el, [{
+    type: 'scatter',
+    mode: 'lines+markers',
+    x: folds.map((_, i) => `طية ${i + 1}`),
+    y: folds,
+    line: { color: '#a78bfa', width: 2 },
+    marker: { size: 8, color: '#c4b5fd' },
+    fill: 'tozeroy',
+    fillcolor: 'rgba(167,139,250,.12)',
+  }], {
+    ..._mlPlotlyLayout('دقة Walk-Forward عبر الطيات'),
+    yaxis: { ..._mlPlotlyLayout('').yaxis, range: [0, Math.min(1, Math.max(...folds) * 1.15 + 0.05)] },
+  }, { responsive: true, displayModeBar: false });
+}
+
+function _mlTags(items) {
+  if (!items?.length) return '';
+  return `<div class="ml-pipeline-tags">${items.map(t => `<span class="ml-pipeline-tag">${t}</span>`).join('')}</div>`;
+}
+
+function _mlMiniBars(values) {
+  if (!values?.length) return '';
+  const max = Math.max(...values, 0.01);
+  return `<div class="ml-pipeline-chart">${values.map(v =>
+    `<div class="ml-pipeline-bar" style="height:${Math.max(8, (v / max) * 100)}%"></div>`).join('')}</div>`;
+}
+
+function renderMLEnginePipeline(status, analyzeSt, trainDetails) {
+  const el = document.getElementById('ml-pipeline');
+  if (!el) return;
+
+  const cfg = configRaw?.ml_engine || {};
+  const symbol = configRaw?.trading?.symbol || 'XAUUSD';
+  const tf = configRaw?.trading?.timeframe || 'H1';
+  const sklearn = status?.sklearn_models || cfg.sklearn_models || [];
+  const deep = status?.deep_models || cfg.deep_models || [];
+  const allModels = [...(status?.sklearn_models || []), ...(status?.deep_models || [])];
+  const featureCount = status?.features_count || trainDetails?.features_count || '—';
+  const pred = analyzeSt?.ml_signal;
+  const votes = pred?.votes || [];
+  const voteHeights = votes.map(v => v.confidence || 0);
+  const modelAccs = (trainDetails?.models || []).map(m => m.test_accuracy ?? m.train_accuracy ?? 0).filter(Boolean);
+  const algoTags = [...sklearn, ...deep].slice(0, 8);
+
+  const steps = [
+    {
+      n: 1, kind: 'what', q: 'ماذا يقرأ؟',
+      body: `بيانات OHLCV من MT5 (${symbol} ${tf})، الحجم، السبريد، المؤشرات الفنية (RSI، MACD، ATR، SMA)، وبيانات خارجية اختيارية (DXY، سبريد العقود).`,
+      tags: ['MT5 OHLCV', 'مؤشرات فنية', 'DXY', 'GC Spread', `${featureCount} ميزة`],
+      info: 'مصادر البيانات: منصة التداول + مؤشرات محسوبة + بيانات ماكرو اختيارية.',
+    },
+    {
+      n: 2, kind: 'how', q: 'كيف يقرأ؟',
+      body: 'جلب الشموع التاريخية → حساب المؤشرات → إزالة القيم الفارغة (SMA_200) → بناء متجه ميزات لكل شمعة مغلقة عبر FeatureEngineer.',
+      tags: ['prepare_live_market_frame', '280+ شمعة', 'StandardScaler'],
+      info: 'تسلسل: fetch → indicators → dropna → build_live_feature_vector.',
+    },
+    {
+      n: 3, kind: 'what', q: 'ماذا يتعلم؟',
+      body: `علاقة بين حالة السوق (${featureCount} ميزة) ونتيجة Triple-Barrier (SL/TP/timeout) خلال ${cfg.future_bars || 10} شموع — متسقة مع backtest.`,
+      tags: [`Label: ${trainDetails?.labeling_mode || cfg.labeling_mode || 'triple_barrier'}`, 'أنماط شموع', 'جلسات', 'Spread'],
+      chart: modelAccs.length ? _mlMiniBars(modelAccs) : '',
+      info: 'الهدف: تصنيف اتجاه السعر المستقبلي من الحالة الحالية.',
+    },
+    {
+      n: 4, kind: 'how', q: 'كيف يتعلم؟',
+      body: `تدريب offline على ${trainDetails?.samples ?? '—'} عيّنة · Scaler بدون تسريب للتقييم · Purged Walk-Forward · early stopping للنماذج العميقة.`,
+      tags: algoTags.length ? algoTags : ['RandomForest', 'GradientBoosting', 'LSTM', 'CNN'],
+      info: 'خوارزميات متعددة + Walk-Forward + إعادة تدريب دورية.',
+    },
+    {
+      n: 5, kind: 'what', q: 'ماذا يفهم؟',
+      body: pred?.enabled
+        ? `تصويت ${pred.models_count || votes.length || 0} نموذج → إشارة ${pred.signal || 'HOLD'} بثقة ${Math.round((pred.confidence || 0) * 100)}%`
+        : 'مخرجات وسيطة: احتمالات كل نموذج، درجة شذوذ، وانحياز السوق من الميزات الحالية.',
+      tags: allModels.length ? allModels.slice(0, 6) : ['لا نماذج محمّلة'],
+      chart: voteHeights.length ? _mlMiniBars(voteHeights) : '',
+      info: 'فهم وسيط: احتمالات + شذوذ + انحياز السوق.',
+    },
+    {
+      n: 6, kind: 'how', q: 'كيف يفهم؟',
+      body: `تطبيع الميزات (Scaler) → تنبؤ كل نموذج → دمج الأصوات (${pred?.method || cfg.ensemble_mode || 'weighted'}) → تسلسل LSTM/CNN/Transformer عند التوفر.`,
+      tags: ['Ensemble', 'feature importance', 'AnomalyDetector'],
+      info: 'تطبيع → تنبؤ فردي → دمج ensemble → كشف شذوذ.',
+    },
+    {
+      n: 7, kind: 'what', q: 'ماذا يستنتج؟',
+      body: pred?.enabled
+        ? `توصية ML: ${pred.signal} — تُدمج في قرار التداول عبر signal_fusion مع LLM وATIE.`
+        : 'بانتظار نماذج مدربة أو تشغيل «تنبؤ فوري».',
+      tags: analyzeSt?.signal?.ml_decision ? [`دمج: ${analyzeSt.signal.ml_decision}`] : ['تنبؤ مستقل'],
+      info: 'مخرج نهائي: إشارة ML + درجة ثقة.',
+    },
+    {
+      n: 8, kind: 'how', q: 'كيف يستنتج؟',
+      body: `أغلبية مرجّحة أو تصويت مرجّح → عتبة ثقة ${Math.round((cfg.min_confidence || 0.55) * 100)}% → تأكيد/تعارض مع القرار الرئيسي (ml_confirms).`,
+      tags: ['signal_fusion', 'RL agent', 'Risk gates'],
+      info: 'تصويت مرجّح → عتبة ثقة → دمج مع LLM/ATIE.',
+    },
+  ];
+
+  const activeStep = pred?.enabled ? 7 : (allModels.length ? 5 : 1);
+  renderMLFlowTrack(activeStep);
+
+  el.innerHTML = steps.map(s => `
+    <div class="ml-pipeline-step ${s.kind}">
+      <div class="ml-pipeline-step-head">
+        <span class="ml-pipeline-num">${s.n}</span>
+        <span class="ml-pipeline-q">${s.q}</span>
+        <span class="ml-pipeline-kind">${s.kind === 'what' ? 'ماذا' : 'كيف'}</span>
+      </div>
+      <p class="ml-pipeline-body">${s.body}</p>
+      <div class="ml-pipeline-info-box"><strong>ملخص تقني</strong>${s.info || ''}</div>
+      ${_mlTags(s.tags)}
+      ${s.chart || ''}
+    </div>`).join('');
+}
+
+function renderMLSignalBox(sig) {
+  const box = document.getElementById('ml-signal-box');
+  const confEl = document.getElementById('ml-signal-conf');
+  if (!box) return;
+  if (!sig?.enabled) {
+    box.className = 'signal-box hold';
+    box.querySelector('.signal-label').textContent = 'HOLD';
+    const fill = box.querySelector('.confidence-fill');
+    if (fill) fill.style.width = '0%';
+    if (confEl) confEl.textContent = sig?.error || 'لا نماذج مدربة';
+    return;
+  }
+  const s = sig.signal || 'HOLD';
+  box.className = 'signal-box ' + s.toLowerCase();
+  box.querySelector('.signal-label').textContent = s;
+  const c = Math.min(100, (sig.confidence || 0) * 100);
+  const fill = box.querySelector('.confidence-fill');
+  if (fill) fill.style.width = c + '%';
+  const voteHint = (sig.votes || []).filter(v => v.signal && v.signal !== 'HOLD').length;
+  if (confEl) {
+    confEl.textContent = `الثقة: ${c.toFixed(0)}% · ${sig.models_count || 0} نموذج` +
+      (voteHint ? ` · ${voteHint} اتجاهي` : '');
+  }
+}
+
+function renderMLVotes(votes) {
+  const el = document.getElementById('ml-votes-list');
+  if (!el) return;
+  if (!votes?.length) {
+    el.innerHTML = '<p class="muted xs">لا أصوات — درّب النماذج أولاً</p>';
+    return;
+  }
+  el.innerHTML = votes.map(v => `
+    <div class="ml-vote-row">
+      <span>${v.model}</span>
+      <span class="vote-sig ${(v.signal || 'hold').toLowerCase()}">${v.signal}</span>
+      <span>${Math.round((v.confidence || 0) * 100)}%</span>
+    </div>`).join('');
+}
+
+function renderAnomalyPanel(report) {
+  const sevEl = document.getElementById('ml-anomaly-severity');
+  const listEl = document.getElementById('ml-anomaly-list');
+  if (!listEl) return;
+  if (!report?.enabled) {
+    if (sevEl) { sevEl.textContent = '—'; sevEl.className = 'anomaly-badge none'; }
+    listEl.innerHTML = '<p class="muted">لا بيانات</p>';
+    return;
+  }
+  const sev = report.severity || 'none';
+  const labels = { none: 'طبيعي', info: 'ملاحظة', warning: 'تحذير', critical: 'حرج' };
+  if (sevEl) {
+    sevEl.textContent = labels[sev] || sev;
+    sevEl.className = 'anomaly-badge ' + sev;
+  }
+  const items = report.anomalies || [];
+  if (!items.length) {
+    listEl.innerHTML = '<p class="muted positive">لا شذوذ مكتشف</p>';
+    return;
+  }
+  listEl.innerHTML = items.map(a => `
+    <div class="anomaly-item ${a.severity || 'info'}">
+      <strong>${a.type || 'anomaly'}</strong>
+      <div>${a.message || ''}</div>
+    </div>`).join('');
+  if (report.should_pause) {
+    listEl.innerHTML += '<p class="negative xs" style="margin-top:.5rem">إيقاف التداول — شذوذ حرج</p>';
+  }
+}
+
+function renderMLTrainingResults(summary) {
+  const el = document.getElementById('ml-training-results');
+  if (!el) return;
+  const models = summary || {};
+  const keys = Object.keys(models);
+  if (!keys.length) {
+    el.innerHTML = '<p class="muted">لم يُدرَّب بعد</p>';
+    return;
+  }
+  el.innerHTML = keys.map(name => {
+    const m = models[name];
+    if (m.error) return `<div class="ml-model-row"><span>${name}</span><span class="ml-model-acc err">فشل</span></div>`;
+    const acc = m.test_accuracy ?? m.val_accuracy ?? m.best_val_accuracy ?? m.train_accuracy;
+    let label = 'OOS';
+    if (m.val_accuracy != null) label = 'val';
+    else if (m.test_accuracy == null && m.train_accuracy != null) label = 'train';
+    const pct = acc != null ? (acc * 100).toFixed(1) + '%' : '—';
+    const cls = acc >= 0.55 ? 'ml-model-acc' : acc >= 0.45 ? 'ml-model-acc warn' : 'ml-model-acc err';
+    return `<div class="ml-model-row"><span>${name}</span><span class="${cls}">${pct} <span class="muted xs">(${label})</span></span></div>`;
+  }).join('') + `<p class="muted xs" style="margin-top:.5rem">للملخص المبسّط راجع
+    <button type="button" class="btn-link-inline" onclick="switchToTab('transparency')">الشفافية والشرح</button></p>`;
+}
+
+function renderMLHealthPanel(status, trainDetails) {
+  const health = status?.pipeline_health || trainDetails?.pipeline_health;
+  const scoreEl = document.getElementById('ml-health-score');
+  const metaEl = document.getElementById('ml-health-meta');
+  const checksEl = document.getElementById('ml-health-checks');
+  const wfEl = document.getElementById('ml-wf-chart');
+  const statHealth = document.getElementById('ml-stat-health');
+
+  if (statHealth) {
+    statHealth.textContent = health ? `${health.score_pct}%` : '—';
+    statHealth.className = 'stat-value' + (health?.score_pct >= 70 ? ' positive' : health?.score_pct >= 40 ? '' : ' negative');
+  }
+
+  if (!health) {
+    if (scoreEl) scoreEl.innerHTML = '<span class="muted">—</span>';
+    if (metaEl) metaEl.textContent = 'شغّل التدريب لعرض فحوصات الجودة';
+    if (checksEl) checksEl.innerHTML = '<p class="muted xs">لا بيانات صحة مسار بعد</p>';
+    return;
+  }
+
+  if (scoreEl) {
+    scoreEl.innerHTML = `<span class="ml-health-pct ${health.score_pct >= 70 ? 'ok' : health.score_pct >= 40 ? 'warn' : 'bad'}">${health.score_pct}%</span>
+      <span class="muted xs"> (${health.passed}/${health.total} فحص)</span>`;
+  }
+
+  const wf = trainDetails?.walk_forward || status?.walk_forward;
+  const labels = trainDetails?.label_distribution || status?.label_distribution;
+  const labelMode = trainDetails?.labeling_mode || status?.labeling_mode || '—';
+  const sched = status?.scheduler?.schedule || '—';
+
+  if (metaEl) {
+    metaEl.innerHTML = [
+      `Pipeline ${health.pipeline_version || status?.pipeline_version || '—'}`,
+      `Labels: <strong>${labelMode}</strong>`,
+      labels ? `BUY ${labels.BUY || 0} · SELL ${labels.SELL || 0} · HOLD ${labels.HOLD || 0}` : '',
+      wf ? `WF: ${(wf.mean_accuracy * 100).toFixed(1)}% ± ${(wf.std_accuracy * 100).toFixed(1)}%` : '',
+      `جدولة: ${sched}`,
+    ].filter(Boolean).join(' · ');
+  }
+
+  if (checksEl) {
+    const impactCls = { critical: 'critical', high: 'high', medium: 'medium', low: 'low' };
+    checksEl.innerHTML = (health.checks || []).map(c => `
+      <div class="ml-health-check ${c.ok ? 'pass' : 'fail'} impact-${impactCls[c.impact] || 'medium'}">
+        <span class="ml-health-icon">${c.ok ? '✓' : '✗'}</span>
+        <span class="ml-health-name">${c.name}</span>
+        <span class="ml-health-impact muted xs">${c.category || c.impact}</span>
+      </div>`).join('');
+  }
+
+  const catEl = document.getElementById('ml-health-categories');
+  if (catEl && health.by_category) {
+    const labels = { critical: 'Critical/High', medium: 'Medium', polish: 'Polish' };
+    catEl.innerHTML = Object.entries(health.by_category).map(([k, v]) => {
+      const pct = v.total ? Math.round(v.passed / v.total * 100) : 0;
+      return `<span class="ml-cat-badge ${pct >= 70 ? 'ok' : 'warn'}">${labels[k] || k}: ${v.passed}/${v.total}</span>`;
+    }).join('');
+  }
+
+  if (wfEl && window.Plotly) {
+    const folds = wf?.fold_scores || [];
+    if (!folds.length) {
+      wfEl.innerHTML = '<p class="muted xs" style="padding:.5rem">Walk-Forward يظهر بعد التدريب</p>';
+    } else {
+      wfEl.innerHTML = '';
+      Plotly.newPlot(wfEl, [{
+        type: 'scatter',
+        mode: 'lines+markers',
+        x: folds.map((_, i) => `طية ${i + 1}`),
+        y: folds,
+        line: { color: '#22c55e', width: 2 },
+        marker: { size: 8 },
+        fill: 'tozeroy',
+        fillcolor: 'rgba(34,197,94,.1)',
+      }], {
+        ..._mlPlotlyLayout('Purged Walk-Forward Accuracy'),
+        height: 200,
+        margin: { t: 36, r: 12, b: 40, l: 44 },
+      }, { responsive: true, displayModeBar: false });
+    }
+  }
+}
+
+function renderMLCriticalPanel(status) {
+  const gateEl = document.getElementById('ml-deploy-gate');
+  const ccEl = document.getElementById('ml-champion-box');
+  const mcEl = document.getElementById('ml-monte-carlo');
+  const pkEl = document.getElementById('ml-purged-kfold');
+  const deployEl = document.getElementById('ml-deploy-status');
+  const metaEl = document.getElementById('ml-meta-model-box');
+  const gate = status?.deploy_gate;
+  const cc = status?.champion_challenger;
+  const mc = status?.monte_carlo;
+  const pk = status?.purged_kfold;
+  const deploy = status?.deploy_status;
+  const meta = status?.meta_model;
+  const costs = status?.transaction_costs;
+
+  if (deployEl) {
+    if (!deploy) deployEl.innerHTML = '<p class="muted xs">Staging → Production</p>';
+    else deployEl.innerHTML = _kv('النشر', deploy.promoted ? '✅ Production' : '⛔ Blocked') +
+      _kv('السبب', deploy.reason || '—') +
+      (costs ? _kv('Spread', costs.spread_pips + ' pips') + _kv('Slippage', (costs.slippage_pct * 100).toFixed(3) + '%') : '');
+  }
+  if (metaEl) {
+    if (!meta?.enabled && !status?.separate_meta_model) metaEl.innerHTML = '<p class="muted xs">Meta-model منفصل</p>';
+    else if (meta?.error) metaEl.innerHTML = `<p class="negative xs">${meta.error}</p>`;
+    else metaEl.innerHTML = _kv('عينات', meta?.samples ?? '—') +
+      _kv('AUC', meta?.auc ?? '—') +
+      _kv('Min Prob', meta?.min_probability ?? '—') +
+      _kv('Profitable%', meta?.profitable_rate != null ? (meta.profitable_rate * 100).toFixed(1) + '%' : '—');
+  }
+
+  if (gateEl) {
+    if (!gate) gateEl.innerHTML = '<p class="muted xs">يظهر بعد التدريب + backtest</p>';
+    else {
+      const ok = gate.passed;
+      gateEl.innerHTML = `<p class="${ok ? 'positive' : 'negative'} xs"><strong>${gate.message || (ok ? 'Pass' : 'Fail')}</strong></p>` +
+        Object.entries(gate.checks || {}).map(([k, v]) => _kv(k, v ? '✓' : '✗')).join('') +
+        (gate.metrics ? _kv('Sharpe', gate.metrics.sharpe_ratio) + _kv('PF', gate.metrics.profit_factor) + _kv('Win%', gate.metrics.win_rate + '%') : '');
+    }
+  }
+  if (ccEl) {
+    if (!cc) ccEl.innerHTML = '<p class="muted xs">Champion/Challenger — بعد التدريب</p>';
+    else ccEl.innerHTML = _kv('النتيجة', cc.promoted ? '✅ Promoted' : '⏸ Retained') +
+      _kv('السبب', cc.reason || '—') +
+      _kv('Champion Sharpe', cc.champion_sharpe ?? '—') +
+      _kv('Challenger Sharpe', cc.challenger_sharpe ?? '—');
+  }
+  if (mcEl) {
+    if (!mc?.enabled) mcEl.innerHTML = '<p class="muted xs">Monte Carlo — بعد backtest</p>';
+    else mcEl.innerHTML = _kv('Prob Profit', mc.prob_profit_pct + '%') +
+      _kv('Return mean', mc.return_mean_pct + '%') +
+      _kv('Return P5', mc.return_p5_pct + '%') +
+      _kv('Max DD P95', mc.max_dd_p95_pct + '%') +
+      _kv('Simulations', mc.simulations);
+  }
+  if (pkEl) {
+    if (!pk) pkEl.innerHTML = '<p class="muted xs">Purged K-Fold — بعد التدريب</p>';
+    else pkEl.innerHTML = _kv('Mean Acc', (pk.mean_accuracy * 100).toFixed(1) + '%') +
+      _kv('Std', (pk.std_accuracy * 100).toFixed(1) + '%') +
+      _kv('Embargo', pk.embargo + ' bars') +
+      _kv('Folds', (pk.fold_scores || []).map(f => (f * 100).toFixed(0) + '%').join(' · '));
+  }
+}
+
+function renderMLMediumPanel(status) {
+  const grid = document.getElementById('ml-pro-features-grid');
+  const tmEl = document.getElementById('ml-trading-metrics');
+  const feats = status?.features || [];
+  const proMap = [
+    ['MTF_H4_Trend', 'MTF H4'], ['MTF_D1_Trend', 'MTF D1'], ['Regime_Cluster', 'Regime'],
+    ['FVG_Bull', 'FVG'], ['OB_Bull_Prox', 'Order Block'], ['SMC_Liq_Sweep', 'Liq Sweep'],
+    ['SMC_BOS_Bull', 'BOS'], ['SMC_CHoCH', 'CHoCH'],
+    ['VP_POC_Dist', 'Vol POC'], ['VP_HVN_Dist', 'Vol HVN'],
+    ['Calendar_Minutes', 'Calendar'], ['Stat_ZScore', 'Statistics'], ['GC_Spread_Change', 'GC Series'],
+  ];
+  if (grid) {
+    grid.innerHTML = proMap.map(([col, lbl]) =>
+      `<div class="ml-pro-chip ${feats.includes(col) ? 'on' : 'off'}">${lbl} ${feats.includes(col) ? '✓' : '—'}</div>`
+    ).join('') + (status?.separate_meta_model ? '<div class="ml-pro-chip on">Meta-Model ✓</div>' :
+      (status?.use_meta_labels ? '<div class="ml-pro-chip on">Meta-Labels ✓</div>' : ''));
+  }
+  const tm = status?.trading_metrics;
+  if (tmEl) {
+    if (!tm) tmEl.innerHTML = '<p class="muted xs">Trading metrics من backtest</p>';
+    else tmEl.innerHTML = _kv('صفقات', tm.total_trades) + _kv('Win%', tm.win_rate + '%') +
+      _kv('Sharpe', tm.sharpe_ratio) + _kv('Expectancy', '$' + tm.expectancy) +
+      _kv('Net', '$' + tm.net_profit);
+  }
+}
+
+function renderMLShapChart(explain) {
+  const el = document.getElementById('ml-shap-chart');
+  if (!el || !window.Plotly) return;
+  const top = explain?.top_features || [];
+  if (!top.length) { el.innerHTML = '<p class="muted xs">SHAP — بعد تدريب RandomForest</p>'; return; }
+  el.innerHTML = '';
+  Plotly.newPlot(el, [{
+    type: 'bar', orientation: 'h',
+    y: top.map(t => t.name).reverse(),
+    x: top.map(t => t.importance).reverse(),
+    marker: { color: '#8b5cf6' },
+  }], { ..._mlPlotlyLayout('Top Feature Importance'), height: 260, margin: { l: 120 } },
+  { responsive: true, displayModeBar: false });
+}
+
+function renderMLDrift(drift) {
+  const stEl = document.getElementById('ml-drift-status');
+  const listEl = document.getElementById('ml-drift-list');
+  if (!stEl) return;
+  if (!drift || drift.error) {
+    stEl.innerHTML = `<p class="muted xs">${drift?.error || drift?.message || 'Baseline غير متوفر'}</p>`;
+    if (listEl) listEl.innerHTML = '';
+    return;
+  }
+  stEl.innerHTML = drift.drift_detected
+    ? `<p class="negative xs"><strong>⚠ Drift detected</strong> — ${drift.count} ميزة${drift.should_retrain ? ' · يُنصح بإعادة التدريب' : ''}</p>`
+    : '<p class="positive xs">✓ لا drift — الميزات ضمن النطاق</p>';
+  if (listEl) {
+    listEl.innerHTML = (drift.features || []).map(f => `
+      <div class="ml-health-check ${f.severity === 'critical' ? 'fail' : 'pass'}">
+        <span class="ml-health-name">${f.feature}</span>
+        <span class="muted xs">z=${f.z_score}${f.psi != null ? ' · psi=' + f.psi : ''}</span>
+      </div>`).join('') || '<p class="muted xs">—</p>';
+  }
+}
+
+function renderMLExperiments(status) {
+  const el = document.getElementById('ml-experiments-list');
+  if (!el) return;
+  const exps = status?.experiments || [];
+  if (!exps.length) {
+    el.innerHTML = '<p class="muted xs">لا تجارب مسجّلة — شغّل التدريب</p>';
+    return;
+  }
+  el.innerHTML = exps.map(e => {
+    const t = e.logged_at || e.trained_at || '—';
+    const typ = e.type || 'train';
+    const deploy = e.deploy?.promoted ?? e.deploy_status?.promoted;
+    return `<div class="ml-health-check ${deploy ? 'pass' : 'fail'}">
+      <span class="ml-health-name">${typ}</span>
+      <span class="muted xs">${new Date(t).toLocaleString('ar')} · ${deploy ? '✅ deployed' : '⏸ staging'}</span>
+    </div>`;
+  }).join('');
+}
+
+function renderMLFusionInfo(st) {
+  const el = document.getElementById('ml-fusion-info');
+  if (!el) return;
+  const sig = st?.signal;
+  if (!sig) {
+    el.innerHTML = '<p class="muted">شغّل تحليل السوق لعرض دمج ML</p>';
+    return;
+  }
+  let h = '';
+  if (sig.ml_decision) h += _kv('قرار ML', sig.ml_decision);
+  if (sig.rl_decision) h += _kv('قرار RL', sig.rl_decision);
+  if (sig.ml_confirms === true) h += _kv('تأكيد ML', 'متوافق');
+  if (sig.ml_confirms === false) h += _kv('تعارض ML', 'يخفّض الثقة');
+  el.innerHTML = h || '<p class="muted">لم يُدمج ML في آخر قرار</p>';
+}
+
+function renderAnalysisMLInline(st) {
+  const el = document.getElementById('analysis-ml-inline');
+  if (!el) return;
+  const merged = withCachedOverviewInsights(st);
+  const ml = merged?.ml_signal;
+  const rl = merged?.rl_signal;
+  const an = merged?.anomaly_report;
+  const ext = merged?.external_data;
+  if (!ml && !rl && !an && !ext) {
+    el.innerHTML = '<p class="muted xs">يظهر بعد التحليل</p>';
+    return;
+  }
+  let h = '';
+  if (ml?.enabled) h += `<div class="ml-inline-chip"><div class="chip-title">ML</div><strong>${ml.signal}</strong> ${Math.round((ml.confidence||0)*100)}%</div>`;
+  if (rl?.enabled) h += `<div class="ml-inline-chip"><div class="chip-title">RL</div><strong>${rl.signal}</strong></div>`;
+  if (an?.enabled) h += `<div class="ml-inline-chip"><div class="chip-title">شذوذ</div><strong>${an.severity}</strong></div>`;
+  if (ext?.dxy) h += `<div class="ml-inline-chip"><div class="chip-title">DXY</div>${ext.dxy}</div>`;
+  el.innerHTML = h;
+}
+
+let visionRefreshInFlight = false;
+let visionBootstrapDone = false;
+
+async function refreshVisionFromMt5({ silent = false, force = false } = {}) {
+  if (visionRefreshInFlight) return null;
+  visionRefreshInFlight = true;
+  try {
+    const result = await api('/api/vision/refresh', { method: 'POST' });
+    visionBootstrapDone = true;
+    if (!silent) toast('تم تحديث الرؤية الحاسوبية من MT5', 'ok');
+    const status = await api('/api/vision/status');
+    const analyzeSt = await api('/api/analyze/status').catch(() => ({}));
+    renderVisionPanel(status, analyzeSt, result);
+    renderOverviewVisionMetric({ vision_signal: result });
+    return result;
+  } catch (e) {
+    if (!silent) toast('الرؤية الحاسوبية: ' + e.message, 'err');
+    if (!force) return null;
+    throw e;
+  } finally {
+    visionRefreshInFlight = false;
+  }
+}
+window.refreshVisionFromMt5 = refreshVisionFromMt5;
+
+let visionAutoRefreshTimer = null;
+function initVisionAutoRefresh() {
+  if (visionAutoRefreshTimer) clearInterval(visionAutoRefreshTimer);
+  visionAutoRefreshTimer = setInterval(async () => {
+    try {
+      const s = await api('/api/status');
+      if (!s.mt5_connected) return;
+
+      const status = await api('/api/vision/status');
+      if (!status.enabled) return;
+
+      const tf = status.timeframe || status.config?.timeframe || 'M5';
+      const defaultSec = tf === 'M5' ? 60 : Number(status.config?.refresh_interval_sec || 60);
+      const sec = Number(status.refresh_interval_sec || defaultSec);
+      const last = status.last_analysis_vision?.analyzed_at || status.last_result?.analyzed_at;
+      if (last) {
+        const age = (Date.now() - new Date(last).getTime()) / 1000;
+        if (age < sec - 2) return;
+      }
+      if (visionRefreshInFlight) return;
+      await refreshVisionFromMt5({ silent: true });
+    } catch (_) { /* ignore background refresh errors */ }
+  }, 15000);
+}
+
+async function saveVisionTimeframe() {
+  const sel = document.getElementById('vision-timeframe');
+  if (!sel) return;
+  try {
+    const r = await api('/api/vision/settings', {
+      method: 'POST',
+      body: JSON.stringify({ timeframe: sel.value }),
+    });
+    toast('تم حفظ إطار الرؤية: ' + r.timeframe, 'ok');
+    await refreshVisionFromMt5({ silent: true });
+  } catch (e) {
+    toast(e.message, 'err');
+  }
+}
+
+async function loadChartVision(tryBootstrap = true) {
+  try {
+    const [status, analyzeSt] = await Promise.all([
+      api('/api/vision/status'),
+      api('/api/analyze/status').catch(() => ({})),
+    ]);
+    const sel = document.getElementById('vision-timeframe');
+    const tf = status.timeframe || status.config?.timeframe;
+    if (sel && tf) sel.value = tf;
+    let v = status.last_analysis_vision || analyzeSt?.vision_signal || status.last_result;
+    if (
+      tryBootstrap &&
+      !visionBootstrapDone &&
+      !visionRefreshInFlight &&
+      (!v || !v.candles?.length) &&
+      status.enabled !== false
+    ) {
+      try {
+        const sys = await api('/api/status');
+        if (sys.mt5_connected) {
+          v = await refreshVisionFromMt5({ silent: true }) || v;
+        }
+      } catch (_) { /* fallback to cached */ }
+    }
+    renderVisionPanel(status, analyzeSt, v);
+    renderOverviewVisionMetric(analyzeSt?.vision_signal ? analyzeSt : { vision_signal: v });
+  } catch (e) {
+    toast('الرؤية الحاسوبية: ' + e.message, 'err');
+  }
+}
+window.loadChartVision = loadChartVision;
+
+function _visionKv(label, value) {
+  return _kv(label, value ?? '—');
+}
+
+const VISION_MODE_LABELS = {
+  override: 'تجاوز مستقل',
+  contrarian_override: 'معاكس + تجاوز',
+  contrarian: 'قرار معاكس',
+  hold: 'انتظار',
+  visual: 'إشارة بصرية',
+  anomaly_blocked: 'محظور (شذوذ)',
+  consensus: 'إجماع',
+  idle: '—',
+};
+
+function renderVisionHero(v) {
+  const hero = document.getElementById('vision-hero-signal');
+  const sub = document.getElementById('vision-decision-sub');
+  const confFill = document.getElementById('vision-hero-conf-fill');
+  const confText = document.getElementById('vision-hero-conf-text');
+  const badges = document.getElementById('vision-hero-badges');
+  const reason = document.getElementById('vision-hero-reason');
+
+  if (!v?.enabled) {
+    if (hero) {
+      hero.className = 'vision-bilingual-signal hold';
+      hero.querySelector('.sig-ar').textContent = '—';
+      hero.querySelector('.sig-en').textContent = '—';
+    }
+    if (sub) sub.textContent = v?.reason || 'شغّل تحليل السوق لتوليد قرار بصري';
+    if (confFill) confFill.style.width = '0%';
+    if (confText) confText.textContent = 'الثقة: —';
+    if (badges) badges.innerHTML = '';
+    if (reason) reason.textContent = '—';
+    return;
+  }
+
+  const sig = (v.signal || 'HOLD').toUpperCase();
+  const bi = SIGNAL_BILINGUAL[sig] || { ar: sig, en: sig };
+  if (hero) {
+    hero.className = 'vision-bilingual-signal ' + sig.toLowerCase();
+    hero.querySelector('.sig-ar').textContent = bi.ar;
+    hero.querySelector('.sig-en').textContent = bi.en;
+  }
+  if (sub) {
+    const decay = v.confidence_decay_factor != null && v.confidence_decay_factor < 1
+      ? ` · decay ${Math.round(v.confidence_decay_factor * 100)}%` : '';
+    sub.textContent = `${v.symbol || '—'} · ${v.timeframe || '—'} · ${v.method || 'mt5_direct'} · ${v.data_bars || '—'} شمعة${decay}`;
+  }
+  const confPct = Math.round((Number(v.confidence) || 0) * 100);
+  const basePct = Math.round((Number(v.base_confidence ?? v.visual_confidence) || 0) * 100);
+  if (confFill) confFill.style.width = confPct + '%';
+  if (confText) {
+    confText.textContent = `الثقة النهائية: ${confPct}% · أساس: ${basePct}% · خام: ${Math.round((v.visual_confidence || 0) * 100)}%`;
+  }
+
+  if (badges) {
+    let bh = '';
+    const mode = v.decision_mode || '';
+    if (v.autonomous_override) bh += '<span class="vision-badge override">تجاوز مستقل</span>';
+    if (v.contrarian) bh += '<span class="vision-badge contrarian">قرار معاكس</span>';
+    if (v.anomaly_blocked) bh += '<span class="vision-badge blocked">شذوذ — منع تجاوز</span>';
+    if (v.regime_label) bh += `<span class="vision-badge">${v.regime_label}</span>`;
+    else if (v.trend_visual) bh += `<span class="vision-badge">${v.trend_visual}</span>`;
+    if (mode) bh += `<span class="vision-mode-badge ${mode.includes('override') ? 'override' : mode === 'anomaly_blocked' ? 'blocked' : mode === 'contrarian' ? 'contrarian' : ''}">${VISION_MODE_LABELS[mode] || mode}</span>`;
+    badges.innerHTML = bh;
+  }
+  if (reason) reason.textContent = v.reason || '—';
+}
+
+function renderVisionCandleChart(v) {
+  const wrap = document.getElementById('vision-live-chart');
+  const meta = document.getElementById('vision-snapshot-meta');
+  if (!wrap) return;
+  const candles = v?.candles || [];
+  if (!candles.length || typeof Plotly === 'undefined') {
+    wrap.innerHTML = '<p class="muted xs">اضغط «تحديث من MT5» لتحميل شموع الإطار المحدد</p>';
+    if (meta) meta.textContent = 'مصدر البيانات: MT5 مباشر · بدون صور وسيطة';
+    return;
+  }
+  wrap.innerHTML = '';
+  const x = candles.map(c => String(c.datetime));
+  Plotly.newPlot(wrap, [{
+    x,
+    open: candles.map(c => +c.open),
+    high: candles.map(c => +c.high),
+    low: candles.map(c => +c.low),
+    close: candles.map(c => +c.close),
+    type: 'candlestick',
+    name: v.timeframe || 'MT5',
+    increasing: { line: { color: '#22c55e', width: 1.2 }, fillcolor: 'rgba(34,197,94,.85)' },
+    decreasing: { line: { color: '#ef4444', width: 1.2 }, fillcolor: 'rgba(239,68,68,.85)' },
+  }], {
+    paper_bgcolor: 'transparent',
+    plot_bgcolor: 'transparent',
+    font: { color: '#a8b8cc', family: 'Segoe UI', size: 11 },
+    margin: { t: 16, r: 16, b: 40, l: 48 },
+    xaxis: { gridcolor: '#3a4555', rangeslider: { visible: false }, type: 'category', tickangle: -30 },
+    yaxis: { gridcolor: '#3a4555', tickformat: '.2f' },
+    showlegend: false,
+  }, { responsive: true, displayModeBar: false });
+  if (meta) {
+    meta.textContent = `${v.symbol || '—'} · ${v.timeframe || '—'} · ${candles.length} شمعة · ${v.analyzed_at || ''} · MT5 مباشر`;
+  }
+}
+
+function renderVisionSnapshot(v) {
+  renderVisionCandleChart(v);
+}
+
+function renderVisionStats(status, v) {
+  const set = (id, val) => { const e = document.getElementById(id); if (e) e.textContent = val; };
+  set('vision-stat-enabled', status.enabled ? 'مفعّل ✓' : 'معطّل');
+  set('vision-stat-cnn', status.cnn_loaded ? 'محمّل ✓' : 'غير متاح');
+  const crowd = v?.crowd_signal || '—';
+  const crowdStr = crowd !== '—' ? (SIGNAL_BILINGUAL[crowd]?.ar || crowd) + ' / ' + crowd : '—';
+  set('vision-stat-crowd', crowdStr);
+  set('vision-stat-time', v?.analyzed_at ? new Date(v.analyzed_at).toLocaleString('ar') : '—');
+  renderVisionKpi(status, v);
+}
+
+function renderVisionKpi(status, v) {
+  const set = (id, val) => { const e = document.getElementById(id); if (e) e.textContent = val; };
+  const stab = v?.signal_stability;
+  set('vision-kpi-stability', stab != null ? `${Math.round(stab * 100)}%` : '—');
+  const stabFill = document.getElementById('vision-kpi-stability-fill');
+  if (stabFill) stabFill.style.width = `${Math.round((stab || 0) * 100)}%`;
+
+  const conflict = v?.conflict_level;
+  set('vision-kpi-conflict', conflict != null ? `${Math.round(conflict * 100)}%` : '—');
+  const confFill = document.getElementById('vision-kpi-conflict-fill');
+  if (confFill) confFill.style.width = `${Math.round((conflict || 0) * 100)}%`;
+
+  set('vision-kpi-regime', v?.regime_label || v?.regime || '—');
+  set('vision-kpi-mode', VISION_MODE_LABELS[v?.decision_mode] || v?.decision_mode || '—');
+
+  const cvOk = status.opencv_available !== false;
+  const cnnOk = status.cnn_loaded;
+  set('vision-kpi-health', `${cvOk ? 'OpenCV ✓' : 'OpenCV ✗'} · ${cnnOk ? 'CNN ✓' : 'CNN —'}`);
+
+  let ageStr = '—';
+  if (v?.signal_age_sec != null) ageStr = `${Math.round(v.signal_age_sec)}ث`;
+  else if (v?.analyzed_at) {
+    const sec = (Date.now() - new Date(v.analyzed_at).getTime()) / 1000;
+    ageStr = sec < 60 ? `${Math.round(sec)}ث` : `${Math.round(sec / 60)}د`;
+    if (v.confidence_decay_factor != null && v.confidence_decay_factor < 1) {
+      ageStr += ` · decay ${Math.round(v.confidence_decay_factor * 100)}%`;
+    }
+  }
+  set('vision-kpi-age', ageStr);
+}
+
+function renderVisionConfidence(v) {
+  const el = document.getElementById('vision-confidence-box');
+  if (!el) return;
+  if (!v?.enabled) { el.innerHTML = '<p class="muted">—</p>'; return; }
+  el.innerHTML = [
+    _visionKv('ثقة أساسية (base)', v.base_confidence != null ? `${(v.base_confidence * 100).toFixed(0)}%` : '—'),
+    _visionKv('ثقة بصرية خام', v.visual_confidence != null ? `${(v.visual_confidence * 100).toFixed(0)}%` : '—'),
+    _visionKv('تعديل الإجماع', v.consensus_adjustment != null ? `${v.consensus_adjustment >= 0 ? '+' : ''}${(v.consensus_adjustment * 100).toFixed(1)}%` : '—'),
+    _visionKv('تعديل المعاكسة', v.contrarian_adjustment != null ? `+${(v.contrarian_adjustment * 100).toFixed(1)}%` : '—'),
+    _visionKv('تعديل MTF', v.mtf_adjustment != null ? `${v.mtf_adjustment >= 0 ? '+' : ''}${(v.mtf_adjustment * 100).toFixed(1)}%` : '—'),
+    _visionKv('ثقة نهائية', v.confidence != null ? `${(v.confidence * 100).toFixed(0)}%` : '—'),
+    _visionKv('معايرة backtest', v.calibration_meta?.applied
+      ? `${(v.calibrated_confidence * 100).toFixed(0)}% (×${v.calibration_meta.scale})`
+      : (v.calibration_meta?.reason || '—')),
+  ].join('');
+}
+
+function renderVisionBreakdown(v) {
+  const el = document.getElementById('vision-breakdown-box');
+  if (!el) return;
+  const sig = (v?.signal || 'HOLD').toUpperCase();
+  const bd = v?.breakdown?.[sig] || v?.breakdown?.BUY || v?.breakdown?.SELL || {};
+  const keys = Object.keys(bd);
+  if (!keys.length) {
+    el.innerHTML = '<p class="muted xs">لا مساهمات — HOLD أو بيانات ناقصة</p>';
+    return;
+  }
+  const labels = { trend: 'اتجاه', volume: 'حجم', pattern: 'نمط', matrix: 'مصفوفة', sr: 'دعم/مق', image: 'صورة' };
+  const max = Math.max(...Object.values(bd), 0.01);
+  el.innerHTML = keys.map(k => {
+    const pct = Math.round((bd[k] / max) * 100);
+    const cls = sig === 'SELL' ? 'sell' : 'buy';
+    return `<div class="vision-bd-row">
+      <span class="vision-bd-label">${labels[k] || k}</span>
+      <div class="vision-bd-bar-wrap"><div class="vision-bd-bar ${cls}" style="width:${pct}%"></div></div>
+      <span class="vision-bd-pct">${(bd[k] * 100).toFixed(0)}%</span>
+    </div>`;
+  }).join('');
+}
+
+function renderVisionRegime(v) {
+  const el = document.getElementById('vision-regime-box');
+  if (!el) return;
+  if (!v?.enabled) { el.innerHTML = '<p class="muted">—</p>'; return; }
+  const rd = v.regime_detail || {};
+  el.innerHTML = [
+    _visionKv('النظام', v.regime_label || v.regime || '—'),
+    _visionKv('درجة النظام', rd.score != null ? `${(rd.score * 100).toFixed(0)}%` : '—'),
+    _visionKv('R² (اتجاه)', rd.r_squared ?? v.trend_r_squared ?? '—'),
+    _visionKv('ضغط/نطاق', rd.compression ?? '—'),
+    _visionKv('اتجاه بصري', `${v.trend_visual || '—'} (${v.trend_strength != null ? (v.trend_strength * 100).toFixed(0) + '%' : '—'})`),
+  ].join('');
+}
+
+function renderVisionAnomaly(v) {
+  const el = document.getElementById('vision-anomaly-box');
+  if (!el) return;
+  const an = v?.anomaly_report;
+  if (!an?.enabled) {
+    el.innerHTML = '<p class="muted positive xs">لا شذوذ — البوابة مفتوحة</p>';
+    return;
+  }
+  const sevLabels = { none: 'طبيعي', info: 'ملاحظة', warning: 'تحذير', critical: 'حرج' };
+  let h = _visionKv('الشدة', sevLabels[an.severity] || an.severity);
+  h += _visionKv('منع التجاوز', v.anomaly_blocked ? 'نعم ✓' : 'لا');
+  h += _visionKv('إيقاف تداول', an.should_pause ? 'نعم' : 'لا');
+  const items = an.anomalies || [];
+  if (items.length) {
+    h += '<div class="muted xs" style="margin-top:.4rem">تفاصيل:</div><ul class="vision-reasons-list">';
+    items.slice(0, 4).forEach(a => { h += `<li>${a.message || a.type}</li>`; });
+    h += '</ul>';
+  }
+  el.innerHTML = h;
+}
+
+function renderVisionMtf(v) {
+  const el = document.getElementById('vision-mtf-box');
+  if (!el) return;
+  const mtf = v?.mtf_alignment;
+  if (!mtf?.enabled) {
+    el.innerHTML = '<p class="muted xs">MTF غير متاح — فعّل mtf_enabled في الإعدادات</p>';
+    return;
+  }
+  let h = [
+    _visionKv('درجة المحاذاة', `${Math.round((mtf.alignment_score || 0) * 100)}%`),
+    _visionKv('محاذاة؟', mtf.aligned ? 'نعم ✓' : 'لا'),
+    _visionKv('تعارض؟', mtf.conflict ? 'نعم ⚡' : 'لا'),
+    _visionKv('إجماع MTF', mtf.consensus_signal || '—'),
+    _visionKv('تعديل الثقة', mtf.adjustment != null ? `${mtf.adjustment >= 0 ? '+' : ''}${(mtf.adjustment * 100).toFixed(1)}%` : '—'),
+  ].join('');
+  const tfs = mtf.timeframes || {};
+  const tfKeys = Object.keys(tfs);
+  if (tfKeys.length) {
+    h += '<div class="muted xs" style="margin-top:.45rem">إطارات:</div><ul class="vision-reasons-list">';
+    tfKeys.forEach(tf => {
+      const info = tfs[tf];
+      h += `<li><strong>${tf}</strong> — ${info.trend || '—'} (${info.source || ''}) · ${info.signal || '—'}</li>`;
+    });
+    h += '</ul>';
+  }
+  if (mtf.summary) h += `<p class="muted xs" style="margin-top:.35rem">${mtf.summary}</p>`;
+  el.innerHTML = h;
+}
+
+function renderVisionBacktest(status) {
+  const el = document.getElementById('vision-backtest-box');
+  if (!el) return;
+  const bt = status?.backtest;
+  const cal = status?.calibration || status?.last_analysis_vision?.calibration;
+  let h = '';
+  if (bt?.enabled) {
+    h += _visionKv('Win Rate', `${Math.round((bt.win_rate || 0) * 100)}%`);
+    h += _visionKv('عيّنات', `${bt.samples || 0} (${bt.wins || 0}W / ${bt.losses || 0}L)`);
+    h += _visionKv('إطار', `${bt.symbol || '—'} ${bt.timeframe || ''}`);
+    h += _visionKv('future bars', bt.future_bars ?? '—');
+    if (bt.by_signal) {
+      h += '<div class="muted xs" style="margin-top:.35rem">حسب الإشارة:</div>';
+      Object.entries(bt.by_signal).forEach(([sig, info]) => {
+        h += _visionKv(sig, `${info.count} · ${Math.round((info.hit_rate || 0) * 100)}%`);
+      });
+    }
+    if (bt.calibration && Object.keys(bt.calibration).length) {
+      h += '<div class="muted xs" style="margin-top:.35rem">معايرة Backtest:</div>';
+      Object.entries(bt.calibration).forEach(([bin, info]) => {
+        h += _visionKv(bin, `${info.count} · hit ${Math.round((info.hit_rate || 0) * 100)}%`);
+      });
+    }
+    if (bt.ran_at) h += _visionKv('آخر تشغيل', new Date(bt.ran_at).toLocaleString('ar'));
+  } else {
+    h += `<p class="muted xs">${bt?.message || bt?.error || 'اضغط «تشغيل Backtest» لتقييم دقة الإشارات'}</p>`;
+  }
+  if (cal?.enabled) {
+    h += '<div class="muted xs" style="margin-top:.5rem">توزيع السجل:</div>';
+    const dist = cal.signal_distribution || {};
+    h += _visionKv('BUY/SELL/HOLD', `${dist.BUY || 0} / ${dist.SELL || 0} / ${dist.HOLD || 0}`);
+    h += _visionKv('متوسط الثقة', cal.confidence_mean ?? '—');
+  }
+  el.innerHTML = h || '<p class="muted">—</p>';
+}
+
+function renderVisionFeedback(status, v) {
+  const el = document.getElementById('vision-feedback-box');
+  if (!el) return;
+  const fb = v?.feedback || status?.feedback;
+  if (!fb?.enabled) {
+    el.innerHTML = `<p class="muted xs">${fb?.summary || 'شغّل Backtest لتوليد توصيات الضبط'}</p>`;
+    return;
+  }
+  let h = [
+    _visionKv('Win Rate (backtest)', fb.win_rate != null ? `${Math.round(fb.win_rate * 100)}%` : '—'),
+    _visionKv('min_confidence الحالي', fb.current_min_confidence ?? '—'),
+    _visionKv('مقترح min_confidence', fb.suggested_min_confidence ?? '—'),
+    _visionKv('override الحالي', fb.current_override_threshold ?? '—'),
+    _visionKv('مقترح override', fb.suggested_override_threshold ?? '—'),
+  ].join('');
+  h += `<p class="muted xs" style="margin-top:.4rem">${fb.summary || ''}</p>`;
+  if (fb.recommendations?.length) {
+    h += '<ul class="vision-reasons-list">';
+    fb.recommendations.forEach(r => { h += `<li>${r}</li>`; });
+    h += '</ul>';
+  }
+  const applyBtn = document.getElementById('btn-vision-apply-feedback');
+  if (applyBtn) {
+    applyBtn.disabled = !fb.has_changes;
+    applyBtn.title = fb.has_changes ? 'كتابة min_confidence و override_threshold إلى config.yaml' : 'لا تغييرات مقترحة';
+  }
+  el.innerHTML = h;
+}
+
+function renderVisionRlScheduler(status) {
+  const el = document.getElementById('vision-rl-scheduler-box');
+  if (!el) return;
+  const sched = status?.scheduler || {};
+  const rl = status?.rl_hint || {};
+  let h = '';
+  h += _visionKv('جدولة Backtest', sched.enabled ? `كل ${sched.interval_hours || 24} ساعة ✓` : 'معطّلة');
+  if (sched.last_run) h += _visionKv('آخر تشغيل مجدول', new Date(sched.last_run).toLocaleString('ar'));
+  if (sched.running) h += _visionKv('الحالة', 'قيد التشغيل...');
+  if (rl?.enabled) {
+    h += '<div class="muted xs" style="margin-top:.4rem">تلميح RL (وزن vision في الدمج):</div>';
+    h += _visionKv('الوزن الحالي', rl.current_weight ?? '—');
+    h += _visionKv('مقترح', `${rl.suggested_weight ?? '—'} (${rl.action || 'hold'})`);
+  } else {
+    h += '<p class="muted xs" style="margin-top:.35rem">شغّل Backtest لمزامنة RL/المعرفة</p>';
+  }
+  el.innerHTML = h || '<p class="muted">—</p>';
+}
+
+async function applyVisionFeedback() {
+  const btn = document.getElementById('btn-vision-apply-feedback');
+  if (btn) btn.disabled = true;
+  try {
+    const r = await apiRaw('/api/vision/feedback/apply', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    if (!r.ok || !r.data.success) throw new Error(r.data.reason || r.data.message || 'فشل');
+    toast(`طُبّقت التوصيات: min=${r.data.min_confidence} override=${r.data.override_threshold}`, 'ok');
+    await loadChartVision(false);
+  } catch (e) {
+    toast('تطبيق Feedback: ' + e.message, 'err');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+window.applyVisionFeedback = applyVisionFeedback;
+
+function renderVisionCnnTrain(status) {
+  const el = document.getElementById('vision-cnn-train-box');
+  if (!el) return;
+  const tr = status?.cnn_train;
+  const cnnLoaded = status?.cnn_loaded;
+  if (!tr?.enabled && !tr?.trained_at && tr?.val_accuracy == null) {
+    el.innerHTML = `<p class="muted xs">${cnnLoaded ? 'CNN محمّل ✓ — لا سجل تدريب حديث' : 'اضغط «تدريب CNN» (يتطلب PyTorch)'}</p>`;
+    return;
+  }
+  if (tr?.error) {
+    el.innerHTML = `<p class="negative xs">${tr.error}</p>`;
+    return;
+  }
+  el.innerHTML = [
+    _visionKv('حالة', cnnLoaded ? 'محمّل ✓' : 'غير محمّل'),
+    _visionKv('Val Accuracy', tr.val_accuracy != null ? `${(tr.val_accuracy * 100).toFixed(1)}%` : '—'),
+    _visionKv('عيّنات', tr.samples ?? '—'),
+    _visionKv('Epochs', tr.epochs ?? '—'),
+    _visionKv('آخر تدريب', tr.trained_at ? new Date(tr.trained_at).toLocaleString('ar') : '—'),
+  ].join('');
+}
+
+async function runVisionTrainCnn() {
+  const btn = document.getElementById('btn-vision-train-cnn');
+  if (btn) btn.disabled = true;
+  try {
+    toast('جاري تدريب Vision CNN...', 'info');
+    const result = await api('/api/vision/train-cnn', { method: 'POST' });
+    const acc = result.val_accuracy != null ? `${(result.val_accuracy * 100).toFixed(1)}%` : '—';
+    toast(`CNN: val_acc ${acc} · ${result.samples || 0} عيّنة`, result.enabled ? 'ok' : 'err');
+    await loadChartVision(false);
+  } catch (e) {
+    toast('CNN: ' + e.message, 'err');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+window.runVisionTrainCnn = runVisionTrainCnn;
+
+async function runVisionBacktest() {
+  const btn = document.getElementById('btn-vision-backtest');
+  if (btn) btn.disabled = true;
+  try {
+    toast('جاري تشغيل Vision Backtest...', 'info');
+    const result = await api('/api/vision/backtest', { method: 'POST' });
+    toast(`Backtest: Win Rate ${Math.round((result.win_rate || 0) * 100)}% (${result.samples || 0} عيّنة)`, result.enabled ? 'ok' : 'err');
+    await loadChartVision(false);
+  } catch (e) {
+    toast('Backtest: ' + e.message, 'err');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+window.runVisionBacktest = runVisionBacktest;
+
+function renderVisionHistory(status, v) {
+  const el = document.getElementById('vision-history-table');
+  if (!el) return;
+  const hist = status.history || v?.history || [];
+  if (!hist.length) {
+    el.innerHTML = '<p class="muted xs">يُملأ بعد عدة دورات تحليل</p>';
+    return;
+  }
+  const rows = [...hist].reverse().slice(0, 15).map(h => {
+    const sig = (h.signal || 'HOLD').toUpperCase();
+    const bi = SIGNAL_BILINGUAL[sig] || { ar: sig };
+    const t = h.analyzed_at ? new Date(h.analyzed_at).toLocaleString('ar', { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '—';
+    return `<tr>
+      <td>${t}</td>
+      <td>${bi.ar}</td>
+      <td>${Math.round((h.confidence || 0) * 100)}%</td>
+      <td>${h.regime || '—'}</td>
+      <td>${VISION_MODE_LABELS[h.decision_mode] || h.decision_mode || '—'}</td>
+      <td>${h.contrarian ? '↔️' : '—'}</td>
+      <td>${h.patterns_count ?? '—'}</td>
+    </tr>`;
+  }).join('');
+  el.innerHTML = `<table><thead><tr>
+    <th>الوقت</th><th>إشارة</th><th>ثقة</th><th>نظام</th><th>وضع</th><th>معاكس</th><th>أنماط</th>
+  </tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+function renderVisionTrend(v) {
+  const el = document.getElementById('vision-trend-box');
+  if (!el) return;
+  if (!v?.enabled) { el.innerHTML = '<p class="muted">—</p>'; return; }
+  el.innerHTML = [
+    _visionKv('الاتجاه', v.trend_visual || '—'),
+    _visionKv('قوة الاتجاه', v.trend_strength != null ? `${(v.trend_strength * 100).toFixed(0)}%` : '—'),
+    _visionKv('R² regression', v.trend_r_squared ?? '—'),
+    _visionKv('الطريقة', v.method || '—'),
+  ].join('');
+}
+
+function renderVisionVolume(v) {
+  const el = document.getElementById('vision-volume-box');
+  if (!el) return;
+  if (!v?.enabled) { el.innerHTML = '<p class="muted">—</p>'; return; }
+  el.innerHTML = [
+    _visionKv('القراءة', v.volume_reading || '—'),
+    _visionKv('الانحياز', v.volume_bias || '—'),
+    _visionKv('Z-Score', v.volume_z ?? '—'),
+    _visionKv('نسبة للخط الأساس', v.volume_ratio ?? '—'),
+  ].join('');
+}
+
+function renderVisionPatterns(v) {
+  const el = document.getElementById('vision-patterns-box');
+  if (!el) return;
+  const patterns = v?.patterns || [];
+  if (!patterns.length) {
+    el.innerHTML = '<p class="muted">لم يُكتشف نمط بصري واضح في هذه الدورة</p>';
+    return;
+  }
+  el.innerHTML = patterns.map(p => `
+    <div class="vision-pattern-item ${p.bias || ''}">
+      <strong>${p.label || p.name}</strong>
+      <span class="muted xs">انحياز: ${p.bias || '—'} · ثقة ${Math.round((p.confidence || 0) * 100)}%</span>
+    </div>`).join('');
+}
+
+function renderVisionSR(v) {
+  const el = document.getElementById('vision-sr-box');
+  if (!el) return;
+  const sup = v?.support_zones || [];
+  const res = v?.resistance_zones || [];
+  if (!sup.length && !res.length) {
+    el.innerHTML = '<p class="muted">—</p>';
+    return;
+  }
+  let h = '<div class="muted xs" style="margin-bottom:.35rem">دعم</div>';
+  h += sup.length
+    ? sup.map(z => `<div class="vision-sr-level"><span>${z.price}</span><span class="muted xs">${z.touches} لمسة · ${Math.round((z.strength || 0) * 100)}%</span></div>`).join('')
+    : '<p class="muted xs">—</p>';
+  h += '<div class="muted xs" style="margin:.5rem 0 .35rem">مقاومة</div>';
+  h += res.length
+    ? res.map(z => `<div class="vision-sr-level"><span>${z.price}</span><span class="muted xs">${z.touches} لمسة · ${Math.round((z.strength || 0) * 100)}%</span></div>`).join('')
+    : '<p class="muted xs">—</p>';
+  el.innerHTML = h;
+}
+
+function renderVisionContrarian(v) {
+  const el = document.getElementById('vision-contrarian-box');
+  if (!el) return;
+  if (!v?.enabled) { el.innerHTML = '<p class="muted">—</p>'; return; }
+  el.innerHTML = [
+    _visionKv('معاكس للإجماع؟', v.contrarian ? 'نعم ↔️' : 'لا'),
+    _visionKv('درجة المعاكسة', v.contrarian_score != null ? `${(v.contrarian_score * 100).toFixed(0)}%` : '—'),
+    _visionKv('مستوى التعارض', v.conflict_level != null ? `${(v.conflict_level * 100).toFixed(0)}%` : '—'),
+    _visionKv('تجاوز مستقل؟', v.autonomous_override ? 'نعم — القرار البصري يتفوق' : 'لا'),
+    _visionKv('استقرار الإشارة', v.signal_stability != null ? `${(v.signal_stability * 100).toFixed(0)}%` : '—'),
+    _visionKv('قوة الإجماع الجماعي', v.crowd_strength != null ? `${(v.crowd_strength * 100).toFixed(0)}%` : '—'),
+  ].join('');
+}
+
+function renderVisionVsCrowd(v) {
+  const el = document.getElementById('vision-vs-crowd-box');
+  if (!el) return;
+  if (!v?.enabled) { el.innerHTML = '<p class="muted">—</p>'; return; }
+  const vs = (v.signal || 'HOLD').toUpperCase();
+  const cs = (v.crowd_signal || 'HOLD').toUpperCase();
+  const vBi = SIGNAL_BILINGUAL[vs] || { ar: vs, en: vs };
+  const cBi = SIGNAL_BILINGUAL[cs] || { ar: cs, en: cs };
+  const clash = vs !== cs && vs !== 'HOLD' && cs !== 'HOLD';
+  el.innerHTML = `
+    <div class="vision-vs-col">
+      <div class="lbl">الرؤية البصرية</div>
+      <div class="val">${vBi.ar}</div>
+      <div class="muted xs">${vBi.en}</div>
+    </div>
+    <div class="vision-vs-arrow">${clash ? '⚡' : '='}</div>
+    <div class="vision-vs-col">
+      <div class="lbl">إجماع المحللين</div>
+      <div class="val">${cBi.ar}</div>
+      <div class="muted xs">${cBi.en}</div>
+    </div>`;
+}
+
+function renderVisionCnn(v) {
+  const el = document.getElementById('vision-cnn-box');
+  if (!el) return;
+  const cnn = v?.cnn;
+  if (!cnn) {
+    el.innerHTML = '<p class="muted">CNN غير محمّل — يعمل المحرك عبر OpenCV والهندسة البصرية</p>';
+    return;
+  }
+  const probs = cnn.probabilities || {};
+  el.innerHTML = [
+    _visionKv('إشارة CNN', cnn.signal),
+    _visionKv('ثقة', `${Math.round((cnn.confidence || 0) * 100)}%`),
+    _visionKv('BUY', probs.BUY != null ? `${(probs.BUY * 100).toFixed(1)}%` : '—'),
+    _visionKv('SELL', probs.SELL != null ? `${(probs.SELL * 100).toFixed(1)}%` : '—'),
+    _visionKv('HOLD', probs.HOLD != null ? `${(probs.HOLD * 100).toFixed(1)}%` : '—'),
+  ].join('');
+}
+
+function renderVisionMatrix(v) {
+  const el = document.getElementById('vision-matrix-box');
+  if (!el) return;
+  const m = v?.matrix_stats || {};
+  el.innerHTML = [
+    _visionKv('كثافة الاتجاه (مصفوفة)', m.density_trend ?? '—'),
+    _visionKv('تماثل', m.symmetry ?? '—'),
+    _visionKv('ضغط/تجميع', m.compression ?? '—'),
+    _visionKv('OpenCV', m.opencv === false ? 'غير متاح ✗' : 'متاح ✓'),
+    _visionKv('مصدر البيانات', v?.data_source || 'mt5_direct'),
+  ].join('');
+}
+
+function renderVisionFusion(status, analyzeSt) {
+  const el = document.getElementById('vision-fusion-box');
+  if (!el) return;
+  const sig = analyzeSt?.signal || status.fused_signal;
+  const fusion = analyzeSt?.fusion || status.fusion;
+  if (!sig && !fusion) {
+    el.innerHTML = '<p class="muted">شغّل تحليل السوق لرؤية تأثير الرؤية على القرار الموحّد</p>';
+    return;
+  }
+  let h = '';
+  if (sig) {
+    const bi = SIGNAL_BILINGUAL[sig.signal] || { ar: sig.signal, en: sig.signal };
+    h += _visionKv('القرار النهائي بعد الدمج', `${bi.ar} / ${bi.en}`);
+    if (sig.vision_override) h += _visionKv('تجاوز بصري', 'نعم ✓');
+    if (sig.contrarian_trade) h += _visionKv('صفقة معاكسة', 'نعم');
+    if (sig.vision_confirms === true) h += _visionKv('تأكيد بصري', 'متوافق');
+    if (sig.vision_confirms === false) h += _visionKv('تأكيد بصري', 'متعارض');
+    if (sig.vision_breakout) h += _visionKv('اختراق بصري', 'الرؤية كسرت HOLD');
+  }
+  if (fusion?.method) h += _visionKv('طريقة الدمج', fusion.method);
+  if (fusion?.factors?.length) {
+    h += '<div class="muted xs" style="margin-top:.5rem">عوامل الدمج:</div><ul class="vision-reasons-list">';
+    fusion.factors.forEach(f => { h += `<li>${f}</li>`; });
+    h += '</ul>';
+  }
+  el.innerHTML = h || '<p class="muted">—</p>';
+}
+
+function renderVisionConfig(status) {
+  const el = document.getElementById('vision-config-box');
+  const cfg = status.config || {};
+  if (!el) return;
+  el.innerHTML = [
+    _visionKv('إطار الرؤية', cfg.timeframe ?? 'M5'),
+    _visionKv('مصدر البيانات', cfg.mt5_direct_only !== false ? 'MT5 مباشر' : 'مختلط'),
+    _visionKv('تحديث دوري (ث)', cfg.refresh_interval_sec ?? '—'),
+    _visionKv('حد الثقة الأدنى', cfg.min_confidence ?? '—'),
+    _visionKv('حد التجاوز المستقل', cfg.override_threshold ?? '—'),
+    _visionKv('حد المعاكسة', cfg.contrarian_min_score ?? '—'),
+    _visionKv('معاكسة مفعّلة', cfg.allow_contrarian_override ? 'نعم' : 'لا'),
+    _visionKv('منع تجاوز عند شذوذ', cfg.block_override_on_anomaly !== false ? 'نعم' : 'لا'),
+    _visionKv('decay (ث)', cfg.confidence_decay_tau_sec ?? '—'),
+    _visionKv('شموع التحليل', cfg.render_bars ?? '—'),
+  ].join('');
+}
+
+function renderVisionReasons(v) {
+  const el = document.getElementById('vision-reasons-list');
+  if (!el) return;
+  const reasons = v?.reasons || [];
+  if (!reasons.length && v?.reason) {
+    el.innerHTML = `<li>${v.reason}</li>`;
+    return;
+  }
+  if (!reasons.length) {
+    el.innerHTML = '<li class="muted">—</li>';
+    return;
+  }
+  el.innerHTML = reasons.map(r => `<li>${r}</li>`).join('');
+}
+
+function renderVisionOverlays(v) {
+  const el = document.getElementById('vision-overlays-box');
+  if (!el) return;
+  const overlays = v?.overlays || [];
+  if (!overlays.length) {
+    el.innerHTML = '<p class="muted xs">—</p>';
+    return;
+  }
+  el.innerHTML = overlays.map(o => `
+    <span class="vision-overlay-chip ${o.type || ''}">${o.label || o.type} @ ${o.price ?? '—'}</span>
+  `).join('');
+}
+
+function renderVisionPanel(status, analyzeSt, v) {
+  renderVisionHero(v);
+  renderVisionSnapshot(v);
+  renderVisionStats(status, v);
+  renderVisionConfidence(v);
+  renderVisionBreakdown(v);
+  renderVisionRegime(v);
+  renderVisionAnomaly(v);
+  renderVisionMtf(v);
+  renderVisionBacktest(status);
+  renderVisionFeedback(status, v);
+  renderVisionRlScheduler(status);
+  renderVisionCnnTrain(status);
+  renderVisionTrend(v);
+  renderVisionVolume(v);
+  renderVisionPatterns(v);
+  renderVisionSR(v);
+  renderVisionContrarian(v);
+  renderVisionVsCrowd(v);
+  renderVisionCnn(v);
+  renderVisionMatrix(v);
+  renderVisionFusion(status, analyzeSt);
+  renderVisionConfig(status);
+  renderVisionReasons(v);
+  renderVisionOverlays(v);
+  renderVisionHistory(status, v);
+}
+
+async function loadMLEngine() {
+  try {
+    let [status, ext, analyzeSt, trainSt] = await Promise.all([
+      api('/api/ml/status'),
+      fetchExternalDataCached().catch(() => ({})),
+      api('/api/analyze/status').catch(() => ({})),
+      api('/api/ml/train/status').catch(() => ({})),
+    ]);
+    const trainDetails = trainSt?.training_details || {};
+    const sklearn = status.sklearn_models || [];
+    const deep = status.deep_models || [];
+    const total = sklearn.length + deep.length;
+    const set = (id, val) => { const e = document.getElementById(id); if (e) e.textContent = val; };
+    set('ml-stat-models', total || '0');
+    set('ml-stat-trained', status.last_training ? new Date(status.last_training).toLocaleString('ar') : '—');
+    set('ml-stat-features', status.features_count || '—');
+    renderMLTrainingResults(status.training_summary);
+    renderMLHealthPanel(status, { ...trainDetails, ...status });
+    renderMLCriticalPanel(status);
+    renderMLMediumPanel(status);
+    renderMLExperiments(status);
+    renderMLShapChart(status.feature_importance);
+    try {
+      const drift = await api('/api/ml/drift').catch(() => null);
+      renderMLDrift(drift);
+    } catch (_) { renderMLDrift(null); }
+    let pred = analyzeSt.ml_signal;
+    if (!pred?.enabled) {
+      try { pred = await api('/api/ml/predict'); } catch (e) {
+        pred = { enabled: false, error: e.message };
+      }
+    }
+    if (pred?.enabled) {
+      if (!analyzeSt.ml_signal) analyzeSt = { ...analyzeSt, ml_signal: pred };
+      updateLdbMlSignal(pred);
+    }
+    renderMLEnginePipeline(status, analyzeSt, trainDetails);
+    renderMLCharts(pred, trainDetails);
+    renderMLSignalBox(pred);
+    renderMLVotes(pred?.votes);
+    renderAnomalyPanel(analyzeSt.anomaly_report || await api('/api/anomaly/status').catch(() => null));
+    renderMLFusionInfo(analyzeSt);
+    const rlEl = document.getElementById('ml-rl-box');
+    if (rlEl && analyzeSt.rl_signal?.enabled) {
+      rlEl.innerHTML = `RL: ${analyzeSt.rl_signal.signal} (${Math.round(analyzeSt.rl_signal.confidence * 100)}%)`;
+    }
+    const extEl = document.getElementById('ml-external-data');
+    if (extEl) {
+      let eh = '';
+      if (ext.dxy) eh += _kv('DXY', `${ext.dxy} — ${ext.dxy_bias || ''}`);
+      if (ext.gc_spot_spread != null) eh += _kv('GC Spread', ext.gc_spot_spread);
+      extEl.innerHTML = eh || '<p class="muted">—</p>';
+    }
+  } catch (e) { toast('ML: ' + e.message, 'err'); }
+}
+window.loadMLEngine = loadMLEngine;
+
+const ML_TRAIN_BTN_DEFAULT = {
+  'btn-ml-train': { className: 'btn btn-primary', text: 'تدريب الآن' },
+  'btn-navbar-ml-train': { className: 'btn btn-secondary btn-sm', text: 'تدريب الآن' },
+};
+
+function updateMlTrainButtons(running) {
+  Object.entries(ML_TRAIN_BTN_DEFAULT).forEach(([id, def]) => {
+    const b = document.getElementById(id);
+    if (!b) return;
+    if (running) {
+      b.className = def.className.replace('btn-primary', 'btn-success').replace('btn-secondary', 'btn-success') + ' btn-ml-train-running';
+      b.textContent = 'جاري التدريب...';
+      b.disabled = true;
+      b.dataset.training = 'true';
+    } else {
+      b.className = def.className;
+      b.textContent = def.text;
+      b.disabled = false;
+      b.dataset.training = 'false';
+    }
+  });
+}
+
+async function pollMlTrainStatus() {
+  try {
+    const st = await api('/api/ml/train/status');
+    const panel = document.getElementById('ml-train-progress');
+    const fill = document.getElementById('ml-train-fill');
+    const msg = document.getElementById('ml-train-msg');
+    if (panel) panel.style.display = 'block';
+    if (fill) fill.style.width = (st.progress || 10) + '%';
+    if (msg) msg.textContent = st.message || 'جاري التدريب...';
+
+    renderTrainingTransparency({ job: st, details: st.training_details });
+
+    if (!st.running) {
+      clearInterval(mlTrainPoll);
+      mlTrainPoll = null;
+      updateMlTrainButtons(false);
+      if (st.error) {
+        if (msg) msg.textContent = st.error;
+        toast(st.error, 'err');
+      } else {
+        if (fill) fill.style.width = '100%';
+        if (msg) msg.textContent = 'اكتمل التدريب';
+        toast('اكتمل تدريب ML', 'ok');
+        loadMLEngine();
+        loadTransparency();
+        loadStatus();
+      }
+      setTimeout(() => { if (panel) panel.style.display = 'none'; }, 4000);
+    }
+  } catch (e) {
+    console.error('ML train poll:', e);
+  }
+}
+
+async function trainML() {
+  if (mlTrainPoll) return;
+  const panel = document.getElementById('ml-train-progress');
+  const fill = document.getElementById('ml-train-fill');
+  const msg = document.getElementById('ml-train-msg');
+  updateMlTrainButtons(true);
+  if (panel) panel.style.display = 'block';
+  if (fill) fill.style.width = '5%';
+  if (msg) msg.textContent = 'جاري بدء التدريب...';
+  try {
+    const r = await apiRaw('/api/ml/train', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    if (!r.ok) throw new Error(r.data.message || r.data.error || 'فشل');
+    toast(r.data.message || 'بدأ تدريب ML', 'ok');
+    if (r.data.command && msg) msg.textContent = r.data.command;
+    mlTrainPoll = setInterval(pollMlTrainStatus, 2000);
+    pollMlTrainStatus();
+  } catch (e) {
+    if (msg) msg.textContent = e.message;
+    toast(e.message, 'err');
+    updateMlTrainButtons(false);
+    if (panel) panel.style.display = 'none';
+  }
+}
+
+async function trainMLFromNavbar() {
+  switchToTab('ml-engine');
+  loadMLEngine();
+  await trainML();
+}
+
+async function initMlTrainStatus() {
+  try {
+    const st = await api('/api/ml/train/status');
+    if (!st.running) return;
+    updateMlTrainButtons(true);
+    const panel = document.getElementById('ml-train-progress');
+    if (panel) panel.style.display = 'block';
+    if (!mlTrainPoll) {
+      mlTrainPoll = setInterval(pollMlTrainStatus, 2000);
+      pollMlTrainStatus();
+    }
+  } catch (_) {}
+}
+
+async function predictML() {
+  try {
+    const pred = await api('/api/ml/predict');
+    renderMLSignalBox(pred);
+    renderMLVotes(pred.votes);
+    renderMLCharts(pred, (await api('/api/ml/train/status').catch(() => ({}))).training_details || {});
+    renderMLFlowTrack(7);
+    toast(`ML: ${pred.signal}`, 'ok');
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+async function incrementalML() {
+  const btn = document.getElementById('btn-ml-incremental');
+  if (btn) { btn.disabled = true; btn.textContent = 'جاري التحديث...'; }
+  try {
+    const r = await apiRaw('/api/ml/incremental', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    if (!r.ok) throw new Error(r.data.error || 'فشل');
+    toast(`تحديث incremental: ${r.data.samples || '—'} عينة`, 'ok');
+    loadMLEngine();
+  } catch (e) { toast(e.message, 'err'); }
+  finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'تحديث سريع'; }
+  }
+}
+
+async function promoteMLStaging() {
+  if (!confirm('نشر نماذج staging إلى production؟ (تجاوز deploy gate)')) return;
+  try {
+    const r = await apiRaw('/api/ml/deploy/promote', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    if (!r.ok || !r.data.success) throw new Error(r.data.error || r.data.reason || 'فشل');
+    toast('تم النشر إلى production', 'ok');
+    loadMLEngine();
+  } catch (e) { toast(e.message, 'err'); }
+}
+
 function initNewsPanel() {
   restoreNewsPanelPreference();
   bindClick('btn-news-panel', toggleNewsPanel);
@@ -3744,6 +6847,38 @@ bindClick('btn-change-password', showMt5PasswordInput);
 bindClick('btn-mt5-save', saveMt5Settings);
 bindClick('btn-mt5-test', testMt5Connection);
 bindClick('btn-save-config', saveConfig);
+async function logoutDashboard() {
+  const btn = document.getElementById('btn-logout');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'جاري الخروج...';
+  }
+  try {
+    await fetch('/api/auth/logout', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'same-origin',
+      body: '{}',
+    });
+  } catch (_) { /* ignore */ }
+  window.location.replace('/login?logged_out=1');
+}
+
+bindClick('btn-logout', logoutDashboard);
+bindClick('btn-ml-train', trainML);
+bindClick('btn-vision-refresh', () => refreshVisionFromMt5());
+bindClick('btn-vision-backtest', () => runVisionBacktest());
+bindClick('btn-vision-train-cnn', () => runVisionTrainCnn());
+bindClick('btn-vision-apply-feedback', () => applyVisionFeedback());
+bindClick('btn-vision-tf-save', saveVisionTimeframe);
+bindClick('btn-projection-history', () => switchToTab('projection-history'));
+bindClick('btn-navbar-ml-train', trainMLFromNavbar);
+bindClick('btn-ml-predict', predictML);
+bindClick('btn-run-atie-backtest', () => runAtieBacktest(false));
+bindClick('btn-run-atie-walkforward', () => runAtieBacktest(true));
+bindClick('btn-atie-backtest', () => { switchToTab('backtests'); runAtieBacktest(false); });
+bindClick('btn-run-ml-backtest', () => runMLBacktest(false));
+bindClick('btn-run-ml-walkforward', () => runMLBacktest(true));
 bindClick('btn-run-backtest', () => runBacktest(false));
 bindClick('btn-run-walkforward', () => runBacktest(true));
 bindClick('btn-toggle-auto-trade', toggleAutoTrade);
@@ -3752,13 +6887,40 @@ bindClick('btn-start-live', () => startBot('live'));
 bindClick('mlb-details-btn', () => switchToTab('memory'));
 bindClick('mlb-title', () => switchToTab('memory'));
 
+function syncTopnavHeight() {
+  const nav = document.querySelector('.topnav');
+  if (!nav) return;
+  const h = Math.ceil(nav.getBoundingClientRect().height);
+  document.documentElement.style.setProperty('--nav-h', `${h}px`);
+}
+
+function initTopnavResponsive() {
+  const nav = document.querySelector('.topnav');
+  if (!nav) return;
+  syncTopnavHeight();
+  if (typeof ResizeObserver !== 'undefined') {
+    new ResizeObserver(() => syncTopnavHeight()).observe(nav);
+  }
+  window.addEventListener('resize', syncTopnavHeight);
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', syncTopnavHeight);
+  }
+}
+
 function initDashboard() {
   initTabs();
+  initTopnavResponsive();
   initAtieTabs();
   initPatternDrawer();
   initNewsPanel();
   initChartTimeframeSelector();
+  initProjectionControls();
+  initVisionAutoRefresh();
   clearOverviewLayoutStorage();
+  applyDefaultChartTimeframe();
+
+  const tabParam = new URLSearchParams(window.location.search).get('tab');
+  if (tabParam) switchToTab(tabParam);
 
   const mt5OverlayEl = document.getElementById('mt5-drawer-overlay');
   if (mt5OverlayEl) mt5OverlayEl.addEventListener('click', closeMt5Drawer);
@@ -3785,8 +6947,12 @@ function initDashboard() {
   refreshAnalysisView();
   loadIntelligence();
   loadMemoryBar();
+  loadMLEngine();
+  initMlTrainStatus();
+  scheduleOverviewInsightsRefresh();
   startLiveFeeds();
   initOpsConsole();
+  initMonitoringControls();
 
   setInterval(() => loadStatus(), 30000);
   setInterval(() => loadMemoryBar(), 30000);

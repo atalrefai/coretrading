@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>منظومة التداول الذكي — لوحة التحكم</title>
   <link rel="icon" type="image/png" href="/static/img/organization-logo.png">
-  <link rel="stylesheet" href="/static/css/dashboard.css?v=20260623w">
+  <link rel="stylesheet" href="/static/css/dashboard.css?v=20260628nav1">
   <script src="https://cdn.plot.ly/plotly-2.27.0.min.js"></script>
 </head>
 <body>
@@ -14,10 +14,6 @@
 <header class="topnav">
   <div class="topnav-brand">
     <img class="brand-logo" src="/static/img/organization-logo.png" alt="CoreLink" width="120" height="38">
-    <div>
-      <div class="brand-title">منظومة التداول الذكي</div>
-      <div class="brand-sub" id="nav-symbol">XAUUSD / H1</div>
-    </div>
   </div>
 
   <nav class="topnav-tabs" id="nav-tabs">
@@ -25,6 +21,7 @@
     <button class="tab-btn" data-tab="market">السوق</button>
     <button class="tab-btn" data-tab="analysis">تحليل السوق</button>
     <button class="tab-btn" data-tab="intelligence">محرك الذكاء التداولي المتقدم (ATIE)</button>
+    <button class="tab-btn" data-tab="ml-engine">ML & التنبؤ</button>
     <button class="tab-btn" data-tab="transparency">الشفافية والشرح</button>
     <button class="tab-btn" data-tab="historical">تحليل تاريخي</button>
     <button class="tab-btn" data-tab="trading">التداول الآلي</button>
@@ -35,6 +32,9 @@
     <button class="tab-btn" data-tab="gguf">GGUF</button>
     <button class="tab-btn" data-tab="config">الإعدادات</button>
     <button class="tab-btn" data-tab="system">حالة النظام</button>
+    <button class="tab-btn" data-tab="monitoring">المتابعة</button>
+    <button class="tab-btn" data-tab="chart-vision">الرؤية الحاسوبية</button>
+    <button class="tab-btn" data-tab="projection-history">سجل التوقعات</button>
     <button class="tab-btn" data-tab="logs">السجلات</button>
   </nav>
 
@@ -42,8 +42,10 @@
     <button class="btn btn-toggle btn-toggle-off" id="btn-toggle-auto-trade" data-running="false" title="تفعيل/تعطيل التداول الآلي (Demo)">
       تفعيل التداول الآلي
     </button>
+    <button class="btn btn-secondary btn-sm" id="btn-navbar-ml-train" data-training="false" title="بدء تدريب نماذج ML">تدريب الآن</button>
     <button class="btn btn-secondary btn-sm" id="btn-news-panel" data-visible="true" title="إخفاء/إظهار لوحة الأخبار">إخفاء الأخبار</button>
     <button type="button" id="badge-news-run" class="badge badge-click err" title="تحليل الأخبار متوقف — انقر للتشغيل الدوري">News: off</button>
+    <button class="btn btn-secondary btn-sm" id="btn-logout" title="تسجيل الخروج">خروج</button>
     <button class="btn btn-primary btn-sm" id="btn-auto-analysis" title="تحليل تلقائي فوري">تحليل تلقائي</button>
     <button class="btn-icon" id="btn-mt5-settings" title="إعدادات MT5">
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/><circle cx="12" cy="10" r="3"/></svg>
@@ -55,62 +57,6 @@
     <span id="badge-bot" class="badge info">Bot: متوقف</span>
   </div>
 </header>
-
-<!-- ═══ Sub-header bars (account + memory) ═══ -->
-<div class="header-bars-stack" id="header-bars-stack">
-<div class="account-bar" id="account-bar">
-  <div class="account-bar-head">
-    <span class="ab-title">تفاصيل الحساب</span>
-    <span class="ab-status" id="sidebar-mt5-status">غير متصل</span>
-  </div>
-  <div class="account-bar-stats">
-    <div class="ab-stat ab-stat-balance"><span class="lbl">الرصيد</span><span class="val gold" id="sb-balance">—</span></div>
-    <div class="ab-stat"><span class="lbl">Equity</span><span class="val" id="sb-equity">—</span></div>
-    <div class="ab-stat"><span class="lbl">الربح العائم</span><span class="val" id="sb-profit">—</span></div>
-    <div class="ab-stat"><span class="lbl">رقم الحساب</span><span class="val" id="sb-login">—</span></div>
-    <div class="ab-stat"><span class="lbl">السيرفر</span><span class="val xs" id="sb-server">—</span></div>
-    <div class="ab-stat"><span class="lbl">الهامش</span><span class="val" id="sb-margin">—</span></div>
-    <div class="ab-stat"><span class="lbl">الهامش الحر</span><span class="val" id="sb-free-margin">—</span></div>
-    <div class="ab-stat"><span class="lbl">الرافعة</span><span class="val" id="sb-leverage">—</span></div>
-    <div class="ab-stat"><span class="lbl">العملة</span><span class="val" id="sb-currency">—</span></div>
-  </div>
-  <div class="account-bar-actions">
-    <button type="button" class="btn btn-secondary btn-xs" id="btn-mt5-settings-bar">إعدادات MT5</button>
-    <button type="button" class="btn btn-primary btn-xs" id="btn-connect-bar">اتصال MT5</button>
-  </div>
-</div>
-
-<!-- ═══ Memory & Learning Bar ═══ -->
-<div class="memory-learning-bar" id="memory-learning-bar">
-  <div class="mlb-title" id="mlb-title" title="فتح تفاصيل الذاكرة">الذاكرة والتعلم الذاتي</div>
-  <div class="mlb-stats" id="memory-bar-stats">
-    <span class="mlb-loading muted xs">جاري التحميل...</span>
-  </div>
-  <button type="button" class="btn btn-xs btn-secondary mlb-more" id="mlb-details-btn">التفاصيل</button>
-</div>
-
-<!-- ═══ Live Decisions Bar ═══ -->
-<div class="live-decisions-bar" id="live-decisions-bar">
-  <span class="ldb-live-dot" id="ldb-live-dot" title="قرارات التحليل الحية"></span>
-  <div class="ldb-item ldb-market" id="ldb-market">
-    <span class="ldb-label">قرار تحليل السوق</span>
-    <span class="ldb-signal hold" id="ldb-market-signal">
-      <span class="sig-ar">—</span>
-      <span class="sig-en">—</span>
-    </span>
-    <span class="ldb-conf muted xs" id="ldb-market-conf">—</span>
-  </div>
-  <div class="ldb-divider" aria-hidden="true"></div>
-  <div class="ldb-item ldb-atie" id="ldb-atie">
-    <span class="ldb-label">محرك الذكاء التداولي المتقدم</span>
-    <span class="ldb-signal hold" id="ldb-atie-signal">
-      <span class="sig-ar">—</span>
-      <span class="sig-en">—</span>
-    </span>
-    <span class="ldb-conf muted xs" id="ldb-atie-conf">—</span>
-  </div>
-</div>
-</div>
 
 <div class="app-shell" id="app-shell">
   <!-- ═══ Model Monitor Sidebar (يسار الشاشة) ═══ -->
@@ -158,96 +104,256 @@
   </aside>
 
   <div class="app-main-col">
+    <!-- ═══ Sub-header bars (محاذاة العمود الأوسط بين الأشرطة الجانبية) ═══ -->
+    <div class="header-bars-stack" id="header-bars-stack">
+      <div class="account-bar" id="account-bar">
+        <div class="account-bar-head">
+          <span class="ab-title">تفاصيل الحساب</span>
+          <span class="ab-status" id="sidebar-mt5-status">غير متصل</span>
+        </div>
+        <div class="account-bar-stats">
+          <div class="ab-stat ab-stat-balance"><span class="lbl">الرصيد</span><span class="val gold" id="sb-balance">—</span></div>
+          <div class="ab-stat"><span class="lbl">Equity</span><span class="val" id="sb-equity">—</span></div>
+          <div class="ab-stat"><span class="lbl">الربح العائم</span><span class="val" id="sb-profit">—</span></div>
+          <div class="ab-stat"><span class="lbl">رقم الحساب</span><span class="val" id="sb-login">—</span></div>
+          <div class="ab-stat"><span class="lbl">السيرفر</span><span class="val xs" id="sb-server">—</span></div>
+          <div class="ab-stat"><span class="lbl">الهامش</span><span class="val" id="sb-margin">—</span></div>
+          <div class="ab-stat"><span class="lbl">الهامش الحر</span><span class="val" id="sb-free-margin">—</span></div>
+          <div class="ab-stat"><span class="lbl">الرافعة</span><span class="val" id="sb-leverage">—</span></div>
+          <div class="ab-stat"><span class="lbl">العملة</span><span class="val" id="sb-currency">—</span></div>
+        </div>
+        <div class="account-bar-actions">
+          <button type="button" class="btn btn-secondary btn-xs" id="btn-mt5-settings-bar">إعدادات MT5</button>
+          <button type="button" class="btn btn-primary btn-xs" id="btn-connect-bar">اتصال MT5</button>
+        </div>
+      </div>
+
+      <div class="memory-learning-bar" id="memory-learning-bar">
+        <div class="mlb-title" id="mlb-title" title="فتح تفاصيل الذاكرة">الذاكرة والتعلم الذاتي</div>
+        <div class="mlb-stats" id="memory-bar-stats">
+          <span class="mlb-loading muted xs">جاري التحميل...</span>
+        </div>
+        <button type="button" class="btn btn-xs btn-secondary mlb-more" id="mlb-details-btn">التفاصيل</button>
+      </div>
+
+      <div class="live-decisions-bar" id="live-decisions-bar">
+        <span class="ldb-live-dot" id="ldb-live-dot" title="قرارات التحليل الحية"></span>
+        <div class="ldb-item ldb-market" id="ldb-market">
+          <span class="ldb-label">قرار تحليل السوق</span>
+          <span class="ldb-signal hold" id="ldb-market-signal">
+            <span class="sig-ar">—</span>
+            <span class="sig-en">—</span>
+          </span>
+          <span class="ldb-conf muted xs" id="ldb-market-conf">—</span>
+        </div>
+        <div class="ldb-divider" aria-hidden="true"></div>
+        <div class="ldb-item ldb-atie" id="ldb-atie">
+          <span class="ldb-label">محرك الذكاء التداولي المتقدم</span>
+          <span class="ldb-signal hold" id="ldb-atie-signal">
+            <span class="sig-ar">—</span>
+            <span class="sig-en">—</span>
+          </span>
+          <span class="ldb-conf muted xs" id="ldb-atie-conf">—</span>
+        </div>
+        <div class="ldb-divider" aria-hidden="true"></div>
+        <div class="ldb-item ldb-ml" id="ldb-ml">
+          <span class="ldb-label">ML Ensemble</span>
+          <span class="ldb-signal hold" id="ldb-ml-signal">
+            <span class="sig-ar">—</span>
+            <span class="sig-en">—</span>
+          </span>
+          <span class="ldb-conf muted xs" id="ldb-ml-conf">—</span>
+        </div>
+        <div class="ldb-divider" aria-hidden="true"></div>
+        <div class="ldb-item ldb-anomaly" id="ldb-anomaly">
+          <span class="ldb-label">كشف الشذوذ</span>
+          <span class="ldb-anomaly-badge none" id="ldb-anomaly-badge">—</span>
+        </div>
+        <div class="ldb-divider" aria-hidden="true"></div>
+        <div class="ldb-item ldb-meta">
+          <span class="ldb-label">MTF Confluence</span>
+          <span class="ldb-meta-value" id="ldb-mtf">—</span>
+        </div>
+        <div class="ldb-divider" aria-hidden="true"></div>
+        <div class="ldb-item ldb-meta ldb-meta-wide">
+          <span class="ldb-label">أقرب خبر</span>
+          <span class="ldb-meta-value" id="ldb-event" title="">—</span>
+        </div>
+      </div>
+    </div>
+
 <main class="app-main">
   <div class="container">
 
     <!-- ═══ Overview ═══ -->
     <section id="tab-overview" class="tab-panel active">
       <div class="panel-header">
-        <h2>نظرة عامة على المنظومة</h2>
+        <div class="panel-header-start">
+          <h2>نظرة عامة على المنظومة</h2>
+          <div class="overview-header-metrics" id="overview-header-metrics">
+            <span class="header-metric-wrap header-profit-wrap">
+              <span class="header-metric-label">الربح العائم</span>
+              <span class="header-metric-value header-profit-value" id="ov-profit">—</span>
+            </span>
+            <span class="header-metric-wrap header-condition-wrap tone-neutral" id="ov-condition-wrap">
+              <span class="header-metric-label">حالة السوق</span>
+              <span class="header-metric-value" id="ov-market-condition">—</span>
+            </span>
+            <span class="header-metric-wrap tone-neutral" id="ov-regime-wrap">
+              <span class="header-metric-label">نظام السوق</span>
+              <span class="header-metric-value" id="ov-regime">—</span>
+            </span>
+            <span class="header-metric-wrap tone-neutral" id="ov-mqs-wrap">
+              <span class="header-metric-label">MQS</span>
+              <span class="header-metric-value" id="ov-mqs">—</span>
+            </span>
+            <span class="header-metric-wrap header-decision-wrap tone-neutral" id="ov-llm-decision-wrap">
+              <span class="header-metric-label">تحليل السوق</span>
+              <span class="header-metric-value" id="ov-llm-decision">—</span>
+            </span>
+            <span class="header-metric-wrap header-decision-wrap tone-neutral" id="ov-atie-decision-wrap">
+              <span class="header-metric-label">ATIE</span>
+              <span class="header-metric-value" id="ov-atie-decision">—</span>
+            </span>
+            <span class="header-metric-wrap header-inference-wrap">
+              <span class="header-metric-label">وقت الاستدلال</span>
+              <span class="header-metric-value header-inference-value" id="ov-inference-time">—</span>
+            </span>
+            <span class="header-metric-wrap header-decision-wrap tone-neutral" id="ov-vision-decision-wrap">
+              <span class="header-metric-label">الرؤية الحاسوبية</span>
+              <span class="header-metric-value header-vision-bilingual" id="ov-vision-decision">
+                <span class="vision-ar">—</span>
+                <span class="vision-sep"> / </span>
+                <span class="vision-en">—</span>
+              </span>
+            </span>
+            <span class="header-metric-wrap header-decision-wrap tone-neutral" id="ov-ml-decision-wrap">
+              <span class="header-metric-label">ML Ensemble</span>
+              <span class="header-metric-value header-vision-bilingual" id="ov-ml-decision">
+                <span class="vision-ar">—</span>
+                <span class="vision-sep"> / </span>
+                <span class="vision-en">—</span>
+              </span>
+            </span>
+          </div>
+        </div>
         <div class="actions">
           <button class="btn btn-primary" id="btn-analyze-overview">تحليل فوري</button>
           <button class="btn btn-primary" id="btn-connect">اتصال MT5</button>
           <button class="btn btn-secondary" id="btn-refresh-all">تحديث الكل</button>
         </div>
       </div>
-      <div class="grid grid-3 stats-row">
-        <div class="stat-card accent-gold"><div class="stat-label">السعر</div><div class="stat-value" id="ov-price">—</div><div class="stat-sub" id="ov-spread"></div></div>
-        <div class="stat-card"><div class="stat-label">حالة السوق</div><div class="stat-value sm" id="ov-condition">—</div></div>
-        <div class="stat-card accent-green"><div class="stat-label">الربح العائم</div><div class="stat-value" id="ov-profit">—</div><div class="stat-sub" id="ov-margin"></div></div>
-      </div>
-      <div class="grid grid-2 stats-row" style="margin-top:.5rem">
-        <div class="stat-card"><div class="stat-label">MTF Confluence</div><div class="stat-value sm" id="ov-mtf">—</div></div>
-        <div class="stat-card"><div class="stat-label">أقرب خبر</div><div class="stat-value sm" id="ov-event">—</div></div>
-      </div>
       <div class="overview-stack">
-        <div class="glass-panel chart-panel-wide overview-row-full">
-          <div class="chart-panel-header">
-            <div class="chart-panel-header-start">
-              <span class="chart-panel-heading">مخطط السعر</span>
-              <span class="chart-meta-chip accent" id="chart-symbol">—</span>
-              <span class="chart-meta-chip" id="chart-session">—</span>
+        <!-- الصف الأول: مخطط السعر | مخطط السعر المستقبلي -->
+        <div class="overview-grid-row overview-charts-row">
+          <div class="glass-panel chart-panel-wide overview-col overview-col-chart">
+            <div class="chart-panel-header">
+              <div class="chart-panel-header-start">
+                <span class="chart-panel-heading">مخطط السعر</span>
+                <span class="chart-meta-chip accent" id="chart-symbol">—</span>
+                <span class="chart-meta-chip price" id="chart-price">—</span>
+                <span class="chart-meta-chip spread muted xs" id="chart-spread"></span>
+                <span class="chart-meta-chip" id="chart-session">—</span>
+                <span class="chart-meta-chip condition" id="chart-condition">—</span>
+              </div>
+              <div class="chart-tf-group" id="chart-tf-group" role="group" aria-label="الإطار الزمني">
+                <button type="button" class="chart-tf-btn" data-tf="M1">1m</button>
+                <button type="button" class="chart-tf-btn active" data-tf="M5">5m</button>
+                <button type="button" class="chart-tf-btn" data-tf="M15">15m</button>
+                <button type="button" class="chart-tf-btn" data-tf="M30">30m</button>
+                <button type="button" class="chart-tf-btn" data-tf="H1">1h</button>
+                <button type="button" class="chart-tf-btn" data-tf="H4">4h</button>
+                <button type="button" class="chart-tf-btn" data-tf="D1">1D</button>
+                <button type="button" class="chart-tf-btn" data-tf="W1">1W</button>
+              </div>
+              <button type="button" class="btn btn-xs" id="btn-chart-refresh">تحديث</button>
             </div>
-            <div class="chart-tf-group" id="chart-tf-group" role="group" aria-label="الإطار الزمني">
-              <button type="button" class="chart-tf-btn" data-tf="M1">1m</button>
-              <button type="button" class="chart-tf-btn" data-tf="M5">5m</button>
-              <button type="button" class="chart-tf-btn" data-tf="M15">15m</button>
-              <button type="button" class="chart-tf-btn" data-tf="M30">30m</button>
-              <button type="button" class="chart-tf-btn" data-tf="H1">1h</button>
-              <button type="button" class="chart-tf-btn" data-tf="H4">4h</button>
-              <button type="button" class="chart-tf-btn" data-tf="D1">1D</button>
-              <button type="button" class="chart-tf-btn" data-tf="W1">1W</button>
-            </div>
-            <button type="button" class="btn btn-xs" id="btn-chart-refresh">تحديث</button>
+            <div id="price-chart" class="overview-chart-pane"></div>
           </div>
-          <div id="price-chart"></div>
+
+          <div class="glass-panel overview-col overview-col-chart" id="overview-projection-chart-panel">
+            <div class="chart-panel-header chart-panel-header-compact">
+              <div class="chart-panel-header-start">
+                <span class="chart-panel-heading">مخطط السعر المستقبلي</span>
+                <span class="muted xs">Future Price Projection</span>
+              </div>
+              <div class="chart-panel-header-actions projection-header-actions">
+                <button type="button" class="btn btn-xs" id="btn-projection-refresh" title="إعادة حساب التوقعات">تحديث</button>
+                <button type="button" class="btn btn-xs btn-projection-details" id="btn-projection-history" title="سجل التوقعات والأداء">التفاصيل</button>
+              </div>
+            </div>
+            <div id="overview-projection-summary" class="projection-summary projection-summary-compact"></div>
+            <div id="overview-projection-chart" class="projection-chart-wrap overview-chart-pane">
+              <div class="chart-placeholder">يظهر بعد تشغيل التحليل الفوري</div>
+            </div>
+          </div>
         </div>
 
-        <div class="glass-panel overview-row-full">
-          <div class="panel-title">نتيجة التحليل <span class="muted xs">(مكافئ لـ python main.py --mode analyze)</span></div>
-          <div id="overview-analyze-summary" class="analyze-summary empty">
-            <p class="muted">اضغط <strong>تحليل فوري</strong> لتشغيل التحليل الكامل (LLM + ATIE)</p>
-          </div>
-          <div id="overview-decisions" class="decision-comparison grid grid-2" style="margin-top:1rem;display:none">
-            <div class="decision-card">
-              <div class="decision-card-header">
-                <span class="decision-card-title">قرار تحليل السوق</span>
-                <span class="muted xs">(LLM)</span>
-              </div>
-              <div id="overview-market-signal" class="signal-box hold compact">
-                <div class="signal-label">
-                  <span class="sig-ar">—</span>
-                  <span class="sig-en">—</span>
+        <!-- الصف الثاني: نتيجة التحليل | ML + الشذوذ + التحليل المستقبلي -->
+        <div class="overview-grid-row overview-details-row">
+          <div class="glass-panel overview-col overview-col-details">
+            <div class="panel-title">نتيجة التحليل</div>
+            <div id="overview-analyze-summary" class="analyze-summary empty">
+              <p class="muted">اضغط <strong>تحليل فوري</strong> لتشغيل التحليل الكامل (LLM + ATIE)</p>
+            </div>
+            <div id="overview-decisions" class="decision-comparison grid grid-2" style="margin-top:1rem;display:none">
+              <div class="decision-card">
+                <div class="decision-card-header">
+                  <span class="decision-card-title">قرار تحليل السوق</span>
+                  <span class="muted xs">LLM</span>
                 </div>
-                <div class="confidence-bar"><div class="confidence-fill" style="width:0%"></div></div>
-                <p class="decision-confidence muted xs">الثقة: —</p>
+                <div id="overview-market-signal" class="signal-box hold compact">
+                  <div class="signal-label">
+                    <span class="sig-ar">—</span>
+                    <span class="sig-en">—</span>
+                  </div>
+                  <div class="confidence-bar"><div class="confidence-fill" style="width:0%"></div></div>
+                  <p class="decision-confidence muted xs">الثقة: —</p>
+                </div>
+                <div id="overview-market-levels" class="decision-levels"></div>
+              </div>
+              <div class="decision-card">
+                <div class="decision-card-header">
+                  <span class="decision-card-title">قرار محرك الذكاء التداولي المتقدم</span>
+                  <span class="muted xs">ATIE</span>
+                </div>
+                <div id="overview-atie-signal" class="signal-box hold compact">
+                  <div class="signal-label">
+                    <span class="sig-ar">—</span>
+                    <span class="sig-en">—</span>
+                  </div>
+                  <div class="confidence-bar"><div class="confidence-fill" style="width:0%"></div></div>
+                  <p class="decision-confidence muted xs">الثقة: —</p>
+                </div>
+                <div id="overview-atie-levels" class="decision-levels"></div>
               </div>
             </div>
-            <div class="decision-card">
-              <div class="decision-card-header">
-                <span class="decision-card-title">قرار محرك الذكاء التداولي المتقدم</span>
-                <span class="muted xs">(ATIE)</span>
-              </div>
-              <div id="overview-atie-signal" class="signal-box hold compact">
-                <div class="signal-label">
-                  <span class="sig-ar">—</span>
-                  <span class="sig-en">—</span>
-                </div>
-                <div class="confidence-bar"><div class="confidence-fill" style="width:0%"></div></div>
-                <p class="decision-confidence muted xs">الثقة: —</p>
-              </div>
-            </div>
+            <div id="overview-decision-conflict" class="decision-conflict-banner" style="display:none"></div>
           </div>
-          <div id="overview-decision-conflict" class="decision-conflict-banner" style="display:none"></div>
-        </div>
 
-        <div class="glass-panel overview-row-full" id="overview-projection-panel" style="display:none">
-          <div class="panel-title">مخطط السعر المستقبلي <span class="muted xs">Future Price Projection</span></div>
-          <div id="overview-projection-summary" class="projection-summary"></div>
-          <div id="overview-projection-chart" class="projection-chart-wrap"></div>
-          <div id="overview-projection-candles" class="projection-candles grid grid-3"></div>
-          <div id="overview-projection-scenarios" class="projection-scenarios grid grid-2" style="margin-top:1rem"></div>
-          <div id="overview-projection-explanation" class="projection-explanation muted xs" style="margin-top:.75rem"></div>
+          <div class="glass-panel overview-col overview-col-details" id="overview-future-insights-panel">
+            <div class="overview-insights-section" id="overview-ml-section">
+              <div class="panel-title">ملخص توقعات ML <span class="muted xs">Machine Learning Summary</span></div>
+              <div id="overview-ml-summary" class="ml-overview-strip">
+                <p class="muted xs">يظهر بعد تشغيل التحليل</p>
+              </div>
+            </div>
+            <div class="overview-insights-section" id="overview-anomaly-section">
+              <div class="panel-title">كشف الشذوذ <span class="anomaly-badge none" id="overview-anomaly-severity">—</span></div>
+              <div id="overview-anomaly-list" class="anomaly-list">
+                <p class="muted xs">يظهر بعد تشغيل التحليل</p>
+              </div>
+            </div>
+            <div class="overview-insights-section" id="overview-projection-details" style="display:none">
+              <div class="panel-title">التحليل المستقبلي <span class="muted xs">Future Analysis</span></div>
+              <div id="overview-projection-candles" class="projection-candles grid grid-3"></div>
+              <div id="overview-projection-scenarios" class="projection-scenarios grid grid-2" style="margin-top:1rem"></div>
+              <div id="overview-projection-explanation" class="projection-explanation muted xs" style="margin-top:.75rem"></div>
+            </div>
+            <div id="overview-future-empty" class="overview-insights-empty muted">
+              <p class="xs">شغّل <strong>تحليل فوري</strong> لعرض توقعات ML والشذوذ والتحليل المستقبلي</p>
+            </div>
+          </div>
         </div>
 
         <div class="glass-panel overview-row-full">
@@ -291,12 +397,18 @@
       <div class="glass-panel" id="analysis-workflow-panel" style="margin-bottom:1rem">
         <div class="panel-title">مسار التحليل <span class="muted xs" id="analysis-progress-label">—</span></div>
         <div class="progress-bar"><div class="progress-fill" id="analysis-progress-fill" style="width:0%"></div></div>
-        <div class="workflow-stages" id="analysis-stages"></div>
+        <div class="workflow-pointer" id="analysis-workflow-pointer" hidden></div>
+        <div class="workflow-stages timeline" id="analysis-stages"></div>
       </div>
       <div class="analysis-main-column">
           <div class="panel-title analysis-column-title">تحليل السوق</div>
           <div class="grid grid-2 analysis-prompt-grid">
             <div class="glass-panel">
+              <div id="analysis-context-bar" class="analysis-context-bar" hidden>
+                <span class="regime-badge" id="regime-badge">—</span>
+                <span class="mqs-badge" id="mqs-badge" title="جودة السوق">MQS —</span>
+                <span class="stability-badge" id="stability-badge" title="استقرار الإشارة">●</span>
+              </div>
               <div id="analysis-signal" class="signal-box hold">
                 <div class="signal-label">HOLD</div>
                 <div class="confidence-bar"><div class="confidence-fill" style="width:0%"></div></div>
@@ -306,6 +418,16 @@
               <div id="analysis-explanation" class="signal-explanation-box">
                 <p class="muted">سيظهر الشرح بعد اكتمال التحليل...</p>
               </div>
+              <div id="analysis-risk-warnings" class="analysis-risk-warnings" hidden></div>
+              <div id="confidence-breakdown" class="confidence-breakdown" hidden>
+                <div class="panel-title xs">توزيع الثقة</div>
+                <div id="conf-bars" class="conf-bars"></div>
+              </div>
+              <div id="analysis-delta" class="analysis-delta muted xs" hidden></div>
+              <details class="explain-tree-details" id="analysis-explain-tree-wrap" hidden style="margin-top:.75rem">
+                <summary class="muted xs">شجرة تفسير القرار (Explainable AI)</summary>
+                <div id="analysis-explain-tree" class="explain-tree"></div>
+              </details>
               <div id="analysis-signal-cards" class="signal-cards-grid"></div>
               <div id="analysis-trade-result" class="trade-result-box" style="display:none;margin-top:1rem"></div>
               <details class="analysis-raw-details" style="margin-top:1rem">
@@ -331,6 +453,10 @@
               <div id="analysis-reasoning" class="reasoning-list"></div>
             </div>
           </div>
+          <div class="glass-panel" style="margin-top:1rem" id="analysis-ml-panel">
+            <div class="panel-title">ML · الشذوذ · بيانات خارجية</div>
+            <div id="analysis-ml-inline" class="ml-inline-grid muted"><p>يظهر بعد التحليل</p></div>
+          </div>
       </div>
     </section>
 
@@ -342,14 +468,27 @@
           <button class="btn btn-primary" id="btn-atie-analyze">تحليل ATIE</button>
           <button class="btn btn-secondary" id="btn-atie-continuous" data-active="false">عمل مستمر</button>
           <button class="btn btn-secondary" id="btn-refresh-intelligence">تحديث</button>
+          <button class="btn btn-secondary" id="btn-atie-backtest">Backtest ATIE</button>
         </div>
+      </div>
+      <div class="glass-panel" id="atie-backtest-progress" style="display:none;margin-top:1rem">
+        <div class="panel-title">تقدم ATIE Backtest</div>
+        <div class="progress-bar"><div class="progress-fill" id="atie-backtest-fill" style="width:0%"></div></div>
+        <p class="muted xs" id="atie-backtest-msg">—</p>
+      </div>
+      <div class="glass-panel" id="atie-decision-meta-panel" style="margin-top:1rem;display:none">
+        <div class="panel-title">قرار موحّد (Decision Engine)</div>
+        <div id="atie-decision-meta-body" class="atie-grid"></div>
+        <div id="atie-decision-warnings" style="margin-top:.75rem"></div>
+        <div id="atie-decision-votes" style="margin-top:.75rem"></div>
       </div>
       <div class="grid grid-3" id="intelligence-stats"></div>
 
       <div class="glass-panel" id="atie-workflow-panel" style="margin-top:1rem">
         <div class="panel-title">مسار التحليل <span class="muted xs" id="atie-progress-label">—</span></div>
         <div class="progress-bar"><div class="progress-fill" id="atie-progress-fill" style="width:0%"></div></div>
-        <div class="workflow-stages" id="atie-stages"></div>
+        <div class="workflow-pointer" id="atie-workflow-pointer" hidden></div>
+        <div class="workflow-stages timeline" id="atie-stages"></div>
       </div>
 
       <div class="glass-panel atie-empty-state" id="atie-empty-state" style="margin-top:1rem">
@@ -369,7 +508,16 @@
           <button class="atie-tab-btn" data-atie-tab="behavioral">سلوكي</button>
           <button class="atie-tab-btn" data-atie-tab="structural">هيكلي</button>
           <button class="atie-tab-btn" data-atie-tab="patterns">الأنماط</button>
+          <button class="atie-tab-btn" data-atie-tab="layers">مساهمة الطبقات</button>
+          <button class="atie-tab-btn" data-atie-tab="mtf">MTF</button>
+          <button class="atie-tab-btn" data-atie-tab="knowledge">المعرفة</button>
           <button class="atie-tab-btn" data-atie-tab="decision">القرار</button>
+          <button class="atie-tab-btn" data-atie-tab="ev">EV / Kelly</button>
+          <button class="atie-tab-btn" data-atie-tab="calibration">المعايرة</button>
+          <button class="atie-tab-btn" data-atie-tab="performance">الأداء</button>
+          <button class="atie-tab-btn" data-atie-tab="session">الجلسة</button>
+          <button class="atie-tab-btn" data-atie-tab="fusion">القرار الموحّد</button>
+          <button class="atie-tab-btn" data-atie-tab="audit">تدقيق القرار</button>
           <button class="atie-tab-btn" data-atie-tab="learning">التعلم</button>
         </div>
         <div class="atie-tab-content active" id="atie-tab-discoveries"></div>
@@ -378,8 +526,24 @@
         <div class="atie-tab-content" id="atie-tab-behavioral"></div>
         <div class="atie-tab-content" id="atie-tab-structural"></div>
         <div class="atie-tab-content" id="atie-tab-patterns"></div>
+        <div class="atie-tab-content" id="atie-tab-layers"></div>
+        <div class="atie-tab-content" id="atie-tab-mtf"></div>
+        <div class="atie-tab-content" id="atie-tab-knowledge"></div>
         <div class="atie-tab-content" id="atie-tab-decision"></div>
+        <div class="atie-tab-content" id="atie-tab-ev"></div>
+        <div class="atie-tab-content" id="atie-tab-calibration"></div>
+        <div class="atie-tab-content" id="atie-tab-performance"></div>
+        <div class="atie-tab-content" id="atie-tab-session"></div>
+        <div class="atie-tab-content" id="atie-tab-fusion"></div>
+        <div class="atie-tab-content" id="atie-tab-audit"></div>
         <div class="atie-tab-content" id="atie-tab-learning"></div>
+      </div>
+
+      <div class="glass-panel" id="atie-global-performance" style="margin-top:1rem">
+        <div class="panel-title">أداء ATIE و المعايرة (مباشر)</div>
+        <div id="atie-global-performance-body" class="atie-grid"></div>
+        <div id="atie-reliability-chart" class="atie-reliability-chart"></div>
+        <div id="atie-performance-timeline" class="atie-performance-timeline"></div>
       </div>
 
       <div class="panel-title intelligence-knowledge-title">قاعدة المعرفة التكيفية</div>
@@ -396,6 +560,143 @@
       <div class="glass-panel" style="margin-top:1rem">
         <div class="panel-title">قواعد متعلّمة</div>
         <div id="intelligence-rules"></div>
+      </div>
+    </section>
+
+    <!-- ═══ ML Engine & Prediction ═══ -->
+    <section id="tab-ml-engine" class="tab-panel">
+      <div class="panel-header">
+        <h2>محرك التعلم الآلي — ML & التنبؤ</h2>
+        <p class="muted xs panel-subtitle">sklearn · LSTM · CNN · Transformer · RL · Rolling Window</p>
+        <div class="actions">
+          <button class="btn btn-primary" id="btn-ml-train">تدريب الآن</button>
+          <button class="btn btn-secondary" id="btn-ml-incremental">تحديث سريع</button>
+          <button class="btn btn-secondary" id="btn-ml-promote">نشر Staging</button>
+          <button class="btn btn-secondary" id="btn-ml-predict">تنبؤ فوري</button>
+          <button class="btn btn-secondary" onclick="loadMLEngine()">تحديث</button>
+        </div>
+      </div>
+
+      <div class="glass-panel" id="ml-train-progress" style="display:none;margin-bottom:1rem">
+        <div class="panel-title">تقدم التدريب</div>
+        <div class="progress-bar"><div class="progress-fill" id="ml-train-fill" style="width:0%"></div></div>
+        <p class="muted xs" id="ml-train-msg">—</p>
+      </div>
+
+      <div class="glass-panel ml-crossref-banner">
+        <p class="muted xs">عرض تقني للمطورين والمحللين — آلية المعالجة والتدريب والاستنتاج. للتفسير المبسط لصانع القرار راجع
+          <button type="button" class="btn-link-inline" onclick="switchToTab('transparency')">الشفافية والشرح</button>.</p>
+      </div>
+
+      <div class="grid grid-4 ml-stats-grid" id="ml-stats-grid">
+        <div class="stat-card"><div class="muted">النماذج المحمّلة</div><div class="stat-value" id="ml-stat-models">—</div></div>
+        <div class="stat-card"><div class="muted">آخر تدريب</div><div class="stat-value xs" id="ml-stat-trained">—</div></div>
+        <div class="stat-card"><div class="muted">الميزات</div><div class="stat-value" id="ml-stat-features">—</div></div>
+        <div class="stat-card"><div class="muted">جودة المسار</div><div class="stat-value" id="ml-stat-health">—</div></div>
+      </div>
+
+      <div class="glass-panel" style="margin-top:1rem" id="ml-health-panel">
+        <div class="panel-title">صحة مسار ML — تتبع الإصلاحات والنواقص</div>
+        <p class="muted xs panel-subtitle">Pipeline v3 · MTF · Meta-Labels · Deploy Gate · Champion/Challenger</p>
+        <div id="ml-health-categories" class="ml-health-categories muted xs" style="margin-bottom:.5rem"></div>
+        <div class="grid grid-2" style="margin-top:.75rem">
+          <div>
+            <div id="ml-health-score" class="ml-health-score">—</div>
+            <div id="ml-health-meta" class="muted xs" style="margin-top:.5rem">—</div>
+          </div>
+          <div id="ml-health-checks" class="ml-health-checks"><p class="muted xs">يظهر بعد التدريب أو التحديث</p></div>
+        </div>
+        <div id="ml-wf-chart" class="ml-plotly-chart" style="margin-top:1rem;height:220px"></div>
+      </div>
+
+      <div class="grid grid-2" style="margin-top:1rem">
+        <div class="glass-panel" id="ml-critical-panel">
+          <div class="panel-title">Critical / High — التقييم والنشر</div>
+          <div id="ml-deploy-status" class="info-list" style="margin-top:.75rem"><p class="muted xs">Staging → Production · تكاليف</p></div>
+          <div id="ml-meta-model-box" class="info-list" style="margin-top:.75rem"><p class="muted xs">Meta-Model منفصل</p></div>
+          <div id="ml-deploy-gate" class="info-list" style="margin-top:.75rem"><p class="muted xs">Deploy Gate · Sharpe · PF</p></div>
+          <div id="ml-champion-box" class="info-list" style="margin-top:.75rem"><p class="muted xs">Champion vs Challenger</p></div>
+          <div id="ml-monte-carlo" class="info-list" style="margin-top:.75rem"><p class="muted xs">Monte Carlo Bootstrap</p></div>
+          <div id="ml-purged-kfold" class="info-list" style="margin-top:.75rem"><p class="muted xs">Purged K-Fold CV</p></div>
+        </div>
+        <div class="glass-panel" id="ml-medium-panel">
+          <div class="panel-title">Medium — ميزات احترافية</div>
+          <div id="ml-pro-features-grid" class="ml-pro-grid"><p class="muted xs">MTF · SMC · Regime · News</p></div>
+          <div id="ml-trading-metrics" class="info-list" style="margin-top:.75rem"><p class="muted xs">Trading Metrics (Backtest)</p></div>
+        </div>
+      </div>
+
+      <div class="grid grid-2" style="margin-top:1rem">
+        <div class="glass-panel">
+          <div class="panel-title">SHAP — أهمية الميزات</div>
+          <div id="ml-shap-chart" class="ml-plotly-chart" style="min-height:260px"><p class="muted xs">يظهر بعد التدريب</p></div>
+        </div>
+        <div class="glass-panel">
+          <div class="panel-title">Drift Monitor — انحراف الميزات</div>
+          <div id="ml-drift-status" class="info-list"><p class="muted xs">مقارنة live vs baseline</p></div>
+          <div id="ml-drift-list" class="ml-health-checks" style="margin-top:.5rem"></div>
+        </div>
+      </div>
+
+      <div class="glass-panel" style="margin-top:1rem">
+        <div class="panel-title">Experiment Log — سجل التجارب</div>
+        <div id="ml-experiments-list" class="info-list"><p class="muted xs">يظهر بعد التدريب</p></div>
+      </div>
+
+      <div class="glass-panel ml-flow-panel" style="margin-top:1rem">
+        <div class="panel-title">خريطة المسار — 8 مراحل (ماذا ↔ كيف)</div>
+        <div class="ml-flow-track" id="ml-flow-track"><div class="loading"><div class="spinner"></div></div></div>
+      </div>
+
+      <div class="grid grid-2 ml-charts-grid" style="margin-top:1rem">
+        <div class="glass-panel ml-chart-panel">
+          <div class="panel-title">دقة النماذج (آخر تدريب)</div>
+          <div id="ml-chart-accuracy" class="ml-plotly-chart"><p class="muted xs">يظهر بعد التدريب</p></div>
+        </div>
+        <div class="glass-panel ml-chart-panel">
+          <div class="panel-title">توزيع أصوات Ensemble</div>
+          <div id="ml-chart-votes" class="ml-plotly-chart"><p class="muted xs">يظهر بعد التنبؤ</p></div>
+        </div>
+      </div>
+
+      <div class="ml-pipeline-wrap" id="ml-pipeline-wrap">
+        <div class="panel-title" style="margin-top:1.25rem">مسار محرك ML — من القراءة إلى الاستنتاج</div>
+        <p class="muted xs panel-subtitle">ماذا يقرأ؟ كيف يقرأ؟ ماذا يتعلم؟ كيف يتعلم؟ ماذا يفهم؟ كيف يفهم؟ ماذا يستنتج؟ كيف يستنتج؟</p>
+        <div class="ml-pipeline" id="ml-pipeline"><div class="loading"><div class="spinner"></div></div></div>
+      </div>
+
+      <div class="panel-title" style="margin-top:1.25rem">التشغيل الحي والمخرجات</div>
+      <div class="grid grid-2" style="margin-top:.5rem">
+        <div class="glass-panel">
+          <div class="panel-title">إشارة ML الحالية</div>
+          <div id="ml-signal-box" class="signal-box hold">
+            <div class="signal-label">HOLD</div>
+            <div class="confidence-bar"><div class="confidence-fill" style="width:0%"></div></div>
+            <p class="muted xs" id="ml-signal-conf">الثقة: —</p>
+          </div>
+          <div id="ml-votes-list" class="ml-votes-list" style="margin-top:1rem"></div>
+          <div id="ml-rl-box" class="ml-rl-box muted xs" style="margin-top:.75rem"></div>
+        </div>
+        <div class="glass-panel">
+          <div class="panel-title">بيانات خارجية</div>
+          <div id="ml-external-data" class="info-list"><div class="loading"><div class="spinner"></div></div></div>
+        </div>
+      </div>
+
+      <div class="grid grid-2" style="margin-top:1rem">
+        <div class="glass-panel">
+          <div class="panel-title">كشف الشذوذ <span class="anomaly-badge none" id="ml-anomaly-severity">—</span></div>
+          <div id="ml-anomaly-list" class="anomaly-list"><p class="muted">لا بيانات بعد</p></div>
+        </div>
+        <div class="glass-panel">
+          <div class="panel-title">نتائج آخر تدريب</div>
+          <div id="ml-training-results" class="ml-training-table"><p class="muted">لم يُدرَّب بعد — اضغط «تدريب الآن»</p></div>
+        </div>
+      </div>
+
+      <div class="glass-panel" style="margin-top:1rem">
+        <div class="panel-title">دمج ML في القرار النهائي</div>
+        <div id="ml-fusion-info" class="info-list muted"><p>يظهر بعد تشغيل تحليل السوق</p></div>
       </div>
     </section>
 
@@ -525,28 +826,73 @@
     <!-- ═══ Transparency / الشفافية والشرح ═══ -->
     <section id="tab-transparency" class="tab-panel">
       <div class="panel-header">
-        <h2>الشفافية والشرح — ماذا تعلّم النظام؟ ماذا فهم؟ ولماذا قرّر؟</h2>
+        <h2>الشفافية والشرح</h2>
+        <p class="muted xs panel-subtitle">ماذا تعلّم؟ ماذا فهم؟ ولماذا قرّر؟ — تفسير مبسط لصانع القرار</p>
         <div class="actions">
+          <button class="btn btn-secondary btn-sm" onclick="switchToTab('ml-engine')">التفاصيل التقنية (ML)</button>
           <button class="btn btn-primary" onclick="loadTransparency()">تحديث</button>
         </div>
       </div>
-      <div class="grid-3" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:1rem">
-        <div class="glass-panel">
-          <h3>🧠 ماذا تعلّم النظام</h3>
+      <div class="glass-panel transparency-intro">
+        <p class="xs muted">هذا القسم يشرح <strong>ماذا حدث ولماذا</strong> بلغة واضحة. آلية المعالجة الداخلية (كيف يقرأ/يتعلم/يستنتج) موجودة في
+          <button type="button" class="btn-link-inline" onclick="switchToTab('ml-engine')">محرك ML والتنبؤ</button>.</p>
+      </div>
+      <div class="grid-3 transparency-cards" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:1rem">
+        <div class="glass-panel transparency-card">
+          <div class="transparency-card-head">
+            <span class="transparency-icon learn" aria-hidden="true">🎓</span>
+            <div>
+              <h3 class="transparency-card-title">ماذا تعلّم النظام</h3>
+              <p class="muted xs transparency-card-desc">ما اكتسبه النموذج من الصفقات والأنماط والقواعد</p>
+            </div>
+          </div>
+          <div id="xai-learned-narrative" class="transparency-narrative"></div>
           <div id="xai-learned"><div class="loading"><div class="spinner"></div></div></div>
         </div>
-        <div class="glass-panel">
-          <h3>👁️ ماذا فهم النظام</h3>
+        <div class="glass-panel transparency-card">
+          <div class="transparency-card-head">
+            <span class="transparency-icon understand" aria-hidden="true">🔍</span>
+            <div>
+              <h3 class="transparency-card-title">ماذا فهم النظام</h3>
+              <p class="muted xs transparency-card-desc">المعنى المستخلص من السوق والبيانات الحالية</p>
+            </div>
+          </div>
+          <div id="xai-understood-narrative" class="transparency-narrative"></div>
           <div id="xai-understood"><div class="loading"><div class="spinner"></div></div></div>
         </div>
-        <div class="glass-panel">
-          <h3>⚖️ لماذا اتُّخذ القرار</h3>
+        <div class="glass-panel transparency-card">
+          <div class="transparency-card-head">
+            <span class="transparency-icon decide" aria-hidden="true">⚖️</span>
+            <div>
+              <h3 class="transparency-card-title">لماذا اتُّخذ القرار</h3>
+              <p class="muted xs transparency-card-desc">المبرر المنطقي وراء الإشارة النهائية</p>
+            </div>
+          </div>
+          <div id="xai-why-narrative" class="transparency-narrative"></div>
           <div id="xai-why"><div class="loading"><div class="spinner"></div></div></div>
         </div>
       </div>
+      <div class="glass-panel transparency-training-panel" style="margin-top:1rem">
+        <div class="transparency-card-head">
+          <span class="transparency-icon train" aria-hidden="true">🎓</span>
+          <div>
+            <h3 class="transparency-card-title">تدريب — تفاصيل آخر عملية تدريب ML</h3>
+            <p class="muted xs transparency-card-desc">التاريخ، حجم البيانات، الدقة، والتحسينات — ملخص لصانع القرار</p>
+          </div>
+        </div>
+        <div id="xai-training-narrative" class="transparency-narrative"></div>
+        <div id="xai-training"><div class="loading"><div class="spinner"></div></div></div>
+        <div id="xai-training-chart" class="ml-plotly-chart" style="margin-top:.75rem"></div>
+      </div>
       <div class="glass-panel" style="margin-top:1rem">
-        <h3>📊 التحليل الكمّي المتقدم (Bayesian · Monte Carlo · Regime)</h3>
+        <h3 class="transparency-card-title">التحليل الكمّي المتقدم</h3>
+        <p class="muted xs transparency-card-desc">Bayesian · Monte Carlo · Regime</p>
         <div id="xai-quant"><div class="loading"><div class="spinner"></div></div></div>
+      </div>
+      <div class="glass-panel" style="margin-top:1rem">
+        <h3 class="transparency-card-title">ملخص ML في القرار</h3>
+        <p class="muted xs transparency-card-desc">نظرة مبسطة — للتفاصيل الكاملة انتقل إلى محرك ML</p>
+        <div id="xai-ml"><div class="loading"><div class="spinner"></div></div></div>
       </div>
     </section>
 
@@ -554,11 +900,35 @@
     <section id="tab-backtests" class="tab-panel">
       <div class="panel-header">
         <h2>الاختبار الخلفي</h2>
-        <div class="actions">
-          <button class="btn btn-primary" id="btn-run-backtest">تشغيل Backtest</button>
-          <button class="btn btn-secondary" id="btn-run-walkforward">Walk-Forward</button>
-          <button class="btn btn-secondary" onclick="loadBacktests()">تحديث النتائج</button>
+        <p class="muted xs panel-subtitle">LLM (بطيء) · ML (سريع) · ATIE (طبقات) · Walk-Forward</p>
+      </div>
+
+      <div class="grid grid-3" style="margin-bottom:1rem">
+        <div class="glass-panel">
+          <div class="panel-title">Backtest LLM <span class="muted xs">(GGUF)</span></div>
+          <div class="actions" style="margin-top:.5rem">
+            <button class="btn btn-primary" id="btn-run-backtest">تشغيل LLM</button>
+            <button class="btn btn-secondary" id="btn-run-walkforward">Walk-Forward LLM</button>
+          </div>
         </div>
+        <div class="glass-panel">
+          <div class="panel-title">Backtest ML <span class="muted xs">(sklearn / LSTM / CNN)</span></div>
+          <div class="actions" style="margin-top:.5rem">
+            <button class="btn btn-primary" id="btn-run-ml-backtest">تشغيل ML</button>
+            <button class="btn btn-secondary" id="btn-run-ml-walkforward">Walk-Forward ML</button>
+          </div>
+        </div>
+        <div class="glass-panel">
+          <div class="panel-title">Backtest ATIE <span class="muted xs">(طبقات ATIE)</span></div>
+          <div class="actions" style="margin-top:.5rem">
+            <button class="btn btn-primary" id="btn-run-atie-backtest">تشغيل ATIE</button>
+            <button class="btn btn-secondary" id="btn-run-atie-walkforward">Walk-Forward ATIE</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="actions" style="margin-bottom:1rem">
+        <button class="btn btn-secondary" onclick="loadBacktests()">تحديث النتائج</button>
       </div>
       <div class="glass-panel" id="backtest-progress-panel" style="display:none;margin-bottom:1rem">
         <div class="panel-title">تقدم Backtest</div>
@@ -566,6 +936,10 @@
         <p class="muted" id="backtest-progress-msg">—</p>
       </div>
       <div id="backtests-list"></div>
+      <div class="glass-panel" style="margin-top:1rem;display:none" id="backtest-wf-card">
+        <div class="panel-title">قطع Walk-Forward</div>
+        <div class="table-wrap" id="backtest-wf-table"></div>
+      </div>
       <div class="glass-panel" style="margin-top:1rem;display:none" id="backtest-trades-card">
         <div class="panel-title">تفاصيل الصفقات</div>
         <div class="table-wrap" id="backtest-trades-table"></div>
@@ -686,10 +1060,358 @@
         <h2>حالة النظام والنواقص</h2>
         <button class="btn btn-secondary" onclick="loadSystemHealth()">تحديث</button>
       </div>
+      <div id="system-health-summary" class="system-health-summary"></div>
       <div class="grid grid-3" id="system-health-grid"></div>
       <div class="glass-panel" style="margin-top:1rem">
         <div class="panel-title">هيكل المشروع</div>
         <div id="modules-list"></div>
+      </div>
+    </section>
+
+    <!-- ═══ Monitoring Dashboard ═══ -->
+    <section id="tab-monitoring" class="tab-panel">
+      <div class="panel-header">
+        <div class="panel-header-start">
+          <h2>المتابعة الشاملة</h2>
+          <p class="muted xs panel-subtitle">مصادر البيانات · ML · البوت · الإشعارات · السياق · سجل العمليات</p>
+        </div>
+        <div class="actions">
+          <button class="btn btn-secondary" id="btn-monitoring-refresh">تحديث سريع</button>
+          <button class="btn btn-primary" id="btn-monitoring-probe">فحص المصادر</button>
+        </div>
+      </div>
+      <div id="monitoring-summary" class="system-health-summary"></div>
+
+      <div class="monitor-section-title">مصادر البيانات الخارجية</div>
+      <div class="grid grid-3" id="monitor-external-grid"></div>
+
+      <div class="grid grid-2 monitoring-split">
+        <div class="glass-panel">
+          <div class="panel-title">جودة ML & Backtest</div>
+          <div id="monitor-ml-panel" class="monitor-detail-panel"><p class="muted">—</p></div>
+        </div>
+        <div class="glass-panel">
+          <div class="panel-title">حزمة السياق (LLM / أخبار / تحليل)</div>
+          <div id="monitor-context-panel" class="monitor-detail-panel"><p class="muted">—</p></div>
+        </div>
+      </div>
+
+      <div class="grid grid-2 monitoring-split">
+        <div class="glass-panel">
+          <div class="panel-title">التداول الآلي</div>
+          <div id="monitor-bot-panel" class="monitor-detail-panel"><p class="muted">—</p></div>
+          <div class="actions" style="margin-top:.75rem">
+            <button class="btn btn-secondary btn-xs" onclick="switchToTab('trading')">فتح تبويب التداول</button>
+          </div>
+        </div>
+        <div class="glass-panel">
+          <div class="panel-title">الإشعارات (Telegram)</div>
+          <div id="monitor-notify-panel" class="monitor-detail-panel"><p class="muted">—</p></div>
+          <div class="actions" style="margin-top:.75rem">
+            <button type="button" class="btn btn-primary btn-xs" id="monitor-telegram-test">اختبار Telegram</button>
+            <button class="btn btn-secondary btn-xs" onclick="switchToTab('memory')">إعداد Telegram</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="glass-panel" style="margin-top:1rem">
+        <div class="panel-title">صيانة سجل العمليات (Ops Log)</div>
+        <div id="monitor-ops-panel" class="monitor-detail-panel"><p class="muted">—</p></div>
+        <div class="actions monitor-ops-actions">
+          <button type="button" class="btn btn-secondary btn-xs" id="monitor-ops-trim">أرشفة (2000 رسالة)</button>
+          <button type="button" class="btn btn-secondary btn-xs" id="monitor-ops-clear">مسح الرسائل</button>
+          <button type="button" class="btn btn-secondary btn-xs" id="monitor-ops-clear-all">مسح الكل</button>
+          <button type="button" class="btn btn-primary btn-xs" id="monitor-ops-export">تصدير JSON</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ═══ Chart Vision ═══ -->
+    <section id="tab-chart-vision" class="tab-panel">
+      <div class="panel-header">
+        <div class="panel-header-start">
+          <h2>الرؤية الحاسوبية — Chart Vision</h2>
+          <p class="muted xs panel-subtitle">تحليل مباشر من MT5 (OHLCV) · بدون صور أو لقطات شاشة · إطار افتراضي M5</p>
+        </div>
+        <div class="actions vision-actions-row">
+          <label class="vision-tf-label muted xs">إطار الرؤية
+            <select id="vision-timeframe" class="vision-tf-select">
+              <option value="M1">M1</option>
+              <option value="M5" selected>M5</option>
+              <option value="M15">M15</option>
+              <option value="M30">M30</option>
+              <option value="H1">H1</option>
+              <option value="H4">H4</option>
+              <option value="D1">D1</option>
+            </select>
+          </label>
+          <button type="button" class="btn btn-secondary btn-xs" id="btn-vision-tf-save">حفظ الإطار</button>
+          <button class="btn btn-primary" id="btn-vision-refresh">تحديث من MT5</button>
+          <button class="btn btn-secondary" onclick="loadChartVision()">تحديث اللوحة</button>
+        </div>
+      </div>
+
+      <div class="vision-hero-grid">
+        <div class="glass-panel vision-decision-card" id="vision-decision-card">
+          <div class="vision-decision-header">
+            <span class="vision-eye-icon" aria-hidden="true">👁️</span>
+            <div>
+              <div class="panel-title">القرار البصري الحالي</div>
+              <p class="muted xs" id="vision-decision-sub">في انتظار التحليل...</p>
+            </div>
+          </div>
+          <div class="vision-bilingual-signal hold" id="vision-hero-signal">
+            <span class="sig-ar">انتظار</span>
+            <span class="sig-en">HOLD</span>
+          </div>
+          <div class="confidence-bar vision-conf-bar"><div class="confidence-fill" id="vision-hero-conf-fill" style="width:0%"></div></div>
+          <p class="vision-hero-conf-text muted xs" id="vision-hero-conf-text">الثقة: —</p>
+          <div class="vision-badges" id="vision-hero-badges"></div>
+          <p class="vision-reason-text" id="vision-hero-reason">—</p>
+        </div>
+        <div class="glass-panel vision-snapshot-panel">
+          <div class="panel-title">شموع MT5 المباشرة — مصدر التحليل</div>
+          <div class="vision-snapshot-wrap" id="vision-live-chart">
+            <p class="muted xs">تُحمَّل مباشرة من MT5 عند التحديث</p>
+          </div>
+          <p class="muted xs" id="vision-snapshot-meta">مصدر البيانات: MT5 مباشر · بدون صور وسيطة</p>
+        </div>
+      </div>
+
+      <div class="grid grid-6 vision-kpi-grid" id="vision-kpi-grid">
+        <div class="stat-card vision-kpi-card">
+          <div class="muted xs">استقرار الإشارة</div>
+          <div class="stat-value" id="vision-kpi-stability">—</div>
+          <div class="vision-kpi-bar"><div class="vision-kpi-fill" id="vision-kpi-stability-fill"></div></div>
+        </div>
+        <div class="stat-card vision-kpi-card">
+          <div class="muted xs">مستوى التعارض</div>
+          <div class="stat-value" id="vision-kpi-conflict">—</div>
+          <div class="vision-kpi-bar conflict"><div class="vision-kpi-fill" id="vision-kpi-conflict-fill"></div></div>
+        </div>
+        <div class="stat-card vision-kpi-card">
+          <div class="muted xs">نظام السوق</div>
+          <div class="stat-value xs" id="vision-kpi-regime">—</div>
+        </div>
+        <div class="stat-card vision-kpi-card">
+          <div class="muted xs">وضع القرار</div>
+          <div class="stat-value xs" id="vision-kpi-mode">—</div>
+        </div>
+        <div class="stat-card vision-kpi-card">
+          <div class="muted xs">OpenCV / CNN</div>
+          <div class="stat-value xs" id="vision-kpi-health">—</div>
+        </div>
+        <div class="stat-card vision-kpi-card">
+          <div class="muted xs">عمر الإشارة</div>
+          <div class="stat-value xs" id="vision-kpi-age">—</div>
+        </div>
+      </div>
+
+      <div class="grid grid-4 vision-stats-grid" id="vision-stats-grid">
+        <div class="stat-card"><div class="muted">حالة المحرك</div><div class="stat-value xs" id="vision-stat-enabled">—</div></div>
+        <div class="stat-card"><div class="muted">CNN</div><div class="stat-value xs" id="vision-stat-cnn">—</div></div>
+        <div class="stat-card"><div class="muted">الإجماع الجماعي</div><div class="stat-value xs" id="vision-stat-crowd">—</div></div>
+        <div class="stat-card"><div class="muted">آخر تحليل</div><div class="stat-value xs" id="vision-stat-time">—</div></div>
+      </div>
+
+      <div class="grid grid-2 vision-analysis-grid">
+        <div class="glass-panel">
+          <div class="panel-title">تفصيل الثقة — Confidence Breakdown</div>
+          <div id="vision-confidence-box" class="info-list"><p class="muted">—</p></div>
+        </div>
+        <div class="glass-panel">
+          <div class="panel-title">مساهمة المكونات — Vision Breakdown</div>
+          <div id="vision-breakdown-box" class="vision-breakdown-chart"><p class="muted">—</p></div>
+        </div>
+        <div class="glass-panel">
+          <div class="panel-title">نظام السوق — Regime</div>
+          <div id="vision-regime-box" class="info-list"><p class="muted">—</p></div>
+        </div>
+        <div class="glass-panel">
+          <div class="panel-title">كشف الشذوذ — Anomaly Gate</div>
+          <div id="vision-anomaly-box" class="info-list"><p class="muted">—</p></div>
+        </div>
+        <div class="glass-panel">
+          <div class="panel-title">محاذاة MTF — Multi-Timeframe</div>
+          <div id="vision-mtf-box" class="info-list"><p class="muted">—</p></div>
+        </div>
+        <div class="glass-panel">
+          <div class="panel-title">Backtest &amp; Calibration &amp; Feedback</div>
+          <div id="vision-backtest-box" class="info-list"><p class="muted">—</p></div>
+          <div class="actions vision-actions-inline" style="margin-top:.5rem">
+            <button type="button" class="btn btn-secondary btn-xs" id="btn-vision-backtest">تشغيل Backtest</button>
+            <button type="button" class="btn btn-secondary btn-xs" id="btn-vision-train-cnn">تدريب CNN</button>
+          </div>
+        </div>
+        <div class="glass-panel">
+          <div class="panel-title">CNN — حالة التدريب</div>
+          <div id="vision-cnn-train-box" class="info-list"><p class="muted">PyTorch غير مفعّل أو لا أوزان</p></div>
+        </div>
+        <div class="glass-panel">
+          <div class="panel-title">Feedback — توصيات الضبط</div>
+          <div id="vision-feedback-box" class="info-list"><p class="muted">—</p></div>
+          <div class="actions vision-actions-inline" style="margin-top:.5rem">
+            <button type="button" class="btn btn-secondary btn-xs" id="btn-vision-apply-feedback">تطبيق التوصيات</button>
+          </div>
+        </div>
+        <div class="glass-panel">
+          <div class="panel-title">RL &amp; جدولة Backtest</div>
+          <div id="vision-rl-scheduler-box" class="info-list"><p class="muted">—</p></div>
+        </div>
+        <div class="glass-panel">
+          <div class="panel-title">الاتجاه البصري</div>
+          <div id="vision-trend-box" class="info-list"><p class="muted">—</p></div>
+        </div>
+        <div class="glass-panel">
+          <div class="panel-title">قراءة الحجم البصرية</div>
+          <div id="vision-volume-box" class="info-list"><p class="muted">—</p></div>
+        </div>
+        <div class="glass-panel">
+          <div class="panel-title">الأنماط المكتشفة</div>
+          <div id="vision-patterns-box" class="vision-pattern-list"><p class="muted">لا أنماط بعد</p></div>
+        </div>
+        <div class="glass-panel">
+          <div class="panel-title">دعم ومقاومة بصرية</div>
+          <div id="vision-sr-box" class="info-list"><p class="muted">—</p></div>
+        </div>
+        <div class="glass-panel">
+          <div class="panel-title">تحليل معاكس — Contrarian</div>
+          <div id="vision-contrarian-box" class="info-list"><p class="muted">—</p></div>
+        </div>
+        <div class="glass-panel">
+          <div class="panel-title">الرؤية مقابل الإجماع</div>
+          <div id="vision-vs-crowd-box" class="vision-vs-crowd"><p class="muted">—</p></div>
+        </div>
+        <div class="glass-panel">
+          <div class="panel-title">شبكة CNN (إن وُجدت)</div>
+          <div id="vision-cnn-box" class="info-list"><p class="muted">PyTorch غير مفعّل أو لا أوزان</p></div>
+        </div>
+        <div class="glass-panel">
+          <div class="panel-title">إحصائيات المصفوفة السعرية</div>
+          <div id="vision-matrix-box" class="info-list"><p class="muted">—</p></div>
+        </div>
+      </div>
+
+      <div class="grid grid-2" style="margin-top:1rem">
+        <div class="glass-panel">
+          <div class="panel-title">تأثير الرؤية على القرار النهائي</div>
+          <div id="vision-fusion-box" class="info-list"><p class="muted">يظهر بعد دمج الإشارات</p></div>
+        </div>
+        <div class="glass-panel">
+          <div class="panel-title">إعدادات المحرك</div>
+          <div id="vision-config-box" class="info-list"><p class="muted">—</p></div>
+        </div>
+      </div>
+
+      <div class="glass-panel" style="margin-top:1rem">
+        <div class="panel-title">أسباب القرار — تفصيل كامل</div>
+        <ul class="vision-reasons-list" id="vision-reasons-list"><li class="muted">—</li></ul>
+      </div>
+
+      <div class="glass-panel" style="margin-top:1rem">
+        <div class="panel-title">سجل التحليلات — History Trace</div>
+        <div class="table-wrap" id="vision-history-table"><p class="muted xs">—</p></div>
+      </div>
+
+      <div class="glass-panel" style="margin-top:1rem">
+        <div class="panel-title">طبقات الرسم على الشارت</div>
+        <div id="vision-overlays-box" class="vision-overlay-chips"><p class="muted xs">—</p></div>
+      </div>
+    </section>
+
+    <!-- ═══ Projection History ═══ -->
+    <section id="tab-projection-history" class="tab-panel projection-history-embed">
+      <div class="panel-header">
+        <div class="panel-header-start">
+          <h2>سجل توقعات السعر المستقبلي</h2>
+          <p class="muted xs panel-subtitle">مقارنة التوقعات بالواقع — التعلم التكراري — تطور الأداء</p>
+        </div>
+      </div>
+
+      <section class="glass-panel ph-filters">
+        <div class="ph-filter-row">
+          <label>الأصل
+            <input type="text" id="filter-symbol" placeholder="XAUUSD">
+          </label>
+          <label>الإطار
+            <select id="filter-timeframe">
+              <option value="">الكل</option>
+              <option value="M5">M5</option>
+              <option value="M15">M15</option>
+              <option value="M30">M30</option>
+              <option value="H1">H1</option>
+              <option value="H4">H4</option>
+              <option value="D1">D1</option>
+            </select>
+          </label>
+          <label>من تاريخ
+            <input type="date" id="filter-from">
+          </label>
+          <label>إلى تاريخ
+            <input type="date" id="filter-to">
+          </label>
+          <label>النتيجة
+            <select id="filter-result">
+              <option value="">الكل</option>
+              <option value="win">رابح</option>
+              <option value="loss">خاسر</option>
+              <option value="partial">جزئي</option>
+              <option value="pending">معلّق</option>
+            </select>
+          </label>
+          <button type="button" class="btn btn-primary btn-xs" id="btn-apply-filters">تطبيق</button>
+        </div>
+      </section>
+
+      <section class="ph-stats grid grid-4" id="ph-summary">
+        <div class="ph-stat-card"><div class="ph-stat-val" id="stat-total">—</div><div class="ph-stat-lbl">إجمالي التوقعات</div></div>
+        <div class="ph-stat-card"><div class="ph-stat-val positive" id="stat-wins">—</div><div class="ph-stat-lbl">رابحة</div></div>
+        <div class="ph-stat-card"><div class="ph-stat-val negative" id="stat-losses">—</div><div class="ph-stat-lbl">خاسرة</div></div>
+        <div class="ph-stat-card"><div class="ph-stat-val" id="stat-accuracy">—</div><div class="ph-stat-lbl">دقة تراكمية</div></div>
+      </section>
+
+      <section class="glass-panel ph-chart-panel">
+        <div class="panel-title">تطور دقة التوقعات</div>
+        <div id="ph-performance-chart" class="ph-chart-wrap"></div>
+      </section>
+
+      <section class="glass-panel ph-table-panel">
+        <div class="panel-title">سجل التوقعات التفصيلي</div>
+        <div class="ph-table-wrap">
+          <table class="ph-table" id="ph-predictions-table">
+            <thead>
+              <tr>
+                <th>التاريخ</th>
+                <th>الأصل</th>
+                <th>الإطار</th>
+                <th>النوع</th>
+                <th>الإصدار</th>
+                <th>الثقة</th>
+                <th>التطابق</th>
+                <th>النتيجة</th>
+                <th>تحسينات</th>
+              </tr>
+            </thead>
+            <tbody id="ph-predictions-body">
+              <tr><td colspan="9" class="muted">جاري التحميل...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="glass-panel ph-improvements-panel">
+        <div class="panel-title">سجل التحسينات على النموذج</div>
+        <div id="ph-improvements-list" class="ph-improvements-list">
+          <p class="muted xs">جاري التحميل...</p>
+        </div>
+      </section>
+
+      <div class="ph-modal" id="ph-detail-modal" hidden>
+        <div class="ph-modal-backdrop" data-close-modal></div>
+        <div class="ph-modal-card glass-panel">
+          <button type="button" class="ph-modal-close" data-close-modal>&times;</button>
+          <div id="ph-detail-content"></div>
+        </div>
       </div>
     </section>
 
@@ -894,6 +1616,7 @@
 <!-- Toast -->
 <div class="toast-container" id="toast-container"></div>
 
-<script src="/static/js/dashboard.js?v=20260623w"></script>
+<script src="/static/js/projection_history.js?v=20260625embed"></script>
+<script src="/static/js/dashboard.js?v=20260628final"></script>
 </body>
 </html>

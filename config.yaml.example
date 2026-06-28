@@ -18,6 +18,7 @@ model:
   explain_max_tokens: 100
   compact_prompt: true
   use_few_shot: false
+  preload_on_start: true
 mt5:
   login: 0
   password: ""
@@ -43,6 +44,7 @@ upgrades:
   ensemble: false
   mtf_enabled: true
   mtf_min_confluence: 50
+  volatility_adaptive: true
 notifications:
   enabled: false
   telegram_token: ''
@@ -60,6 +62,11 @@ scheduler:
   daily_report_minute: 0
 security:
   use_keyring: true
+  dashboard:
+    enabled: true
+    username: admin
+    password: ""
+    session_hours: 24
 backup:
   enabled: true
   hour: 0
@@ -73,7 +80,7 @@ backtesting:
   profit_threshold: 0.002
   step: 5
   start_idx: 50
-  walk_forward: false
+  walk_forward: true
   window_days: 30
   test_days: 7
 logging:
@@ -84,6 +91,7 @@ web:
   host: 127.0.0.1
   port: 8080
   threaded: true
+  chart_default_timeframe: M5
 performance:
   threading_enabled: true
   max_workers: 4
@@ -93,6 +101,13 @@ learning:
   max_patterns: 100
   min_occurrences: 3
   min_confidence: 0.55
+projection_tracker:
+  enabled: true
+  settings:
+    ohlc_tolerance_pct: 0.003
+    match_win_threshold: 0.65
+    max_records: 500
+    max_improvements: 200
 historical_analysis:
   bars_12m: 8760
   bars_24m: 17520
@@ -115,6 +130,8 @@ intelligence_engine:
   enabled: true
   auto_trade: false
   min_confidence: 0.55
+  prediction_horizon_hours: 4
+  self_learning_threshold_pct: 0.05
   pause_on_poor_performance: true
   min_win_rate: 0.35
   min_trades_for_pause: 5
@@ -123,3 +140,195 @@ intelligence_engine:
     max_patterns: 200
     min_occurrences: 3
     min_confidence: 0.55
+    pattern_decay_days: 90
+    calibration_min_samples: 8
+  kelly_sizing_enabled: false
+  kelly_max_risk_pct: 1.5
+  backtest:
+    bars_history: 3000
+    initial_capital: 1000
+    risk_per_trade: 0.5
+    start_idx: 200
+    future_bars: 12
+    step: 10
+    min_confidence: 0.55
+    lookback_bars: 280
+    walk_forward: false
+    window_days: 30
+    test_days: 7
+decision_engine:
+  enabled: true
+  buy_threshold: 0.62
+  sell_threshold: 0.38
+  vision_override_min_conf: 0.72
+  stability_enabled: true
+  direction_change_threshold: 0.12
+  probabilistic_conflict_resolution: true
+  mqs_hold_threshold: 25
+  mqs_trade_threshold: 35
+  auto_trade_gate_enabled: true
+  block_on_high_warnings: true
+  calibration_enabled: true
+  calibration_min_trades: 8
+  calibration_lookback: 50
+  snapshot_cache: true
+  dynamic_levels_enabled: true
+  weights:
+    atie: 0.30
+    llm: 0.25
+    ml: 0.20
+    vision: 0.15
+    rl: 0.05
+    quant: 0.05
+  engine_weights:
+    atie: 0.30
+    llm: 0.22
+    quant: 0.14
+    ml: 0.12
+    rl: 0.06
+    vision: 0.08
+    news: 0.08
+chart_vision_engine:
+  enabled: true
+  timeframe: M5
+  mt5_direct_only: true
+  use_rendered_image: false
+  use_cnn: false
+  refresh_interval_sec: 60
+  model_dir: ./data/vision_models
+  snapshot_dir: ./data/vision_snapshots
+  render_bars: 120
+  min_confidence: 0.52
+  override_threshold: 0.72
+  contrarian_min_score: 0.58
+  allow_contrarian_override: true
+  block_override_on_anomaly: true
+  confidence_decay_tau_sec: 120
+  low_volume_confidence_cap: 0.48
+  history_path: ./data/vision_history.json
+  mtf_enabled: true
+  mtf_timeframes: [M15, H1, H4, D1, W1]
+  apply_backtest_calibration: true
+  calibration_mode: auto
+  isotonic_min_samples: 30
+  auto_apply_feedback: false
+  backtest_schedule:
+    enabled: false
+    interval_hours: 24
+    auto_apply_feedback: false
+  backtest:
+    future_bars: 10
+    profit_threshold: 0.0015
+    step: 5
+    max_bars: 2000
+    output_path: ./data/vision_backtest.json
+  cnn_train:
+    epochs: 12
+    max_samples: 400
+    batch_size: 16
+    learning_rate: 0.001
+    future_bars: 10
+    profit_threshold: 0.0015
+  save_snapshots: false
+analysis:
+  min_bars: 50
+external_data:
+  cache_ttl_sec: 600
+  stale_ok_sec: 86400
+  yahoo_range: 1mo
+  yahoo_fail_cooldown_sec: 900
+  mt5_tick_timeout_sec: 8
+  dxy_enabled: true
+  gc_futures_enabled: true
+  timeout_sec: 12
+ml_engine:
+  enabled: true
+  inject_llm_prompt: true
+  model_dir: ./data/ml_models
+  future_bars: 10
+  profit_threshold: 0.002
+  labeling_mode: triple_barrier
+  atr_sl_mult: 1.5
+  atr_tp_mult: 3.0
+  wf_embargo_bars: 10
+  rolling_window_bars: 5000
+  test_split: 0.2
+  min_confidence: 0.55
+  ensemble_mode: majority_vote
+  primary_model: random_forest
+  sklearn_models:
+    - random_forest
+    - gradient_boosting
+  deep_models:
+    - lstm
+    - cnn
+    - transformer
+  deep_epochs: 30
+  auto_retrain: true
+  retrain_mode: full
+  retrain_day: sunday
+  retrain_hour: 2
+  retrain_minute: 0
+  reinforcement_learning:
+    enabled: true
+    algorithm: auto
+    episodes: 50
+    use_policy_network: true
+    model_path: ./data/ml_models/rl_agent.json
+  mtf:
+    enabled: true
+    timeframes: [H4, D1]
+  pro_features:
+    enabled: true
+  use_meta_labels: true
+  separate_meta_model: true
+  meta_model:
+    enabled: true
+    min_probability: 0.55
+  transaction_costs:
+    spread_pips: 2.0
+    slippage_pct: 0.0001
+    commission_pct: 0.00005
+    pip_value_pct: 0.0001
+  deploy_gate:
+    enforce: true
+    allow_first_deploy: true
+    min_sharpe: 0.5
+    min_profit_factor: 1.1
+    min_trades: 10
+    min_win_rate: 40
+  drift:
+    z_threshold: 2.5
+    psi_threshold: 0.2
+    auto_retrain_on_drift: false
+    retrain_mode: full
+    check_interval_sec: 3600
+    min_features_for_retrain: 3
+  hpo:
+    enabled: false
+    n_trials: 20
+    timeout_sec: 120
+  incremental:
+    enabled: true
+    bars: 800
+  tracking:
+    enabled: true
+    mlflow: true
+    experiment_name: tr_ml_engine
+    log_artifacts: false
+  backtest:
+    bars_history: 5000
+    step: 5
+    start_idx: 50
+    min_confidence: 0.55
+    walk_forward: true
+    window_days: 30
+    test_days: 7
+    retrain_if_missing: true
+    train_split: 0.7
+anomaly_detection:
+  enabled: true
+  z_threshold: 3.0
+  volume_spike_ratio: 3.0
+  return_window: 50
+  pause_trading_on_critical: true

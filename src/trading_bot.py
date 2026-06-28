@@ -7,6 +7,7 @@ import time
 from datetime import datetime
 from typing import Any, Optional
 
+import numpy as np
 from loguru import logger
 
 
@@ -279,12 +280,35 @@ class TradingBot:
                     else:
                         signal = model.analyze_market(prompt, entry_price=float(row["close"]))
 
+                    llm_signal = dict(signal)
+                    vision_signal = None
+                    if config.get("chart_vision_engine", {}).get("enabled", True):
+                        try:
+                            from src.chart_vision_engine import ChartVisionEngine
+                            vision_signal = ChartVisionEngine.get(config).analyze(
+                                df, row, symbol=symbol, timeframe=tf,
+                                crowd_context={
+                                    "llm_signal": llm_signal,
+                                    "atie_report": atie_report,
+                                    "mtf_data": mtf_data,
+                                },
+                            )
+                            self.state["vision_signal"] = vision_signal
+                        except Exception as ve:  # noqa: BLE001
+                            logger.debug(f"Bot vision: {ve}")
+
                     if atie_report.get("enabled"):
-                        signal = atie_runner.fuse_signal(atie_report, signal)
-                        # استكمال SL/TP من خطة ATIE عند غيابها من LLM (إصلاح P6)
+                        from src.signal_fusion import fuse_signals
+                        signal = fuse_signals(
+                            llm_signal, atie_report,
+                            vision_signal=vision_signal,
+                        )
                         from src.analysis_pipeline import _enrich_signal_from_atie
                         signal = _enrich_signal_from_atie(signal, atie_report)
                         signal["_atie_report"] = atie_report
+                    elif vision_signal and vision_signal.get("enabled"):
+                        from src.signal_fusion import _apply_vision_layer
+                        signal = _apply_vision_layer(llm_signal, vision_signal)
 
                     self.state["last_signal"] = signal
                     self.state["cycles"] += 1
@@ -430,8 +454,27 @@ class BacktestJob:
             self.state["message"] = "تشغيل Backtest..."
             self.state["progress"] = 40
 
+            from src.ml_backtester import _bars_per_day
+
             if walk_forward:
-                report = backtester.run_with_walk_forward(df)
+                wf = backtester.run_with_walk_forward(
+                    df,
+                    window_days=bt_cfg.get("window_days", 30),
+                    test_days=bt_cfg.get("test_days", 7),
+                    bars_per_day=_bars_per_day(tf),
+                )
+                report = {
+                    "backtest_type": "llm_walk_forward",
+                    "walk_forward": True,
+                    "segment_count": wf.get("segment_count", 0),
+                    "segments": wf.get("segments", []),
+                }
+                if wf.get("segments"):
+                    avg_wr = np.mean([s.get("metrics", {}).get("win_rate", 0) for s in wf["segments"]])
+                    avg_sharpe = np.mean([s.get("metrics", {}).get("sharpe_ratio", 0) for s in wf["segments"]])
+                    report["نسبة الربح %"] = f"{avg_wr:.1f}%"
+                    report["Sharpe Ratio"] = f"{avg_sharpe:.2f}"
+                backtester._save_report(report)
             else:
                 report = backtester.run(df)
 

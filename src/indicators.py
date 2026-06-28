@@ -56,6 +56,7 @@ def add_technical_indicators(df: pd.DataFrame) -> pd.DataFrame:
     # ─── 4. Bollinger Bands ───────────────────────────────
     sma20 = df["close"].rolling(20).mean()
     std20 = df["close"].rolling(20).std()
+    df["BB_Middle"] = sma20
     df["BB_Upper"] = sma20 + 2 * std20
     df["BB_Lower"] = sma20 - 2 * std20
     df["BB_Width"] = (df["BB_Upper"] - df["BB_Lower"]) / sma20
@@ -190,16 +191,19 @@ def create_training_labels(
     return df
 
 
-def get_market_condition(df: pd.DataFrame) -> str:
+def get_market_condition(df: pd.DataFrame, row: pd.Series | None = None) -> str:
     """
-    تصنيف الحالة العامة للسوق بناءً على آخر شمعة.
+    تصنيف الحالة العامة للسوق بناءً على آخر شمعة مغلقة (أو row مُمرَّر).
 
     Returns:
         "trending_up" | "trending_down" | "ranging" | "volatile"
     """
-    row = df.iloc[-1]
+    if row is None:
+        row = get_closed_candle_row(df)
 
-    atr_ma   = df["ATR"].rolling(50).mean().iloc[-1]
+    atr_idx = df.index.get_loc(row.name) if row.name in df.index else len(df) - 2
+    atr_slice = df["ATR"].iloc[: atr_idx + 1]
+    atr_ma = atr_slice.rolling(50).mean().iloc[-1]
     is_volatile = row["ATR"] > atr_ma * 1.5
 
     if is_volatile:
@@ -363,3 +367,42 @@ def enrich_advanced_indicators(df: pd.DataFrame) -> pd.DataFrame:
     ich = calculate_ichimoku(df)
     df["Ichimoku_Cloud"] = ich["cloud_signal"]
     return df
+
+
+# الحد الأدنى لجلب الشموع — SMA_200 يحتاج ~200 صفاً صالحاً بعد dropna
+LIVE_MARKET_MIN_BARS = 400
+INDICATOR_WARMUP_BARS = 200
+
+
+def get_closed_candle_row(df: pd.DataFrame) -> pd.Series:
+    """آخر شمعة مغلقة (قبل الشمعة الجارية) مع fallback آمن."""
+    if df is None or len(df) == 0:
+        raise ValueError("لا توجد بيانات سوق")
+    return df.iloc[-2] if len(df) >= 2 else df.iloc[-1]
+
+
+def prepare_live_market_frame(
+    symbol: str,
+    timeframe: str,
+    bars: int = LIVE_MARKET_MIN_BARS,
+) -> pd.DataFrame:
+    """جلب بيانات MT5 وحساب المؤشرات للاستدلال الحي."""
+    from src.data_fetcher import fetch_historical_data
+
+    need = max(int(bars), LIVE_MARKET_MIN_BARS)
+    last_len = 0
+    for _ in range(4):
+        df = fetch_historical_data(symbol, timeframe, bars=need)
+        if df is None or len(df) < 50:
+            raise ValueError(f"بيانات MT5 غير كافية ({len(df) if df is not None else 0} شمعة)")
+        df = add_technical_indicators(df)
+        df = enrich_advanced_indicators(df)
+        from src.ml_features import apply_ml_feature_pipeline
+        df = apply_ml_feature_pipeline(df)
+        last_len = len(df)
+        if last_len >= 2:
+            return df
+        need = min(max(need * 2, LIVE_MARKET_MIN_BARS + 200), 3000)
+    raise ValueError(
+        f"بيانات غير كافية بعد المؤشرات ({last_len} صف من {need} شمعة) — تحقق من اتصال MT5"
+    )
