@@ -1,12 +1,10 @@
 """
-ml_train_job.py — تشغيل `python main.py --mode train-ml` في الخلفية.
+ml_train_job.py — تشغيل تدريب ML في خيط خلفي (متوازي).
 """
 
 from __future__ import annotations
 
 import json
-import subprocess
-import sys
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -21,11 +19,10 @@ DEFAULT_META = ROOT / "data" / "ml_models" / "training_meta.json"
 
 
 class MLTrainJob:
-    """تشغيل تدريب ML عبر سطر الأوامر دون حجب واجهة الويب."""
+    """تدريب ML في خيط — لا يحجب لوحة التحكم."""
 
     def __init__(self) -> None:
         self._thread: Optional[threading.Thread] = None
-        self._proc: Optional[subprocess.Popen] = None
         self.state: dict[str, Any] = {
             "running": False,
             "progress": 0,
@@ -36,6 +33,8 @@ class MLTrainJob:
             "result": None,
             "started_at": None,
             "finished_at": None,
+            "job_type": "ml_train",
+            "engine": "ml",
         }
 
     def get_status(self) -> dict:
@@ -48,15 +47,11 @@ class MLTrainJob:
         if self.state["running"]:
             return False, "التدريب قيد التشغيل"
 
-        cmd = [sys.executable, str(ROOT / "main.py"), "--mode", "train-ml", "--config", config_path]
-        if bars:
-            cmd.extend(["--bars", str(bars)])
-
         self.state.update({
             "running": True,
             "progress": 5,
             "message": "جاري بدء التدريب...",
-            "command": " ".join(cmd),
+            "command": f"train-ml bars={bars or 'default'}",
             "output": [],
             "error": None,
             "result": None,
@@ -65,60 +60,39 @@ class MLTrainJob:
         })
         self._thread = threading.Thread(
             target=self._run,
-            args=(cmd,),
+            args=(config_path, bars),
             daemon=True,
             name="MLTrainJob",
         )
         self._thread.start()
         return True, "بدأ تدريب ML"
 
-    def _run(self, cmd: list[str]) -> None:
-        lines: list[str] = []
+    def _run(self, config_path: str, bars: Optional[int]) -> None:
+        import importlib
+        import yaml
+
         try:
             self.state["message"] = "جاري التدريب..."
-            self._proc = subprocess.Popen(
-                cmd,
-                cwd=str(ROOT),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
-            assert self._proc.stdout is not None
-            for line in self._proc.stdout:
-                text = line.rstrip()
-                if text:
-                    lines.append(text)
-                    self.state["output"] = lines[-80:]
-                    if any(k in text for k in ("✅", "اكتمل", "جاهزة", "Walk-Forward")):
-                        self.state["progress"] = min(95, self.state["progress"] + 8)
-                    else:
-                        self.state["progress"] = min(90, self.state["progress"] + 1)
-
-            code = self._proc.wait()
-            self.state["output"] = lines
-
-            if code == 0:
-                self.state["progress"] = 100
-                self.state["message"] = "اكتمل التدريب"
-                self.state["result"] = self._load_training_meta()
-                logger.info("✅ اكتمل تدريب ML من لوحة التحكم")
-            else:
-                tail = "\n".join(lines[-6:]) if lines else ""
-                self.state["error"] = f"فشل التدريب (رمز الخروج {code})"
-                self.state["message"] = self.state["error"]
-                if tail:
-                    self.state["error"] += f"\n{tail}"
-                logger.error(self.state["error"])
-        except Exception as e:  # noqa: BLE001
-            self.state["error"] = str(e)
-            self.state["message"] = f"فشل: {e}"
-            logger.error(f"فشل تشغيل تدريب ML: {e}")
+            self.state["progress"] = 15
+            cfg = yaml.safe_load((ROOT / config_path).read_text(encoding="utf-8")) or {}
+            symbol = cfg.get("trading", {}).get("symbol", "XAUUSD")
+            main_mod = importlib.import_module("main")
+            self.state["progress"] = 30
+            main_mod.run_train_ml(cfg, symbol, bars=bars)
+            self.state["progress"] = 100
+            self.state["message"] = "اكتمل التدريب"
+            self.state["result"] = self._load_training_meta()
+            logger.info("✅ اكتمل تدريب ML")
+        except SystemExit as exc:
+            self.state["error"] = str(exc) or "فشل التدريب"
+            self.state["message"] = self.state["error"]
+        except Exception as exc:  # noqa: BLE001
+            self.state["error"] = str(exc)
+            self.state["message"] = f"فشل: {exc}"
+            logger.error(f"فشل تدريب ML: {exc}")
         finally:
             self.state["running"] = False
             self.state["finished_at"] = datetime.now().isoformat()
-            self._proc = None
 
     @staticmethod
     def _load_training_meta() -> Optional[dict]:

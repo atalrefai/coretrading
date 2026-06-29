@@ -438,19 +438,28 @@ class QuantAnalysisEngine:
         evidence = []
 
         row = df.iloc[-2] if len(df) > 2 else df.iloc[-1]
+        from src.indicators import row_scalar
         active = []
         if "RSI" in df.columns:
-            if row["RSI"] < 30:
+            rsi = row_scalar(row, "RSI", default=50.0)
+            if rsi < 30:
                 active.append(("RSI<30 (تشبّع بيعي)", df["RSI"] < 30))
-            elif row["RSI"] > 70:
+            elif rsi > 70:
                 active.append(("RSI>70 (تشبّع شرائي)", df["RSI"] > 70))
         if "MACD_Hist" in df.columns:
-            active.append(("MACD إيجابي" if row["MACD_Hist"] > 0 else "MACD سلبي",
-                           (df["MACD_Hist"] > 0) if row["MACD_Hist"] > 0 else (df["MACD_Hist"] <= 0)))
-        if "Trend" in df.columns and row.get("Trend", 0) != 0:
-            up = row["Trend"] > 0
-            active.append(("اتجاه صاعد (EMA)" if up else "اتجاه هابط (EMA)",
-                           (df["Trend"] > 0) if up else (df["Trend"] < 0)))
+            macd_pos = row_scalar(row, "MACD_Hist") > 0
+            active.append((
+                "MACD إيجابي" if macd_pos else "MACD سلبي",
+                (df["MACD_Hist"] > 0) if macd_pos else (df["MACD_Hist"] <= 0),
+            ))
+        if "Trend" in df.columns:
+            trend = row_scalar(row, "Trend")
+            if trend != 0:
+                up = trend > 0
+                active.append((
+                    "اتجاه صاعد (EMA)" if up else "اتجاه هابط (EMA)",
+                    (df["Trend"] > 0) if up else (df["Trend"] < 0),
+                ))
 
         for label, mask in active:
             mask = mask & fwd_up.notna()

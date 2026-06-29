@@ -25,6 +25,7 @@ from src.atie_decision import (
 )
 from src.atie_plugins import run_registered_layers
 from src.atie_calibration import build_reliability_diagram, calibrate_confidence
+from src.atie_pattern_fast import discover_patterns_fast, discover_patterns_legacy, pattern_layer_config
 from src.indicators import detect_candle_patterns, find_support_resistance
 
 
@@ -52,6 +53,8 @@ class AdvancedTradingIntelligenceEngine:
         self.knowledge = AdaptiveKnowledgeStore(config=cfg.get("knowledge", {}))
         weights = self.knowledge._data.get("layer_weights", {})
         self.layer_weights = weights if weights else dict(self.LAYER_WEIGHTS_DEFAULT)
+        self._pattern_cfg = pattern_layer_config(self._full_config)
+        self._stat_lookback = int(cfg.get("statistical_lookback", 350))
 
     LAYER_STAGE_IDS = {
         "candlestick": "layer_candle",
@@ -83,7 +86,7 @@ class AdvancedTradingIntelligenceEngine:
         mtf_data = mtf_data or {}
 
         layer_results = self._run_layers_parallel(
-            df, row, condition, mtf_data, precomputed, on_layer=on_layer,
+            df, row, condition, mtf_data, precomputed, on_layer=on_layer, symbol=symbol,
         )
         candle = layer_results["candlestick"]
         statistical = layer_results["statistical"]
@@ -92,8 +95,22 @@ class AdvancedTradingIntelligenceEngine:
         mtf = layer_results["mtf"]
         patterns = layer_results["patterns"]
         ai_patterns = layer_results["ai_patterns"]
-        knowledge_ctx = self._build_knowledge_context(patterns, ai_patterns)
 
+        def _phase(stage_id: str, status: str, detail: str = "") -> None:
+            if on_layer:
+                on_layer(stage_id, status, detail)
+
+        _phase("layer_knowledge", "active", "مطابقة المعرفة التكيفية...")
+        knowledge_ctx = self._build_knowledge_context(
+            patterns, ai_patterns, similar=patterns.get("_similar_full"),
+        )
+        patterns.pop("_similar_full", None)
+        _phase(
+            "layer_knowledge", "done",
+            f"{len(knowledge_ctx.get('matching_patterns', []))} نمط مطابق",
+        )
+
+        _phase("decision", "active", "دمج الطبقات وحساب الثقة...")
         layer_scores = score_layers(
             candle, statistical, behavioral, structural, mtf, patterns, knowledge_ctx,
         )
@@ -104,6 +121,10 @@ class AdvancedTradingIntelligenceEngine:
             behavioral, structural, mtf, patterns, knowledge_ctx, llm_signal,
             layer_breakdown=layer_breakdown,
         )
+        action = decision.get("decision", {}).get("action", "HOLD")
+        conf = decision.get("confidence", {}).get("overall", 0)
+        _phase("decision", "done", f"قرار: {action} — ثقة {conf:.0%}")
+
         cal_result = calibrate_confidence(
             self.knowledge._data,
             decision.get("confidence", {}).get("overall", 0),
@@ -216,16 +237,17 @@ class AdvancedTradingIntelligenceEngine:
         return report
 
     def _run_layers_parallel(
-        self, df, row, condition, mtf_data, precomputed, on_layer=None,
+        self, df, row, condition, mtf_data, precomputed, on_layer=None, symbol: str = "",
     ) -> dict[str, Any]:
         """تشغيل الطبقات التحليلية في خيوط متوازية."""
         results: dict[str, Any] = {}
+        mtf_bars = int(self._full_config.get("intelligence_engine", {}).get("mtf_bars", 120))
         layer_meta = {
             "candlestick": (_analyze_candlestick, "تحليل الشموع"),
             "statistical": (_analyze_statistical, "التحليل الإحصائي"),
             "behavioral": (_analyze_behavioral, "التحليل السلوكي"),
             "structural": (_analyze_structural, "التحليل الهيكلي"),
-            "mtf": (lambda: _analyze_mtf(mtf_data), "تحليل MTF"),
+            "mtf": (lambda: _analyze_mtf_lazy(mtf_data, symbol, mtf_bars), "تحليل MTF"),
             "patterns": (None, "اكتشاف الأنماط"),
         }
 
@@ -235,7 +257,9 @@ class AdvancedTradingIntelligenceEngine:
                 on_layer(stage_id, "active", layer_meta[name][1])
             try:
                 if name == "patterns":
-                    p, ai = _analyze_patterns(df, row, precomputed, self.knowledge)
+                    p, ai = _analyze_patterns(
+                        df, row, precomputed, self.knowledge, self._pattern_cfg,
+                    )
                     results["patterns"] = p
                     results["ai_patterns"] = ai
                     detail = p.get("summary", "اكتمل")
@@ -261,6 +285,11 @@ class AdvancedTradingIntelligenceEngine:
                     tasks.append(pool.submit(_run_layer, name, None))
                 elif name == "mtf":
                     tasks.append(pool.submit(_run_layer, name, fn))
+                elif name == "statistical":
+                    tasks.append(pool.submit(
+                        _run_layer, name,
+                        lambda d, r: _analyze_statistical(d, r, lookback=self._stat_lookback),
+                    ))
                 elif name == "behavioral":
                     tasks.append(pool.submit(_run_layer, name, lambda d, r: _analyze_behavioral(d, r, condition)))
                 elif name == "structural":
@@ -283,13 +312,18 @@ class AdvancedTradingIntelligenceEngine:
             "ai_patterns": results.get("ai_patterns", []),
         }
 
-    def _build_knowledge_context(self, patterns: dict, ai_patterns: list) -> dict:
+    def _build_knowledge_context(
+        self, patterns: dict, ai_patterns: list, similar: Optional[list] = None,
+    ) -> dict:
         store_status = self.knowledge.get_status()
-        similar = []
-        for ap in ai_patterns[:3]:
-            feats = ap.get("features", {})
-            if feats:
-                similar.extend(self.knowledge.find_similar_patterns(feats, threshold=0.7))
+        feat_sig = patterns.get("feature_signature") or {}
+        if similar is None and feat_sig:
+            similar = self.knowledge.find_similar_patterns(
+                feat_sig,
+                threshold=0.7,
+                limit=self._pattern_cfg.get("similar_limit", 40),
+            )
+        similar = similar or []
         return {
             "store_status": store_status,
             "matching_patterns": similar[:5],
@@ -371,8 +405,9 @@ def _analyze_candlestick(df: pd.DataFrame, row: pd.Series) -> dict:
 
 # ─── Statistical Analysis ────────────────────────────────────────────────────
 
-def _analyze_statistical(df: pd.DataFrame, row: pd.Series) -> dict:
-    closes = df["close"].values
+def _analyze_statistical(df: pd.DataFrame, row: pd.Series, lookback: int = 350) -> dict:
+    work = df.iloc[-lookback:] if len(df) > lookback else df
+    closes = work["close"].values
     returns = np.diff(closes) / closes[:-1] if len(closes) > 1 else np.array([0])
     volatility = float(np.std(returns[-20:])) if len(returns) >= 20 else float(np.std(returns))
     hist_vol = float(np.std(returns)) if len(returns) > 0 else volatility
@@ -383,13 +418,13 @@ def _analyze_statistical(df: pd.DataFrame, row: pd.Series) -> dict:
     atr = float(row.get("ATR", 0))
     price = float(row["close"])
 
-    trend_continuation = _calc_trend_continuation_prob(df, trend)
-    reversal_prob = _calc_reversal_prob(df, rsi, trend)
-    target_prob = _calc_target_prob(df, price, atr, trend)
-    sl_prob = _calc_sl_prob(df, price, atr, trend)
+    trend_continuation = _calc_trend_continuation_prob(work, trend)
+    reversal_prob = _calc_reversal_prob(work, rsi, trend)
+    target_prob = _calc_target_prob(work, price, atr, trend)
+    sl_prob = _calc_sl_prob(work, price, atr, trend)
 
-    pattern_success = _historical_pattern_success(df)
-    move_strength = _move_strength_vs_history(df)
+    pattern_success = _historical_pattern_success(work)
+    move_strength = _move_strength_vs_history(work)
 
     risk = atr * 1.5
     reward = atr * 3.0
@@ -449,72 +484,78 @@ def _calc_reversal_prob(df: pd.DataFrame, rsi: float, trend: int, lookahead: int
     emas9 = df["EMA_9"].to_numpy(dtype=float) if "EMA_9" in df.columns else None
     emas21 = df["EMA_21"].to_numpy(dtype=float) if "EMA_21" in df.columns else None
     bucket = _rsi_bucket(rsi)
-    events = matches = 0
-    for i in range(len(df) - lookahead - 1):
-        if emas9 is not None and emas21 is not None:
-            t_i = 1 if emas9[i] > emas21[i] else -1
-        else:
-            t_i = 1 if closes[i] > closes[max(0, i - 1)] else -1
-        if t_i != trend:
-            continue
-        if rsis is not None and _rsi_bucket(rsis[i]) != bucket:
-            continue
-        matches += 1
-        future = closes[i + lookahead] - closes[i]
-        if (t_i == 1 and future < 0) or (t_i == -1 and future > 0):
-            events += 1
-    if matches < 8:  # عيّنة صغيرة → نحو أولوية محايدة
+    n = len(df) - lookahead - 1
+    if n < 8:
         return 0.3
-    # تنعيم لابلاس لتقدير أكثر استقراراً
+    idx = np.arange(n, dtype=int)
+    if emas9 is not None and emas21 is not None:
+        t_i = np.where(emas9[:n] > emas21[:n], 1, -1)
+    else:
+        prev_idx = np.maximum(0, np.arange(n) - 1)
+        t_i = np.where(closes[:n] > closes[prev_idx], 1, -1)
+    mask = t_i == trend
+    if rsis is not None:
+        buckets = np.array([_rsi_bucket(x) for x in rsis[:n]])
+        mask &= buckets == bucket
+    matches = int(np.sum(mask))
+    if matches < 8:
+        return 0.3
+    future = closes[idx[mask] + lookahead] - closes[idx[mask]]
+    events = int(np.sum((future < 0) if trend == 1 else (future > 0)))
     return round(min(0.9, max(0.05, (events + 1) / (matches + 2))), 3)
 
 
 def _first_passage_probs(df: pd.DataFrame, trend: int,
                          target_mult: float = 2.0, sl_mult: float = 1.5,
                          horizon: int = 12) -> tuple[float, float]:
-    """تقدير first-passage (triple-barrier): احتمال بلوغ الهدف قبل وقف الخسارة
-    والعكس، عبر محاكاة تاريخية بمراجع سعرية متّسقة (إصلاح خلل _calc_target/sl_prob)."""
+    """تقدير first-passage (triple-barrier) — مسح متجهّي سريع."""
     if trend == 0 or "ATR" not in df.columns or len(df) < horizon + 20:
         return 0.5, 0.4
     highs = df["high"].to_numpy(dtype=float)
     lows = df["low"].to_numpy(dtype=float)
     closes = df["close"].to_numpy(dtype=float)
     atrs = df["ATR"].to_numpy(dtype=float)
-    tp_first = sl_first = trials = 0
-    for i in range(len(df) - horizon - 1):
-        atr_i = atrs[i]
-        if not np.isfinite(atr_i) or atr_i <= 0:
-            continue
-        entry = closes[i]
-        if trend == 1:
-            target = entry + target_mult * atr_i
-            stop = entry - sl_mult * atr_i
-        else:
-            target = entry - target_mult * atr_i
-            stop = entry + sl_mult * atr_i
-        trials += 1
-        hit = None
-        for j in range(i + 1, i + 1 + horizon):
-            hi, lo = highs[j], lows[j]
-            if trend == 1:
-                tp_hit = hi >= target
-                sl_hit = lo <= stop
-            else:
-                tp_hit = lo <= target
-                sl_hit = hi >= stop
-            if tp_hit and sl_hit:
-                hit = "sl"  # افتراض متحفّظ: الوقف أولاً عند ضرب الحاجزين بنفس الشمعة
-                break
-            if tp_hit:
-                hit = "tp"; break
-            if sl_hit:
-                hit = "sl"; break
-        if hit == "tp":
-            tp_first += 1
-        elif hit == "sl":
-            sl_first += 1
-    if trials < 15:
+    n = len(df) - horizon - 1
+    if n < 15:
         return 0.5, 0.4
+
+    idx = np.arange(n, dtype=int)
+    atr_i = atrs[:n]
+    valid = np.isfinite(atr_i) & (atr_i > 0)
+    if int(np.sum(valid)) < 15:
+        return 0.5, 0.4
+    idx = idx[valid]
+    atr_i = atr_i[valid]
+    entry = closes[idx]
+
+    if trend == 1:
+        target = entry + target_mult * atr_i
+        stop = entry - sl_mult * atr_i
+    else:
+        target = entry - target_mult * atr_i
+        stop = entry + sl_mult * atr_i
+
+    tp_first = sl_first = 0
+    unresolved = np.ones(idx.size, dtype=bool)
+    for j in range(1, horizon + 1):
+        hi = highs[idx + j]
+        lo = lows[idx + j]
+        if trend == 1:
+            tp_hit = hi >= target
+            sl_hit = lo <= stop
+        else:
+            tp_hit = lo <= target
+            sl_hit = hi >= stop
+        both = unresolved & tp_hit & sl_hit
+        sl_first += int(np.sum(both))
+        tp_only = unresolved & tp_hit & ~sl_hit
+        sl_only = unresolved & sl_hit & ~tp_hit
+        tp_first += int(np.sum(tp_only))
+        sl_first += int(np.sum(sl_only))
+        unresolved &= ~(both | tp_only | sl_only)
+        if not np.any(unresolved):
+            break
+    trials = idx.size
     target_prob = round((tp_first + 1) / (trials + 2), 3)
     sl_prob = round((sl_first + 1) / (trials + 2), 3)
     return target_prob, sl_prob
@@ -809,6 +850,18 @@ def _detect_supply_demand(df: pd.DataFrame, levels: dict) -> dict:
 
 # ─── Multi-Timeframe ───────────────────────────────────────────────────────
 
+def _analyze_mtf_lazy(mtf_data: dict, symbol: str, bars: int = 120) -> dict:
+    """MTF — يُحمَّل عند الحاجة داخل خيط الطبقة إن لم يكن جاهزاً."""
+    data = mtf_data or {}
+    if not data.get("timeframes") and symbol:
+        try:
+            from src.mtf_analyzer import MTFAnalyzer
+            data = MTFAnalyzer(symbol).analyze_all_timeframes(bars=bars)
+        except Exception:
+            data = {}
+    return _analyze_mtf(data)
+
+
 def _analyze_mtf(mtf_data: dict) -> dict:
     if not mtf_data:
         return {"available": False, "summary": "بيانات MTF غير متوفرة"}
@@ -847,15 +900,36 @@ def _analyze_patterns(
     row: pd.Series,
     precomputed: dict,
     knowledge: AdaptiveKnowledgeStore,
+    pattern_cfg: Optional[dict] = None,
 ) -> tuple[dict, list]:
+    cfg = pattern_cfg or pattern_layer_config(None)
     known = precomputed.get("patterns") or detect_candle_patterns(df)
     features = _extract_candle_features(df, row)
-    discovered = _discover_hidden_patterns(df, features)
+    if cfg.get("fast_mode", True):
+        discovered = discover_patterns_fast(
+            df,
+            features,
+            lookback=cfg.get("backtest_lookback", 320),
+            horizon=cfg.get("horizon_bars", 2),
+            min_samples=cfg.get("min_samples", 8),
+        )
+    else:
+        discovered = discover_patterns_legacy(
+            df,
+            features,
+            backtest_fn=_backtest_pattern,
+            count_fn=_count_pattern_occurrences,
+            is_bull_momentum=_is_bull_momentum,
+            is_bear_momentum=_is_bear_momentum,
+            is_bb_bounce_low=_is_bb_bounce_low,
+            is_bb_bounce_high=_is_bb_bounce_high,
+            vol_corr_fn=_volume_price_correlation,
+        )
     ai_patterns = []
+    feat_hash = knowledge._feature_hash(features)
 
     for d in discovered:
         is_known = d["name"] in known or any(k in d["name"] for k in known)
-        feat_hash = knowledge._feature_hash(features)
         ai_patterns.append({
             "id": feat_hash[:8],
             "hash": feat_hash,
@@ -870,12 +944,15 @@ def _analyze_patterns(
             "historical_examples": d.get("examples", []),
         })
 
-    similar = knowledge.find_similar_patterns(features, threshold=0.7)
+    similar = knowledge.find_similar_patterns(
+        features, threshold=0.7, limit=cfg.get("similar_limit", 40),
+    )
 
     return {
         "active_patterns": known,
         "discovered_patterns": discovered,
         "similar_historical": similar[:5],
+        "_similar_full": similar,
         "feature_signature": features,
         "summary": f"{len(known)} نمط معروف — {len(discovered)} مكتشف — {len(similar)} مشابه تاريخياً",
     }, ai_patterns

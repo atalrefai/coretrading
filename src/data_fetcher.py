@@ -44,23 +44,24 @@ def bars_for_days(timeframe: str, days: float = 1.0) -> int:
     return max(1, int(bpd * days))
 
 
-def initialize_mt5(login: int = 0, password: str = "", server: str = "") -> bool:
-    """
-    تهيئة الاتصال بمنصة MetaTrader 5.
+# قفل مشترك — MT5 لا يتحمّل استدعاءات متزامنة من خيوط متعددة
+_mt5_api_lock = threading.Lock()
+_mt5_init_lock = threading.Lock()
+_mt5_refcount = 0
 
-    Args:
-        login:    رقم حساب التداول (0 = الحساب الحالي المفتوح)
-        password: كلمة مرور الحساب
-        server:   اسم خادم الوسيط
 
-    Returns:
-        True عند نجاح الاتصال، False عند الفشل
-    """
+def _mt5_is_alive() -> bool:
+    try:
+        return mt5.terminal_info() is not None
+    except Exception:
+        return False
+
+
+def _initialize_mt5_core(login: int = 0, password: str = "", server: str = "") -> bool:
     if not mt5.initialize():
         logger.error(f"فشل تهيئة MT5 — كود الخطأ: {mt5.last_error()}")
         return False
 
-    # تسجيل الدخول إذا تم توفير بيانات
     if login:
         authorized = mt5.login(login, password=password, server=server)
         if not authorized:
@@ -71,15 +72,66 @@ def initialize_mt5(login: int = 0, password: str = "", server: str = "") -> bool
     info = mt5.terminal_info()
     account = mt5.account_info()
     logger.info(f"✅ MT5 متصل — الإصدار: {mt5.version()}")
-    logger.info(f"   الحساب: {account.login} | الرصيد: {account.balance:.2f} {account.currency}")
-    logger.info(f"   الخادم: {account.server} | الرافعة: 1:{account.leverage}")
+    if account:
+        logger.info(f"   الحساب: {account.login} | الرصيد: {account.balance:.2f} {account.currency}")
+        logger.info(f"   الخادم: {account.server} | الرافعة: 1:{account.leverage}")
+    elif info:
+        logger.info(f"   الطرفية: {info.name}")
     return True
 
 
-def shutdown_mt5() -> None:
-    """إغلاق الاتصال بـ MT5 بأمان."""
-    mt5.shutdown()
-    logger.info("🔌 تم إغلاق الاتصال بـ MT5")
+def ensure_mt5_connected(login: int = 0, password: str = "", server: str = "") -> bool:
+    """تأكيد جاهزية MT5 للقراءة — لا يقطع اتصالاً قائماً (آمن للتشغيل المتوازي)."""
+    with _mt5_init_lock:
+        if _mt5_is_alive():
+            return True
+        if not _initialize_mt5_core(login, password, server):
+            return False
+        global _mt5_refcount
+        _mt5_refcount = max(_mt5_refcount, 1)
+        return True
+
+
+def initialize_mt5(login: int = 0, password: str = "", server: str = "") -> bool:
+    """
+    تهيئة الاتصال بمنصة MetaTrader 5.
+
+    Args:
+        login:    رقم حساب التداول (0 = الحساب الحالي المفتوح)
+        password: كلمة المرور
+        server:   اسم الخادم
+
+    Returns:
+        True عند نجاح الاتصال، False عند الفشل
+    """
+    global _mt5_refcount
+    with _mt5_init_lock:
+        if _mt5_is_alive():
+            _mt5_refcount += 1
+            return True
+        if not _initialize_mt5_core(login, password, server):
+            return False
+        _mt5_refcount = 1
+        return True
+
+
+def shutdown_mt5(force: bool = False) -> None:
+    """إغلاق الاتصال بـ MT5 — يُستخدم force=True لقطع كامل."""
+    global _mt5_refcount
+    with _mt5_init_lock:
+        if force:
+            _mt5_refcount = 0
+            if _mt5_is_alive():
+                mt5.shutdown()
+                logger.info("🔌 تم إغلاق الاتصال بـ MT5 (force)")
+            return
+        if _mt5_refcount > 1:
+            _mt5_refcount -= 1
+            return
+        _mt5_refcount = 0
+        if _mt5_is_alive():
+            mt5.shutdown()
+            logger.info("🔌 تم إغلاق الاتصال بـ MT5")
 
 
 def fetch_historical_data(
@@ -125,6 +177,8 @@ def fetch_historical_data(
 
         df = df[~df.index.duplicated(keep="last")]
         df.dropna(inplace=True)
+        if df.columns.duplicated().any():
+            df = df.loc[:, ~df.columns.duplicated(keep="last")]
 
         logger.info(f"✅ تم جلب {len(df)} شمعة | {df.index[0]} → {df.index[-1]}")
         return df

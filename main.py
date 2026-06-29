@@ -50,7 +50,13 @@ def load_config(config_path: str = "config.yaml") -> dict:
         logger.warning(f"ملف الإعدادات غير موجود: {path} — استخدام الافتراضيات")
         return {}
     with open(path, "r", encoding="utf-8") as f:
-        return yaml.safe_load(f) or {}
+        cfg = yaml.safe_load(f) or {}
+    try:
+        from src.decision.zcte_bootstrap import bootstrap_zcte
+        cfg = bootstrap_zcte(cfg)
+    except Exception:  # noqa: BLE001
+        pass
+    return cfg
 
 
 def setup_logging(config: dict) -> None:
@@ -86,6 +92,7 @@ def build_model(config: dict, model_path: str = None, gpu_layers: int = None) ->
         max_tokens          = model_cfg.get("max_tokens", 300),
         analysis_max_tokens = model_cfg.get("analysis_max_tokens"),
         explain_max_tokens  = model_cfg.get("explain_max_tokens", 100),
+        analysis_temperature = model_cfg.get("analysis_temperature"),
         use_few_shot        = model_cfg.get("use_few_shot", False),
     )
 
@@ -190,6 +197,7 @@ def run_backtest(
             symbol          = symbol,
             use_few_shot    = config.get("model", {}).get("use_few_shot", False),
         )
+        backtester.config = config
         backtester.run(df)
 
     finally:
@@ -415,11 +423,16 @@ def run_trading(
 @click.command()
 @click.option(
     "--mode", "-m",
-    type=click.Choice(["backtest", "demo", "live", "analyze", "dashboard", "train-ml", "train-vision-cnn"]),
+    type=click.Choice([
+        "backtest", "demo", "live", "analyze", "dashboard", "train-ml", "train-vision-cnn",
+        "worker-backtest-llm", "worker-backtest-ml", "worker-backtest-atie",
+        "worker-ml-train", "worker-atie-engine", "worker-vision-engine", "worker-ml-engine",
+    ]),
     default="analyze",
     help="Run mode",
 )
 @click.option("--config", "-c", default="config.yaml", help="Config file path")
+@click.option("--job-file", default=None, help="Worker job params JSON (for worker-* modes)")
 @click.option("--symbol", "-s", default=None, help="Trading symbol")
 @click.option("--model", default=None, help="GGUF model path")
 @click.option("--risk", type=float, default=None, help="Risk percent per trade")
@@ -430,7 +443,7 @@ def run_trading(
 @click.option("--host", default=None, help="Dashboard host")
 def main(
     mode, config, symbol, model, risk,
-    bars, capital, gpu_layers, port, host,
+    bars, capital, gpu_layers, port, host, job_file,
 ):
     """LLM Trading System — MetaTrader 5 + GGUF"""
     configure_stdio_utf8()
@@ -467,6 +480,13 @@ def main(
 
     elif mode == "train-vision-cnn":
         run_train_vision_cnn(cfg, symbol)
+
+    elif mode.startswith("worker-"):
+        if not job_file:
+            logger.error("worker modes require --job-file")
+            raise SystemExit(1)
+        from src.worker_runner import run_from_job_file
+        run_from_job_file(Path(job_file), config)
 
 
 if __name__ == "__main__":

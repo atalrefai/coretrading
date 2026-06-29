@@ -15,7 +15,7 @@ import pandas as pd
 from loguru import logger
 
 from src.chart_renderer import render_candlestick_chart
-from src.vision_cnn import CLASS_TO_SIGNAL, TORCH_AVAILABLE, ChartVisionCNN, NUM_CLASSES
+from src.vision_cnn import CLASS_TO_SIGNAL, TORCH_AVAILABLE, ChartVisionCNN, NUM_CLASSES, preprocess_chart_image
 
 ROOT = Path(__file__).parent.parent
 _train_lock = threading.Lock()
@@ -54,7 +54,8 @@ class VisionCNNTrainer:
         self.future_bars = int(train_cfg.get("future_bars", 10))
         self.profit_threshold = float(train_cfg.get("profit_threshold", 0.0015))
         self.max_samples = int(train_cfg.get("max_samples", 400))
-        self.step = int(train_cfg.get("step", 8))
+        bt_cfg = vc.get("backtest", {})
+        self.step = int(train_cfg.get("step", bt_cfg.get("step", 5)))
         self.warmup = int(train_cfg.get("warmup_bars", 100))
         self.epochs = int(train_cfg.get("epochs", 12))
         self.batch_size = int(train_cfg.get("batch_size", 16))
@@ -104,14 +105,20 @@ class VisionCNNTrainer:
             if img is None:
                 continue
             lbl = _label_from_future(df, idx, self.future_bars, self.profit_threshold)
-            if lbl == SIGNAL_TO_CLASS["HOLD"]:
-                continue
             images.append(img)
             labels.append(lbl)
             count += 1
 
-        if len(images) < 40:
-            return {"enabled": False, "error": f"عيّنات غير كافية ({len(images)}) — تحتاج ≥40"}
+        min_samples = 40
+        if len(images) < min_samples:
+            return {
+                "enabled": False,
+                "error": (
+                    f"عيّنات غير كافية ({len(images)}) — تحتاج ≥{min_samples}. "
+                    f"جرّب تقليل profit_threshold أو step في chart_vision_engine.cnn_train"
+                ),
+                "samples": len(images),
+            }
 
         n_val = max(8, int(len(images) * self.val_split))
         n_train = len(images) - n_val
@@ -121,12 +128,12 @@ class VisionCNNTrainer:
         def _to_tensor(imgs, lbls):
             xs, ys = [], []
             for img, lbl in zip(imgs, lbls):
-                arr = img.astype(np.float32) / 255.0
-                if arr.ndim == 2:
-                    arr = np.stack([arr] * 3, axis=-1)
-                xs.append(arr.transpose(2, 0, 1))
+                t = preprocess_chart_image(img, size=128)
+                if t is None:
+                    raise ValueError("فشل تحضير صورة للتدريب")
+                xs.append(t.squeeze(0).numpy())
                 ys.append(lbl)
-            return torch.from_numpy(np.array(xs)), torch.tensor(ys, dtype=torch.long)
+            return torch.from_numpy(np.stack(xs)), torch.tensor(ys, dtype=torch.long)
 
         x_train, y_train = _to_tensor([images[i] for i in train_idx], [labels[i] for i in train_idx])
         x_val, y_val = _to_tensor([images[i] for i in val_idx], [labels[i] for i in val_idx])

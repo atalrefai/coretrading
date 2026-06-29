@@ -8,8 +8,15 @@ import threading
 from datetime import datetime
 from typing import Callable, Optional
 
-import schedule
 from loguru import logger
+
+
+def _schedule_mod():
+    try:
+        import schedule
+        return schedule
+    except ImportError:
+        return None
 
 
 class MLRetrainScheduler:
@@ -59,28 +66,37 @@ class MLRetrainScheduler:
             self._running = False
 
     def _schedule_job(self) -> None:
+        sched = _schedule_mod()
+        if sched is None:
+            return
         day_map = {
-            "monday": schedule.every().monday,
-            "tuesday": schedule.every().tuesday,
-            "wednesday": schedule.every().wednesday,
-            "thursday": schedule.every().thursday,
-            "friday": schedule.every().friday,
-            "saturday": schedule.every().saturday,
-            "sunday": schedule.every().sunday,
+            "monday": sched.every().monday,
+            "tuesday": sched.every().tuesday,
+            "wednesday": sched.every().wednesday,
+            "thursday": sched.every().thursday,
+            "friday": sched.every().friday,
+            "saturday": sched.every().saturday,
+            "sunday": sched.every().sunday,
         }
-        sched = day_map.get(self.day_of_week, schedule.every().sunday)
-        sched.at(f"{self.hour:02d}:{self.minute:02d}").do(self._run_training)
+        day_sched = day_map.get(self.day_of_week, sched.every().sunday)
+        day_sched.at(f"{self.hour:02d}:{self.minute:02d}").do(self._run_training).tag("ml_retrain")
 
     def _loop(self) -> None:
+        sched = _schedule_mod()
         while not self._stop.is_set():
-            schedule.run_pending()
+            if sched is not None:
+                sched.run_pending()
             self._stop.wait(30)
 
     def start(self) -> None:
         if not self.enabled:
             logger.info("جدولة إعادة تدريب ML معطّلة")
             return
-        schedule.clear("ml_retrain")
+        sched = _schedule_mod()
+        if sched is None:
+            logger.warning("schedule غير مثبت — جدولة إعادة تدريب ML معطّلة")
+            return
+        sched.clear("ml_retrain")
         self._schedule_job()
         if self._thread and self._thread.is_alive():
             return

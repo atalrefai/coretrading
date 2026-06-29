@@ -41,7 +41,10 @@ class ATIEBacktester:
         self.start_idx = int(atie_bt.get("start_idx", bt_cfg.get("start_idx", 200)))
         self.future_bars = int(atie_bt.get("future_bars", bt_cfg.get("future_bars", 12)))
         self.step = int(atie_bt.get("step", bt_cfg.get("step", 10)))
-        self.min_confidence = float(atie_bt.get("min_confidence", ie.get("min_confidence", 0.55)))
+        self.min_confidence = float(atie_bt.get("min_confidence", 0.35))
+        self.use_composite_confidence = bool(atie_bt.get("use_composite_confidence", True))
+        self.skip_session_gate = bool(atie_bt.get("skip_session_gate", True))
+        self.max_analysis_samples = int(atie_bt.get("max_analysis_samples", 150))
         self.lookback_bars = int(atie_bt.get("lookback_bars", 280))
         self.window_days = int(atie_bt.get("window_days", bt_cfg.get("window_days", 30)))
         self.test_days = int(atie_bt.get("test_days", bt_cfg.get("test_days", 7)))
@@ -53,6 +56,10 @@ class ATIEBacktester:
         self._metrics = LLMBacktester.__new__(LLMBacktester)
         self._metrics.initial_capital = self.initial_capital
         self._runner = ATIERunner.get(config)
+
+    def min_bars_after_indicators(self) -> int:
+        """أقل عدد شمعات صالحة بعد المؤشرات لبدء المحاكاة."""
+        return self.start_idx + self.future_bars + self.step + 5
 
     def _pseudo_mtf(self, row: pd.Series) -> dict:
         if row.get("EMA_9", 0) > row.get("EMA_21", 0) > row.get("EMA_50", 0):
@@ -134,30 +141,124 @@ class ATIEBacktester:
             return None
         return report
 
-    def run(self, df: pd.DataFrame, save: bool = True) -> dict:
+    def _effective_confidence(self, report: dict) -> float:
+        block = report.get("10_confidence_score", {}) or {}
+        overall = float(block.get("overall", 0) or 0)
+        composite = float(block.get("composite_score", 0) or 0)
+        if self.use_composite_confidence and composite > 0:
+            return max(overall, composite)
+        return overall
+
+    def run(
+        self,
+        df: pd.DataFrame,
+        save: bool = True,
+        on_progress: Optional[Any] = None,
+    ) -> dict:
         capital = self.initial_capital
         peak = capital
         max_dd = 0.0
         trades: list[dict] = []
+        analysis_samples: list[dict] = []
         equity_curve = [capital]
         end_idx = len(df) - self.future_bars - 1
-        indices = range(self.start_idx, end_idx, self.step)
+        indices = list(range(self.start_idx, end_idx, self.step))
+        total = len(indices)
+        if not indices:
+            logger.warning(
+                f"ATIE Backtest: لا نقاط للتحليل — {len(df)} شمعة بعد المؤشرات، "
+                f"start_idx={self.start_idx}, future_bars={self.future_bars}"
+            )
+        diag = {
+            "bars_analyzed": 0,
+            "signals_buy": 0,
+            "signals_sell": 0,
+            "signals_hold": 0,
+            "skipped_session": 0,
+            "skipped_confidence": 0,
+            "skipped_hold": 0,
+            "skipped_zcte": 0,
+            "min_confidence": self.min_confidence,
+        }
 
-        logger.info(f"ATIE Backtest على {len(list(indices))} نقطة...")
+        logger.info(f"ATIE Backtest على {total} نقطة...")
+        from src.backtest_html_report import build_trade_context
+        from datetime import datetime as _dt
+        run_started = _dt.now()
 
-        for i in tqdm(indices, desc="ATIE Backtesting"):
+        for idx, i in enumerate(tqdm(indices, desc="ATIE Backtesting")):
             report = self._analyze_bar(df, i)
             if not report:
                 continue
 
+            diag["bars_analyzed"] += 1
             decision = report.get("12_trading_decision", {})
             signal = decision.get("action", "HOLD")
-            conf = float(report.get("10_confidence_score", {}).get("overall", 0) or 0)
+            conf = self._effective_confidence(report)
             session = report.get("23_session", {})
-            if session.get("recommendation") == "avoid" and signal in ("BUY", "SELL"):
-                continue
+            skip_reason = None
 
-            if signal not in ("BUY", "SELL") or conf < self.min_confidence:
+            if signal == "BUY":
+                diag["signals_buy"] += 1
+            elif signal == "SELL":
+                diag["signals_sell"] += 1
+            else:
+                diag["signals_hold"] += 1
+
+            if (
+                not self.skip_session_gate
+                and session.get("recommendation") == "avoid"
+                and signal in ("BUY", "SELL")
+            ):
+                diag["skipped_session"] += 1
+                skip_reason = "جلسة: تجنب التداول"
+            elif signal not in ("BUY", "SELL"):
+                diag["skipped_hold"] += 1
+                skip_reason = "إشارة HOLD"
+            elif conf < self.min_confidence:
+                diag["skipped_confidence"] += 1
+                skip_reason = f"ثقة منخفضة ({conf:.2f} < {self.min_confidence})"
+
+            if not skip_reason and self.config.get("zcte", {}).get("enabled"):
+                try:
+                    from src.indicators import get_market_condition
+                    from src.decision.zcte_backtest import gate_backtest_bar
+                    slice_df = df.iloc[max(0, i - self.lookback_bars): i + 1]
+                    row_z = df.iloc[i]
+                    cond = get_market_condition(slice_df)
+                    llm_stub = {"signal": signal, "confidence": round(conf * 10, 1)}
+                    zcte_sig, zcte_skip = gate_backtest_bar(
+                        llm_stub,
+                        atie_report=report,
+                        row=row_z,
+                        df=slice_df,
+                        condition=cond,
+                        config=self.config,
+                    )
+                    if zcte_skip:
+                        diag["skipped_zcte"] += 1
+                        skip_reason = zcte_skip
+                    else:
+                        signal = zcte_sig.get("signal", signal)
+                        zc = float(zcte_sig.get("confidence", conf * 10) or 0)
+                        conf = zc / 10.0 if zc > 1 else zc
+                except Exception as zcte_err:  # noqa: BLE001
+                    logger.debug(f"ATIE ZCTE backtest: {zcte_err}")
+
+            if len(analysis_samples) < self.max_analysis_samples:
+                analysis_samples.append({
+                    "time": str(df.index[i]),
+                    "signal": signal,
+                    "confidence": round(conf, 3),
+                    "skipped": skip_reason,
+                    "session": session.get("recommendation"),
+                    "context": build_trade_context(df, i, "atie", atie_report=report),
+                })
+
+            if skip_reason:
+                if on_progress and (idx % 10 == 0 or idx == total - 1):
+                    pct = 40 + int(55 * (idx + 1) / max(total, 1))
+                    on_progress(pct, f"ATIE {idx + 1}/{total}")
                 continue
 
             row = df.iloc[i]
@@ -198,14 +299,54 @@ class ATIEBacktester:
                 "bars": trade_result.get("bars", 0),
                 "ev_r": ev.get("expected_value_r"),
                 "session_score": session.get("session_score"),
+                "context": build_trade_context(df, i, "atie", atie_report=report),
             })
 
+            if on_progress and (idx % 10 == 0 or idx == total - 1):
+                pct = 40 + int(55 * (idx + 1) / max(total, 1))
+                on_progress(pct, f"ATIE {idx + 1}/{total} · {len(trades)} صفقة")
+
+        diag["trades_taken"] = len(trades)
+        if not trades:
+            if diag["bars_analyzed"] == 0:
+                diag["warning"] = (
+                    f"لم يُحلَّل أي شمعة — {len(df)} شمعة بعد المؤشرات "
+                    f"(مطلوب ≥{self.min_bars_after_indicators()}). "
+                    "زِد bars_history في intelligence_engine.backtest أو خفّض start_idx."
+                )
+            else:
+                diag["zero_trades_reason"] = (
+                    f"HOLD={diag['skipped_hold']}, "
+                    f"ثقة<{self.min_confidence}={diag['skipped_confidence']}, "
+                    f"جلسة={diag['skipped_session']}"
+                )
         metrics = self._metrics.calculate_advanced_metrics(trades, equity_curve)
         final_capital = equity_curve[-1] if equity_curve else self.initial_capital
         report = self._format_report(metrics, trades, equity_curve, max_dd, final_capital)
+        report["diagnostics"] = diag
+        report["analysis_samples"] = analysis_samples
+        diag["sample_points"] = total
+        from src.backtest_meta import build_run_meta, enrich_report_with_meta
+        run_meta = build_run_meta(
+            run_started=run_started,
+            run_finished=_dt.now(),
+            df=df,
+            indices=indices,
+            diagnostics=diag,
+            symbol=self.symbol,
+            timeframe=self.timeframe,
+            step=self.step,
+            engine="atie",
+        )
+        report = enrich_report_with_meta(report, run_meta)
         if save:
-            html_path = self._generate_html(metrics, trades, equity_curve)
-            report["html_report"] = os.path.basename(html_path)
+            from src.backtest_html_report import write_backtest_html
+            html_path = write_backtest_html(
+                self.output_dir, "atie_report", "atie", "ATIE Backtest — تقرير موسّع",
+                metrics, trades, equity_curve,
+                report_extra={"run_meta": run_meta, "diagnostics": diag, "analysis_samples": analysis_samples},
+            )
+            report["html_report"] = html_path
             self._save_report(report, trades)
         report["trades"] = trades
         report["equity_curve"] = equity_curve
@@ -221,11 +362,13 @@ class ATIEBacktester:
         capital = self.initial_capital
 
         start = self.start_idx
+        last_diag: dict = {}
         while start + window_bars + test_bars < len(df):
             train_end = start + window_bars
             test_end = min(train_end + test_bars, len(df) - self.future_bars - 1)
             segment_df = df.iloc[:test_end]
             seg_report = self.run(segment_df, save=False)
+            last_diag = seg_report.get("diagnostics") or {}
             seg_trades = seg_report.get("trades", [])
             for t in seg_trades:
                 capital += t.get("pnl", 0)
@@ -245,8 +388,17 @@ class ATIEBacktester:
         report["walk_forward"] = True
         report["segments"] = segments
         report["segment_count"] = len(segments)
-        html_path = self._generate_html(aggregate, all_trades, equity_curve, title="ATIE Walk-Forward")
-        report["html_report"] = os.path.basename(html_path)
+        from src.backtest_html_report import write_backtest_html
+        html_path = write_backtest_html(
+            self.output_dir, "atie_report", "atie", "ATIE Walk-Forward — تقرير موسّع",
+            aggregate, all_trades, equity_curve,
+            report_extra={
+                "segments": segments,
+                "walk_forward": True,
+                "diagnostics": last_diag,
+            },
+        )
+        report["html_report"] = html_path
         self._save_report(report, all_trades, prefix="atie_wf_backtest")
         report["trades"] = all_trades
         report["equity_curve"] = equity_curve
@@ -279,8 +431,10 @@ class ATIEBacktester:
         os.makedirs(self.output_dir, exist_ok=True)
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         path = os.path.join(self.output_dir, f"{prefix}_{ts}.json")
-        save_data = {k: v for k, v in report.items() if k not in ("trades", "equity_curve")}
+        save_data = {k: v for k, v in report.items() if k not in ("trades", "equity_curve", "analysis_samples")}
         save_data["trade_count"] = len(trades)
+        if hr := save_data.get("html_report"):
+            save_data["html_report"] = os.path.basename(str(hr).replace("\\", "/"))
         with open(path, "w", encoding="utf-8") as f:
             json.dump(save_data, f, ensure_ascii=False, indent=2, default=str)
         trades_path = os.path.join(self.output_dir, f"{prefix.replace('backtest', 'trades')}_{ts}.json")
@@ -322,4 +476,4 @@ Plotly.newPlot('equity-chart', [{{x: Array.from({{length:{len(equity_curve)}}}, 
 </script></body></html>"""
         with open(path, "w", encoding="utf-8") as f:
             f.write(html)
-        return path
+        return os.path.basename(path)

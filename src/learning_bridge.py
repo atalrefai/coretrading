@@ -34,6 +34,13 @@ def learn_from_closed_trade(
         return {"skipped": True, "reason": "learning.disabled"}
 
     results = {}
+    try:
+        from src.decision.online_learner import on_trade_closed
+        results["zcte"] = on_trade_closed(trade, open_context, config)
+    except Exception as e:
+        logger.debug(f"zcte online learn: {e}")
+        results["zcte"] = {"error": str(e)}
+
     ctx = open_context or {}
     snap = market_snapshot or ctx.get("indicators_snapshot") or {}
     condition = ctx.get("market_condition", trade.get("market_condition", "ranging"))

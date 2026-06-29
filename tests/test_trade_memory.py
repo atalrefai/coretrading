@@ -1,5 +1,7 @@
 """اختبارات ذاكرة الصفقات."""
 
+import warnings
+
 import pytest
 
 from src.trade_memory import TradeMemoryEngine, TradeRecord
@@ -62,3 +64,29 @@ def test_remove_open_trade(memory):
     )
     memory.remove_open_trade(3001)
     assert memory.get_open_trade(3001) is None
+
+
+def test_no_unclosed_sqlite_connections(memory):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ResourceWarning)
+        memory.record_trade(TradeRecord(
+            ticket=4001,
+            symbol="XAUUSD",
+            signal="BUY",
+            confidence=8,
+            entry_price=2350,
+            sl=2340,
+            tp=2370,
+            close_price=2365,
+            profit_pips=15,
+            profit_money=50,
+            outcome="WIN",
+            duration_minutes=60,
+            market_context={},
+            llm_reason="test",
+            indicators_snapshot={"RSI": 60},
+            timestamp="2025-06-22T10:00:00",
+            session="London",
+        ))
+        memory.get_performance_stats(10)
+        memory.format_for_prompt(10)

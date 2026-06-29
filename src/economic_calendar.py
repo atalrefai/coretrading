@@ -73,9 +73,15 @@ class EconomicCalendar:
             if (now - self._cache_time).total_seconds() < self._cache_minutes * 60:
                 return self._cache
 
+        stale, _ = get_stale_payload(CACHE_NS, "events", self._cache_minutes * 60 * 48)
+        if stale:
+            self._cache = self._deserialize_events(stale)
+            self._cache_time = now
+
+        last_err = None
         for url in (FF_URL, FF_URL_ALT):
             try:
-                resp = requests.get(url, timeout=12)
+                resp = requests.get(url, timeout=10)
                 resp.raise_for_status()
                 events = self._parse_raw_events(resp.json())
                 self._cache = events
@@ -83,14 +89,14 @@ class EconomicCalendar:
                 save_entry(CACHE_NS, "events", self._serialize_events(events), meta={"source": url})
                 return events
             except Exception as ex:
-                logger.warning(f"فشل جلب التقويم من {url}: {ex}")
+                last_err = ex
+                logger.debug(f"تقويم اقتصادي — تعذّر {url}: {ex}")
 
         if self._cache:
+            logger.debug("تقويم اقتصادي — استخدام النسخة المخزّنة")
             return self._cache
-        stale, _ = get_stale_payload(CACHE_NS, "events", self._cache_minutes * 60 * 48)
-        if stale:
-            self._cache = self._deserialize_events(stale)
-            return self._cache
+        if last_err:
+            logger.debug(f"تقويم اقتصادي غير متاح (لا شبكة ولا cache): {last_err}")
         return []
 
     def get_todays_events(self, impact: str = "high") -> list:

@@ -8,8 +8,15 @@ import threading
 from datetime import datetime
 from typing import Callable, Optional
 
-import schedule
 from loguru import logger
+
+
+def _schedule_mod():
+    try:
+        import schedule
+        return schedule
+    except ImportError:
+        return None
 
 
 class VisionBacktestScheduler:
@@ -71,18 +78,27 @@ class VisionBacktestScheduler:
             self._running = False
 
     def _schedule_job(self) -> None:
-        schedule.every(self.interval_hours).hours.do(self._run_job).tag("vision_backtest")
+        sched = _schedule_mod()
+        if sched is None:
+            return
+        sched.every(self.interval_hours).hours.do(self._run_job).tag("vision_backtest")
 
     def _loop(self) -> None:
+        sched = _schedule_mod()
         while not self._stop.is_set():
-            schedule.run_pending()
+            if sched is not None:
+                sched.run_pending()
             self._stop.wait(30)
 
     def start(self) -> None:
         if not self.enabled:
             logger.info("جدولة Vision backtest معطّلة")
             return
-        schedule.clear("vision_backtest")
+        sched = _schedule_mod()
+        if sched is None:
+            logger.warning("schedule غير مثبت — جدولة Vision backtest معطّلة")
+            return
+        sched.clear("vision_backtest")
         self._schedule_job()
         if self._thread and self._thread.is_alive():
             return

@@ -30,9 +30,9 @@ def run_sync_market_analysis(
     from src.decision_engine import append_news_quant_logic, finalize_decision
     from src.ensemble_engine import EnsembleEngine
     from src.learning_bridge import build_unified_prompt_context
-    from src.market_intelligence import build_decision_logic, build_market_summary
+    from src.market_intelligence import build_decision_logic
     from src.market_snapshot import load_market_snapshot, run_auxiliary_engines
-    from src.prompt_builder import convert_to_text_prompt
+    from src.prompt_builder import convert_to_text_prompt, build_market_summary
     from src.quant_analysis import QuantAnalysisEngine
     from src.trade_memory import TradeMemoryEngine
     from src.economic_calendar import EconomicCalendar

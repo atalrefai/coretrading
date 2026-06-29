@@ -14,6 +14,8 @@ from src.indicators import (
     calculate_fibonacci_levels,
     get_market_condition,
     get_market_session,
+    row_scalar,
+    row_scalar_bool,
 )
 
 
@@ -53,12 +55,13 @@ def _trend_description(trend: int) -> str:
 
 
 def _candle_description(row: pd.Series) -> str:
-    parts = ["شمعة صاعدة" if row["Is_Bullish"] else "شمعة هابطة"]
-    if row["Body_Size"] > 1.0:
+    bullish = row_scalar_bool(row, "Is_Bullish")
+    parts = ["شمعة صاعدة" if bullish else "شمعة هابطة"]
+    if row_scalar(row, "Body_Size") > 1.0:
         parts.append("جسم كبير")
-    if row["Upper_Shadow"] > 0.5:
+    if row_scalar(row, "Upper_Shadow") > 0.5:
         parts.append("ظل علوي طويل")
-    if row["Lower_Shadow"] > 0.5:
+    if row_scalar(row, "Lower_Shadow") > 0.5:
         parts.append("ظل سفلي طويل")
     return "، ".join(parts)
 

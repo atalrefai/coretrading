@@ -10,7 +10,7 @@
 
 **منصة تداول احترافية متعددة المحركات تجمع بين نماذج اللغة الكبيرة (GGUF)، الذكاء الكمي (ATIE)، التعلم الآلي، التعلم المعزز، الرؤية الحاسوبية للشارت، وتحليل الأخبار — كلها محلياً على جهازك**
 
-[المتطلبات](#-متطلبات-التشغيل) • [التثبيت](#-التثبيت) • [الاستخدام](#-الاستخدام) • [البنية المعمارية](#-البنية-المعمارية) • [شرح الوحدات](#-شرح-الوحدات-بالتفصيل) • [الإعدادات](#-ملف-الإعدادات-configyaml) • [لوحة التحكم](#-لوحة-التحكم-dashboard)
+[المتطلبات](#-متطلبات-التشغيل) • [التثبيت](#-التثبيت) • [إعداد MT5](#-إعداد-metatrader-5) • [الاستخدام](#-الاستخدام) • [البنية المعمارية](#-البنية-المعمارية) • [مسار التحليل](#-هيكلية-مسار-التحليل-والمراحل-الحية) • [ZCTE](#-zcte--محرك-القرار-بدون-تعارض)
 
 </div>
 
@@ -34,17 +34,20 @@
 4. [هيكل المشروع](#-هيكل-المشروع)
 5. [متطلبات التشغيل](#-متطلبات-التشغيل)
 6. [التثبيت](#-التثبيت)
-7. [الاستخدام](#-الاستخدام)
-8. [شرح الوحدات بالتفصيل](#-شرح-الوحدات-بالتفصيل)
-9. [مسار اتخاذ القرار](#-مسار-اتخاذ-القرار)
-10. [ملف الإعدادات config.yaml](#-ملف-الإعدادات-configyaml)
-11. [لوحة التحكم Dashboard](#-لوحة-التحكم-dashboard)
-12. [واجهة API](#-واجهة-api)
-13. [ملفات البيانات](#-ملفات-البيانات)
-14. [الاختبارات](#-الاختبارات)
-15. [الأخطاء الشائعة](#-الأخطاء-الشائعة)
-16. [خارطة الطريق](#-خارطة-الطريق)
-17. [المساهمة والترخيص](#-المساهمة-والترخيص)
+7. [إعداد MetaTrader 5](#-إعداد-metatrader-5)
+8. [الاستخدام](#-الاستخدام)
+9. [شرح الوحدات بالتفصيل](#-شرح-الوحدات-بالتفصيل)
+10. [مسار اتخاذ القرار](#-مسار-اتخاذ-القرار)
+11. [هيكلية مسار التحليل والمراحل الحية](#-هيكلية-مسار-التحليل-والمراحل-الحية)
+12. [ملف الإعدادات config.yaml](#-ملف-الإعدادات-configyaml)
+13. [لوحة التحكم Dashboard](#-لوحة-التحكم-dashboard)
+14. [واجهة API](#-واجهة-api)
+15. [ملفات البيانات](#-ملفات-البيانات)
+16. [الاختبارات](#-الاختبارات)
+17. [الأخطاء الشائعة](#-الأخطاء-الشائعة)
+18. [خارطة الطريق](#-خارطة-الطريق)
+19. [ZCTE — محرك القرار بدون تعارض](#-zcte--محرك-القرار-بدون-تعارض)
+20. [المساهمة والترخيص](#-المساهمة-والترخيص)
 
 ---
 
@@ -210,6 +213,7 @@ TR/
 │   ├── atie_plugins.py          # طبقات إضافية (session gate...)
 │   ├── atie_backtester.py       # backtest لـ ATIE فقط
 │   ├── atie_session.py          # تحليل الجلسات
+│   ├── atie_pattern_fast.py     # اكتشاف أنماط ATIE سريع (NumPy vectorized)
 │   │
 │   ├── ── محرك ML ──
 │   ├── ml_features.py           # هندسة الميزات + triple barrier labels
@@ -236,6 +240,11 @@ TR/
 │   │
 │   ├── ── القرار والدمج ──
 │   ├── decision_engine.py       # دمج احتمالي + MQS + استقرار
+│   ├── decision/                # ZCTE — Zero-Conflict Trading Engine
+│   │   ├── orchestrator.py      # نقطة دخول ZCTE
+│   │   ├── meta_decision_layer.py
+│   │   ├── reliability_engine.py
+│   │   └── adapters/            # محولات المحركات السبعة
 │   ├── signal_fusion.py         # غلاف دمج الإشارات
 │   ├── decision_mediator.py     # وسيط الأوزان المركبة
 │   ├── explainable_decision.py  # شجرة قرار عربية
@@ -394,6 +403,30 @@ copy config.yaml.example config.yaml
 python -c "import MetaTrader5 as mt5; print('MT5:', mt5.__version__)"
 pytest tests/ -q --tb=no
 ```
+
+---
+
+## 🔌 إعداد MetaTrader 5
+
+1. افتح **MetaTrader 5** وسجّل الدخول إلى حسابك (Demo أو Live).
+2. من لوحة التحكم → أيقونة **MT5** → أدخل:
+   - رقم الحساب
+   - اسم السيرفر
+   - كلمة المرور
+3. اضغط **Test** ثم **حفظ**.
+4. اضغط **اتصال MT5**.
+
+أو عدّل `config.yaml` مباشرة:
+
+```yaml
+mt5:
+  login: 12345678
+  password: "your_password"
+  server: "Broker-Demo"
+  magic_number: 98765
+```
+
+> كلمة مرور MT5 يمكن تخزينها عبر **keyring** (`security.use_keyring: true`) بدلاً من كتابتها صراحة في الملف.
 
 ---
 
@@ -598,10 +631,16 @@ signal = llm.analyze_market(prompt, entry_price=2345.20)
 
 **مسار القرار:**
 ```
-score_layers → dedupe → composite_score → score_to_signal
-→ calibrate_confidence → compute_expected_value → kelly_fraction
-→ run_plugins → record_prediction
+_run_layers_parallel (6 خيوط)
+  → score_layers → dedupe → composite_score → score_to_signal
+  → calibrate_confidence → compute_expected_value → kelly_fraction
+  → run_plugins → record_prediction
 ```
+
+**طبقة الأنماط (`atie_pattern_fast.py`):**
+- وضع سريع (`fast_mode: true`): مسح متجهّي على نافذة تاريخية محدودة بدل حلقات `iloc`.
+- بحث الأنماط المشابهة مرة واحدة في `_analyze_patterns` ثم إعادة استخدامها في `_build_knowledge_context`.
+- MTF يُحمَّل داخل خيط طبقة MTF عند `defer_mtf: true` (انظر أدناه).
 
 **تقرير ATIE (24 قسم):** من `1_executive_summary` إلى `24_position_sizing`، يتضمن SL/TP، حجم الصفقة، EV، ومعايرة.
 
@@ -867,13 +906,14 @@ build_unified_prompt_context(row, condition, memory)  # → سياق موحد ل
 
 ```
 1. load_market_snapshot()
-   ├── fetch_historical_data() + indicators + MTF
-   └── tick حي + جلسة السوق
+   ├── fetch_historical_data() + indicators (+ MTF اختياري)
+   └── tick حي + جلسة السوق + precomputed (S/R، أنماط، Fib)
 
-2. محركات متوازية:
-   ├── LLM: prompt_builder → TradingLLM.analyze_market()
-   ├── ATIE: ATIERunner.analyze_sync()
-   └── مساعدة: ML + Vision + Quant + Anomaly + News
+2. محركات متوازية (مع تتبع مراحل حي):
+   ├── ATIE: ATIERunner.analyze_sync() — 6 طبقات بالتوازي
+   ├── Intel: extract → understand → prompt (تحديثات تدريجية)
+   ├── LLM: يبدأ فور جاهزية الـ Prompt (لا ينتظر ATIE)
+   └── مساعدة لاحقاً: ML + Vision + Quant + Anomaly + News
 
 3. finalize_decision()
    ├── signal_fusion → decision_mediator
@@ -890,6 +930,8 @@ build_unified_prompt_context(row, condition, memory)  # → سياق موحد ل
    └── executor (إذا auto_trade مفعّل)
 ```
 
+> **للتفاصيل الكاملة عن المراحل المرئية، التوازي، وإعدادات الأداء:** راجع [هيكلية مسار التحليل والمراحل الحية](#-هيكلية-مسار-التحليل-والمراحل-الحية).
+
 ### حلقة التداول الآلي (TradingBot)
 
 ```
@@ -903,6 +945,212 @@ build_unified_prompt_context(row, condition, memory)  # → سياق موحد ل
 ```
 
 > **ملاحظة:** البوت يستخدم `signal_fusion` مباشرة (بدون MQS/stability/explain tree). التحليل الكامل عبر Dashboard/CLI يستخدم `finalize_decision`.
+
+---
+
+## 🔬 هيكلية مسار التحليل والمراحل الحية
+
+هذا القسم يوثّق **كيف يعمل مسار التحليل** في اللوحة (Analyze / ATIE)، وكيف تُحدَّث المراحل في الواجهة، والتعديلات البرمجية لتحسين السرعة دون الإضرار بجودة النتائج.
+
+### المكوّنات الرئيسية
+
+| الملف | الدور |
+|-------|------|
+| `analysis_pipeline.py` | `AnalysisJob` — مهمة خلفية، مراحل، نبضات حية، أوضاع `full` / `atie` / `parallel` |
+| `market_snapshot.py` | لقطة سوق موحّدة (بيانات + مؤشرات + precomputed) |
+| `advanced_trading_intelligence.py` | محرك ATIE — 6 طبقات متوازية + دمج قرار |
+| `atie_runner.py` | منسّق ATIE (singleton، قفل تحليل واحد في الوقت) |
+| `atie_pattern_fast.py` | اكتشاف أنماط سريع (NumPy) |
+| `analyze_runner.py` | نفس منطق التحليل للـ CLI بدون `AnalysisJob` |
+| `web_app.py` | `/api/analyze/status` + `/api/analyze/stream` (SSE) |
+| `static/js/dashboard.js` | عرض مسار العمل (workflow) + عدّاد زمني حي |
+
+### أوضاع التحليل في اللوحة
+
+| الوضع | `mode` | الوصف |
+|-------|--------|-------|
+| **تحليل السوق (Analyze)** | `full` | LLM + ATIE + دمج قرار كامل |
+| **تحليل ATIE فقط** | `atie` | بدون استدلال LLM — أسرع للمراقبة المستمرة |
+| **متوازي** | `parallel` | نفس `full` مع تتبع حالة LLM وATIE جنباً إلى جنب |
+
+### مراحل مسار Analyze (`STAGES`)
+
+يُعرَّف في `analysis_pipeline.py` ويُحدَّث عبر `_set_stage()`:
+
+| ID | التسمية | ماذا يحدث |
+|----|---------|-----------|
+| `connect` | الاتصال بمصدر البيانات | التحقق من MT5 |
+| `fetch` | جلب البيانات | شموع + تيك حي |
+| `indicators` | حساب المؤشرات | RSI, MACD, EMA, BB, ATR... |
+| `extract` | استخراج المعلومات | `build_extracted_info()` |
+| `understand` | فهم السياق | `build_model_understanding()` |
+| `intelligence` | محرك ATIE | `ATIERunner.analyze_sync()` |
+| `prompt` | بناء الـ Prompt | `convert_to_text_prompt()` |
+| `inference` | استدلال النموذج | `TradingLLM.analyze_market()` |
+| `conclude` | استخلاص النتائج | `finalize_decision()` |
+| `knowledge` | تطبيق المعرفة | دمج أنماط متعلّمة |
+| `complete` | اكتمال | حفظ `last_analyze.json` |
+
+### مراحل مسار ATIE (`ATIE_STAGES`)
+
+| ID | التسمية | مصدر التحديث |
+|----|---------|--------------|
+| `connect` … `indicators` | اتصال / جلب / مؤشرات | `_run_atie()` |
+| `layer_candle` … `layer_patterns` | الطبقات الست | `_atie_layer_callback()` ← `on_layer` |
+| `layer_knowledge` | المعرفة التكيفية | داخل `analyze()` بعد الطبقات |
+| `decision` | اتخاذ القرار | دمج الطبقات + ثقة |
+| `learning` | تحديث التعلم | `schedule_knowledge_update()` |
+| `complete` | اكتمال | نهاية المسار |
+
+### مخطط التوازي (وضع Analyze الكامل)
+
+```mermaid
+flowchart TB
+    subgraph snapshot [لقطة السوق]
+        A[fetch + indicators] --> B[precomputed]
+        A --> C{defer_mtf?}
+        C -->|true| D[mtf_data فارغ]
+        C -->|false| E[MTFAnalyzer 4 أطر]
+    end
+
+    subgraph parallel [تنفيذ متوازي]
+        F[ATIE 6 طبقات]
+        G[extract + understand + prompt]
+        H[LLM inference]
+    end
+
+    snapshot --> parallel
+    G -->|Prompt جاهز| H
+    F --> I[as_completed — إغلاق كل مرحلة فور انتهائها]
+    H --> I
+    I --> J[finalize_decision]
+```
+
+**قواعد التوازي المهمة:**
+1. **ATIE يبدأ فوراً** مع بيانات اللقطة (لا ينتظر LLM).
+2. **LLM يبدأ فور جاهزية الـ Prompt** (لا ينتظر ATIE).
+3. **`as_completed`** يُغلق مرحلة `intelligence` أو `inference` بمجرد انتهاء المحرك المعني.
+4. مراحل `extract` / `understand` / `prompt` تُحدَّث **تدريجياً** داخل خيط بناء الـ Prompt.
+
+### طبقات ATIE المتوازية
+
+داخل `AdvancedTradingIntelligenceEngine._run_layers_parallel()`:
+
+| الطبقة | الدالة | ملاحظات أداء |
+|--------|--------|--------------|
+| Candlestick | `_analyze_candlestick` | سريعة |
+| Statistical | `_analyze_statistical` | `_first_passage_probs` متجهّي (NumPy) |
+| Behavioral | `_analyze_behavioral` | سريعة |
+| Structural | `_analyze_structural` | يستخدم `precomputed.levels` |
+| MTF | `_analyze_mtf_lazy` | يجلب MTF عند الحاجة إذا `defer_mtf: true` |
+| Patterns | `_analyze_patterns` + `discover_patterns_fast` | بحث مشابهة مرة واحدة |
+
+كل طبقة تُبلّغ الواجهة عبر:
+```python
+on_layer(stage_id, "active", label)   # عند بدء الخيط
+on_layer(stage_id, "done", detail)    # عند الاكتمال
+```
+
+### نظام تتبع المراحل في الواجهة
+
+#### Backend (`AnalysisJob`)
+
+| الآلية | الوظيفة |
+|--------|---------|
+| `_set_stage()` | مراحل Analyze — يحدّث التقدّم دائماً عبر `_refresh_stage_pointer()` |
+| `_set_atie_stage(..., exclusive=False)` | طبقات ATIE متوازية — لا تُنهي الطبقات الأخرى خطأً |
+| `_refresh_atie_pointer()` | مؤشر المرحلة الحالية + `atie_progress` من عدد `done` / `active` |
+| `_start_heartbeat()` | `heartbeat_ts` كل ~180ms أثناء التشغيل — يحرّك SSE حتى أثناء عمل طويل |
+| `get_status()` | أثناء `running` يُرجع الحالة مباشرة **بدون قراءة القرص** |
+
+#### Frontend (`dashboard.js`)
+
+| الآلية | الوظيفة |
+|--------|---------|
+| `streamAnalysis()` | SSE من `/api/analyze/stream` (تحديث ~150ms أثناء التشغيل) |
+| `pollAnalysisFallback()` | polling كل 400ms عند فشل SSE |
+| `formatStageDuration()` | عدّاد حي للمرحلة النشطة من `stage.ts` |
+| `renderWorkflowPanel()` | شريط تقدّم + مؤشر «هنا الآن» |
+
+#### API البث
+
+```
+GET /api/analyze/stream   → Server-Sent Events (حالة كاملة JSON)
+GET /api/analyze/status   → polling يدوي
+POST /api/analyze/start   → body: { "mode": "full" | "atie" }
+```
+
+### تحسينات الأداء (تعديلات 2026-06)
+
+| المشكلة السابقة | الحل | الملفات |
+|-----------------|------|---------|
+| التقدّم لا يتحرك عند `done` | `_refresh_stage_pointer()` بعد كل تحديث مرحلة | `analysis_pipeline.py` |
+| MTF (4 أطر) يبطئ بداية المسار | `defer_mtf: true` — MTF داخل طبقة ATIE فقط | `market_snapshot.py`, `advanced_trading_intelligence.py` |
+| «استدلال النموذج» ينتظر ATIE | `as_completed` + تفعيل inference عند بدء LLM فقط | `analysis_pipeline.py` |
+| طبقة الأنماط تبدو متوقفة | تتبع متوازٍ `exclusive=False` + إشعارات `layer_knowledge` / `decision` | `analysis_pipeline.py`, `advanced_trading_intelligence.py` |
+| بحث أنماط مكرر | `find_similar_patterns` مرة واحدة + تمرير للسياق | `advanced_trading_intelligence.py`, `adaptive_knowledge.py` |
+| حلقات إحصائية بطيئة | `vector_backtest` + `_first_passage_probs` متجهّي | `atie_pattern_fast.py`, `advanced_trading_intelligence.py` |
+| قفل طويل على قاعدة المعرفة | نسخ قائمة الأنماط خارج القفل ثم البحث | `adaptive_knowledge.py` |
+| SSE بطيء / قراءة ملف أثناء التشغيل | نبضات heartbeat + `get_status` بدون `_load_last_analyze` أثناء `running` | `analysis_pipeline.py`, `web_app.py` |
+
+### إعدادات الأداء ذات الصلة
+
+```yaml
+decision_engine:
+  snapshot_cache: true    # إعادة استخدام لقطة نفس الشمعة
+  defer_mtf: true         # تأجيل MTF لطبقة ATIE (موصى به — أسرع بداية)
+
+intelligence_engine:
+  statistical_lookback: 350
+  mtf_bars: 120           # شموع MTF عند التحميل المؤجّل (أقل = أسرع)
+  patterns:
+    fast_mode: true       # مسح NumPy بدل الحلقات القديمة
+    backtest_lookback: 320
+    horizon_bars: 2
+    min_samples: 8
+    similar_search_limit: 40
+  knowledge:
+    max_patterns: 200
+```
+
+### تدفق الحالة (`AnalysisJob.state`)
+
+حقول مهمة للواجهة:
+
+```python
+{
+    "running": bool,
+    "mode": "full" | "atie" | "parallel",
+    "progress": 0-100,              # مسار Analyze
+    "atie_progress": 0-100,         # مسار ATIE
+    "current_stage": str,
+    "current_stage_label": str,
+    "current_atie_stage": str,
+    "stages": [...],                # قائمة مراحل مع status/duration
+    "atie_stages": [...],
+    "parallel_status": {"llm": "...", "atie": "..."},
+    "heartbeat_ts": float,            # نبضة حية
+    "atie_report": {...},
+    "signal": {...},
+}
+```
+
+### اختبارات ذات صلة
+
+```bash
+pytest tests/test_atie_pattern_fast.py -v
+pytest tests/test_analysis_pipeline.py -v
+pytest tests/test_backtest_meta.py -v
+```
+
+### استكشاف بطء متبقٍ
+
+| العرض في اللوحة | السبب المحتمل | ملاحظة |
+|-----------------|---------------|--------|
+| `استدلال النموذج` 30–120 ثانية | وقت تشغيل GGUF محلياً | طبيعي حسب CPU/GPU وحجم النموذج |
+| `طبقة MTF` | جلب 4 أطر من MT5 | قلّل `mtf_bars` أو عطّل `defer_mtf: false` فقط إذا تحتاج MTF في الـ Prompt مبكراً |
+| `طبقة إحصائية` | `statistical_lookback` كبير | خفّض إلى 200–250 |
+| لا حركة في الشريط أصلاً | SSE معطّل | تحقق من Console؛ Fallback polling يعمل كل 400ms |
 
 ---
 
@@ -953,6 +1201,8 @@ decision_engine:
   mqs_trade_threshold: 35
   calibration_enabled: true
   dynamic_levels_enabled: true
+  snapshot_cache: true       # تخزين لقطة السوق لنفس الشمعة
+  defer_mtf: true            # تأجيل MTF — يُحمَّل داخل طبقة ATIE (أسرع بداية)
 ```
 
 ### intelligence_engine — ATIE
@@ -961,7 +1211,15 @@ intelligence_engine:
   enabled: true
   auto_trade: false
   min_confidence: 0.55
+  statistical_lookback: 350
+  mtf_bars: 120              # عند defer_mtf — عدد شموع كل إطار MTF
   kelly_sizing_enabled: false
+  patterns:
+    fast_mode: true          # اكتشاف أنماط متجهّي (atie_pattern_fast.py)
+    backtest_lookback: 320
+    horizon_bars: 2
+    min_samples: 8
+    similar_search_limit: 40
   knowledge:
     max_patterns: 200
     min_occurrences: 3
@@ -1024,6 +1282,7 @@ upgrades:
 ```
 
 ### أقسام أخرى
+- `zcte` — محرك القرار بدون تعارض (انظر [قسم ZCTE](#-zcte--محرك-القرار-بدون-تعارض))
 - `news_intelligence` — تحليل الأخبار
 - `anomaly_detection` — كشف الشذوذ
 - `external_data` — DXY/GC
@@ -1064,6 +1323,27 @@ python main.py --mode dashboard
 | **النظام** | صحة MT5، جدولة، نسخ احتياطي |
 | **سجل التوقعات** | دقة الإسقاطات السابقة |
 
+### الشريط العلوي (Navbar)
+
+- **الرصيد الحالي** و **Equity** — يتحدّثان تلقائياً
+- **تفعيل / تعطيل التداول الآلي** — زر تبديل (Demo افتراضياً)
+- **إعدادات MT5** — رقم الحساب، السيرفر، كلمة المرور
+- شارات الحالة: MT5 | Model | Bot | ZCTE
+
+### أزرار إغلاق الصفقات
+
+| الزر | الوظيفة |
+|------|---------|
+| إغلاق الرابحة | يغلق الصفقات ذات الربح العائم > 0 |
+| إغلاق الخاسرة | يغلق الصفقات ذات الربح العائم < 0 |
+| إغلاق الكل | يغلق جميع صفقات النظام (`magic_number`) |
+
+### التداول الآلي من اللوحة
+
+- **تفعيل التداول الآلي** → يشغّل البوت في وضع Demo
+- **تعطيل التداول الآلي** → يوقف البوت
+- زر **Live ⚠️** في تبويب التداول → تداول حقيقي (يتطلب تأكيد)
+
 ### التخطيط
 
 ```
@@ -1094,6 +1374,23 @@ python main.py --mode dashboard
 | **تداول** | `/api/trading/start`, `/api/trading/stop`, `/api/positions` |
 | **أخبار** | `/api/news/status`, `/api/news/analyze`, `/api/calendar/today` |
 | **نظام** | `/api/system/health`, `/api/config`, `/api/backup/run` |
+| **ZCTE** | `/api/zcte/status`, `/api/zcte/reliability`, `/api/zcte/experts` |
+
+### إغلاق الصفقات — مثال API
+
+```json
+POST /api/positions/close
+{ "filter": "winners" }   // winners | losers | all
+{ "ticket": 12345678 }    // صفقة واحدة
+```
+
+### نتائج Backtest المحفوظة
+
+```
+data/backtest_results/backtest_YYYYMMDD_HHMMSS.json
+data/backtest_results/trades_YYYYMMDD_HHMMSS.json
+data/backtest_results/report_YYYYMMDD_HHMMSS.html
+```
 
 ---
 
@@ -1110,6 +1407,7 @@ python main.py --mode dashboard
 | `data/vision_history.json` | chart_vision | سجل الرؤية البصرية |
 | `data/vision_backtest.json` | vision_backtester | نتائج backtest الرؤية |
 | `data/ml_models/` | ml_trainer | نماذج ML (joblib, pt) |
+| `data/reliability_store.json` | reliability_engine | موثوقية محركات ZCTE |
 | `data/feed_cache/` | feed_cache | تخزين مؤقت خارجي |
 | `data/dashboard_auth.json` | dashboard_auth | بيانات المصادقة |
 | `logs/trading.log` | loguru | سجل التداول |
@@ -1158,7 +1456,13 @@ pytest tests/test_ml_engine.py -v
 | `test_notifier.py` | Telegram |
 | `test_volatility_adaptive.py` | مضاعفات تذبذب |
 | `test_dynamic_levels.py` | SL/TP ديناميكية |
-| `test_analysis_pipeline.py` | مسار التحليل |
+| `test_atie_pattern_fast.py` | مسح أنماط متجهّي، vector_backtest |
+| `test_analysis_pipeline.py` | مسار التحليل ومراحل الواجهة |
+| `test_zcte.py` | Decision Score، Execution Modes، تعارض |
+| `test_zcte_integration.py` | تكامل ZCTE مع finalize_decision |
+| `test_zcte_v12.py` | bootstrap، staged entry، WAIT |
+| `test_zcte_v13.py` | isotonic calibration، plugins |
+| `test_zcte_e2e.py` | مسار كامل بدون MT5 |
 | `test_finalize_decision_integration.py` | تكامل finalize_decision |
 | `test_signal_presenter.py` | عرض عربي |
 | `test_ml_backtester.py` | backtest ML |
@@ -1222,12 +1526,313 @@ $env:TMP="C:\tmp"; $env:TEMP="C:\tmp"
 - [x] مصادقة + keyring + إشعارات
 - [x] إسقاط سعر + تتبع دقة
 - [x] 31 ملف اختبار
+- [x] مسار تحليل متوازي مع مراحل حية (SSE + heartbeat)
+- [x] طبقة أنماط ATIE سريعة (`atie_pattern_fast.py`)
+- [x] تأجيل MTF وتحسين تتبع مراحل Analyze/ATIE
+- [x] **ZCTE** — Zero-Conflict Trading Engine (محرك قرار بدون شلل التعارض)
 
 ### قيد التطوير 🔄
 - [ ] Fine-tuning مخصص للذهب
 - [ ] Telegram Bot للتحكم
 - [ ] دعم أصول إضافية (EURUSD, BTC)
 - [ ] Cloud deployment على VPS
+
+---
+
+## 🧠 ZCTE — محرك القرار بدون تعارض
+
+> **Zero-Conflict Trading Engine** — محرك قرار الجيل التالي: يتداول بثقة حتى مع تعارض المحركات.
+
+### المشكلة والحل
+
+عند تفعيل التداول الآلي، كان النظام يتوقف عند تعارض المحركات (مثلاً Analyze يقول شراء وML يقول بيع).  
+**ZCTE** يحل مشكلة «شلل التعارض» عبر تحويل التعارض إلى معلومة تُستخدم في القرار:
+
+```
+التعارض ≠ خطأ
+التعارض = معلومة تُستخدم في القرار
+```
+
+| المخرج | الوصف |
+|--------|--------|
+| `decision_score` | درجة 0–100 تحدد قوة القرار |
+| `execution_mode` | FULL / NORMAL / REDUCED / PROBE / WAIT / SKIP |
+| `position_size_multiplier` | تعديل حجم اللوت تلقائياً |
+| `conflict_index` | مقياس التعارض (معلومة لا عقوبة) |
+
+### التفعيل
+
+```yaml
+zcte:
+  enabled: true          # true = ZCTE | false = المسار الكلاسيكي
+  min_trade_score: 60    # أقل score للتنفيذ
+  online_learning: true  # تحديث الأوزان بعد كل صفقة
+```
+
+عند `enabled: false` يعمل النظام القديم (`decision_mediator` + `finalize_decision`) دون أي تغيير.
+
+### المعمارية — 7 طبقات
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│  Layer 1 — Expert Agents (المحركات الخمسة + Quant + News)  │
+├─────────────────────────────────────────────────────────────┤
+│  Layer 2 — Evidence Normalizer (توزيعات احتمالية معايرة)   │
+├─────────────────────────────────────────────────────────────┤
+│  Layer 3 — Context Engine (نظام السوق، جلسة، أخبار)        │
+├─────────────────────────────────────────────────────────────┤
+│  Layer 4 — Reliability Engine (أداء كل محرك تاريخياً)      │
+├─────────────────────────────────────────────────────────────┤
+│  Layer 5 — Meta Decision Layer (دمج بايزي + Decision Score)  │
+├─────────────────────────────────────────────────────────────┤
+│  Layer 6 — Risk Orchestrator (حجم اللوت، SL/TP)            │
+├─────────────────────────────────────────────────────────────┤
+│  Layer 7 — Online Learning (تحديث بعد كل صفقة مغلقة)       │
+└─────────────────────────────────────────────────────────────┘
+```
+
+**تدفق البيانات:**
+
+```
+Analyze ──┐
+ATIE    ──┤
+ML      ──┼──► ExpertEvidence[] ──► Meta Layer ──► MetaDecision ──► Executor
+Vision  ──┤         ▲                    │
+Indicators┘         │                    ├── Decision Score
+Quant ──────────────┤                    ├── Execution Mode
+News ───────────────┘                    └── position_size_multiplier
+              Reliability Engine ◄──────── Online Learning
+              Context Engine
+```
+
+### المحركات (Expert Agents)
+
+| المحرك | الملف | المدخلات | المخرجات |
+|--------|-------|----------|----------|
+| **Analyze** | `adapters/analyze_adapter.py` | `llm_signal` | BUY/SELL/HOLD + ثقة |
+| **ATIE** | `adapters/atie_adapter.py` | `atie_report` | اتجاه + TP/SL + أسباب |
+| **ML** | `adapters/ml_adapter.py` | `ml_signal` / `rl_signal` | احتمال + ثقة |
+| **Chart Vision** | `adapters/vision_adapter.py` | `vision_signal` | أنماط + اتجاه |
+| **Indicators** | `adapters/indicators_adapter.py` | `row` + `df` | نسبة مؤشرات صاعد/هابط |
+| **Quant** | `adapters/quant_adapter.py` | `quant_report` | اتجاه كمّي |
+| **News** | `adapters/news_adapter.py` | `news_context` | اتجاه إخباري |
+
+كل محرك يُخرج `ExpertEvidence` — **ليس قراراً نهائياً**.
+
+### Decision Score (0–100)
+
+| المحور | الوزن |
+|--------|-------|
+| جودة الاتجاه | 20% |
+| توافق المحركات | 15% |
+| قوة الإشارة | 15% |
+| جودة البيانات (MQS) | 10% |
+| موثوقية المحركات | 15% |
+| ملاءمة النظام السوقي | 10% |
+| Risk/Reward | 10% |
+| بوابة المخاطر | 5% |
+
+**عتبات التنفيذ:**
+
+| Score | الوضع | حجم اللوت |
+|-------|-------|-----------|
+| 90–100 | FULL | 100% |
+| 80–89 | NORMAL | 85% |
+| 70–79 | REDUCED | 60% |
+| 60–69 | PROBE / WAIT | 25% أو انتظار |
+| < 60 | SKIP | لا تداول |
+
+### التعامل مع التعارض
+
+| Conflict Index | الإجراء |
+|----------------|---------|
+| 0.0–0.25 | تنفيذ كامل |
+| 0.25–0.45 | حجم طبيعي |
+| 0.45–0.65 | حجم مخفض |
+| 0.65–0.80 | صفقة تجريبية (Probe) |
+| > 0.80 + Score منخفض | SKIP فقط |
+
+**لا يُوقف التداول** بسبب التعارض وحده — يُخفّض الحجم أو يُؤجّل القرار.
+
+**مثال عملي:**
+
+```
+Analyze    → BUY  (68%)
+ATIE       → BUY  (74%)
+ML         → SELL (61%)
+Vision     → BUY  (70%)
+Indicators → SELL (58%)
+```
+
+- **النظام القديم:** تعارض → HOLD → لا تداول
+- **ZCTE:** P(BUY)=0.71, Conflict=0.38, Score=76 → **BUY بحجم 60%**
+
+### Reliability Engine
+
+**الملف:** `src/decision/reliability_engine.py`  
+**التخزين:** `data/reliability_store.json`
+
+لكل محرك يُحسب: Win Rate (مع Bayesian Shrinkage)، Profit Factor، Precision/F1، Brier Score، Sharpe Rolling.
+
+```
+w_final = w_base × R_reliability × R_context
+```
+
+### Online Learning
+
+**الملف:** `src/decision/online_learner.py`
+
+بعد كل صفقة مغلقة (عبر `learning_bridge.py`):
+
+1. تسجيل **Attribution** — أي محرك كان على الجانب الصحيح؟
+2. تحديث `reliability_store.json`
+3. تعديل منحنيات المعايرة (EMA بطيء = مقاومة overfitting)
+
+### هيكل ملفات ZCTE
+
+```
+src/decision/
+├── contracts.py           # ExpertEvidence, MetaDecision, DecisionContext
+├── expert_registry.py     # سجل Plug-in للمحركات
+├── evidence_normalizer.py
+├── context_engine.py
+├── reliability_engine.py
+├── confidence_fusion.py   # دمج Bayesian Log-Odds
+├── conflict_resolver.py   # Execution Modes
+├── decision_scorer.py     # Decision Score 0-100
+├── meta_decision_layer.py # الطبقة العليا
+├── meta_ai_layer.py       # سرد تفسيري + Monte Carlo + Walk-Forward
+├── online_learner.py
+├── orchestrator.py        # نقطة الدخول: build_meta_decision()
+├── risk_orchestrator.py   # دمج SL/TP + دخول مرحلي
+├── staged_entry.py        # دخول على مرحلتين
+├── shadow_mode.py         # مقارنة ZCTE vs القديم
+├── calibration_store.py   # معايرة دائمة
+├── zcte_bootstrap.py      # تحميل أوزان متعلّمة عند الإقلاع
+├── zcte_isotonic.py       # معايرة Isotonic
+├── zcte_plugins.py        # خبراء ديناميكيون
+├── zcte_wait.py           # WAIT + إعادة تحليل
+├── zcte_backtest.py       # دمج Backtest
+├── zcte_monte_carlo.py
+├── zcte_walk_forward.py
+├── decision_brief.py      # ملخص أساس القرار للوحة التحكم
+├── mtf_tiebreaker.py      # كسر التعارض عبر MTF
+└── adapters/
+    ├── analyze_adapter.py
+    ├── atie_adapter.py
+    ├── ml_adapter.py
+    ├── rl_adapter.py
+    ├── vision_adapter.py
+    ├── indicators_adapter.py
+    ├── quant_adapter.py
+    └── news_adapter.py
+```
+
+### التكامل مع النظام الحالي
+
+| الملف | التعديل |
+|-------|---------|
+| `decision_engine.py` | `finalize_decision()` يوجّه إلى ZCTE عند `zcte.enabled` |
+| `analysis_pipeline.py` | يمرر `row`, `df`, `condition`, `session` |
+| `trading_bot.py` | نفس مسار ZCTE + `should_allow_auto_trade` |
+| `executor.py` | يطبّق `position_size_multiplier` على اللوت |
+| `trade_memory.py` | يخزّن `engine_votes` في `market_context` |
+| `learning_bridge.py` | يستدعي `online_learner` بعد الإغلاق |
+| `atie_backtester.py` / `ml_backtester.py` | ZCTE عبر `gate_backtest_bar` |
+| `continuous_reanalysis.py` | WAIT → إعادة تحليل تلقائية |
+
+### إضافة محرك جديد (Plug-in)
+
+```python
+from src.decision.expert_registry import register_expert
+from src.decision.contracts import DecisionContext, ExpertEvidence
+
+@register_expert("order_flow", label="Order Flow", version="1.0")
+def order_flow_expert(ctx: DecisionContext) -> ExpertEvidence:
+    return ExpertEvidence(engine_id="order_flow", action="BUY", ...)
+```
+
+```yaml
+zcte:
+  experts:
+    order_flow:
+      enabled: true
+```
+
+### الإعدادات الكاملة
+
+```yaml
+zcte:
+  enabled: true
+  min_trade_score: 60
+  min_direction_prob: 0.42
+  mqs_skip_threshold: 25
+  mqs_trade_threshold: 35
+  conflict_penalty_alpha: 0.35
+  online_learning: true
+  base_weights:
+    analyze: 0.20
+    atie: 0.25
+    ml: 0.15
+    vision: 0.12
+    indicators: 0.13
+    quant: 0.08
+    news: 0.07
+  experts:
+    analyze: { enabled: true }
+    atie: { enabled: true }
+    ml: { enabled: true }
+    vision: { enabled: true }
+    indicators: { enabled: true }
+    quant: { enabled: true }
+    news: { enabled: true }
+  execution_modes:
+    FULL: { lot_mult: 1.0 }
+    NORMAL: { lot_mult: 0.85 }
+    REDUCED: { lot_mult: 0.60 }
+    PROBE: { lot_mult: 0.25 }
+```
+
+### اختبار ZCTE
+
+```bash
+pytest tests/test_zcte.py -v
+pytest tests/test_zcte_integration.py -v
+pytest tests/test_zcte_v12.py -v
+pytest tests/test_zcte_v13.py -v
+pytest tests/test_zcte_e2e.py -v
+```
+
+**قبل التداول الحقيقي:**
+
+1. **Backtest** — مقارنة ZCTE vs القديم (`shadow_mode`)
+2. **Walk-Forward** — `backtesting.walk_forward: true`
+3. **Paper Trading** — `dry_run` مع `zcte.enabled: true`
+4. **Monte Carlo** — عبر `zcte_monte_carlo.py` / `quant_analysis`
+
+### KPIs للمراقبة
+
+| المؤشر | الهدف |
+|--------|-------|
+| متوسط Decision Score | ≥ 72 |
+| نسبة SKIP | < 40% |
+| Conflict Index | 0.3–0.5 طبيعي |
+| Reliability per engine | > 0.55 |
+| Probe win rate | > 45% |
+
+### مراحل التنفيذ (مكتملة — v1.3)
+
+| المرحلة | المحتوى |
+|---------|---------|
+| **0** | `src/decision/` package، عقود، orchestrator، تكامل `finalize_decision` |
+| **1** | `indicators_adapter`، إزالة شلل التعارض، `should_allow_auto_trade` |
+| **2** | `reliability_engine`، `reliability_store.json`، `engine_votes` |
+| **3** | `meta_decision_layer`، `confidence_fusion`، `conflict_resolver`، `decision_scorer` |
+| **4** | `online_learner`، تكامل `learning_bridge` |
+| **5** | `expert_registry`، اختبارات التكامل |
+| **6** | معايرة دائمة، `rl_adapter`، `mtf_tiebreaker`، `risk_orchestrator`، `shadow_mode`، WAIT، backtest |
+| **7** | `zcte_bootstrap`، `staged_entry`، إعادة تحليل WAIT، `meta_ai_layer`، Dashboard |
+| **8** | `zcte_isotonic`، `zcte_plugins`، سرد LLM اختياري، اختبارات e2e |
 
 ---
 

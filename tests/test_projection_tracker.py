@@ -93,3 +93,85 @@ def test_version_increment_on_refresh():
         r2 = tracker.record_prediction("EURUSD", "H1", base, prediction_type="refresh")
         assert r1["version"] == 1
         assert r2["version"] == 2
+
+
+def test_delete_predictions():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "proj.json"
+        tracker = ProjectionTracker(path=path)
+        base = {
+            "enabled": True,
+            "current_price": 100,
+            "confidence_score": 50,
+            "candles": [],
+            "chart_data": {
+                "timeframe": "H1",
+                "historical": [{"datetime": "t1", "open": 1, "high": 2, "low": 0.5, "close": 1.5}],
+                "projected": [{"datetime": "t2", "open": 1.5, "high": 2, "low": 1.4, "close": 1.8}],
+            },
+        }
+        r1 = tracker.record_prediction("EURUSD", "H1", base)
+        r2 = tracker.record_prediction("GBPUSD", "H1", base)
+        result = tracker.delete_predictions([r1["id"]])
+        assert result["deleted"] == 1
+        history = tracker.get_history()
+        assert len(history["predictions"]) == 1
+        assert history["predictions"][0]["id"] == r2["id"]
+
+
+def test_get_history_pagination():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "proj.json"
+        tracker = ProjectionTracker(path=path)
+        base = {
+            "enabled": True,
+            "current_price": 100,
+            "confidence_score": 50,
+            "candles": [],
+            "chart_data": {
+                "timeframe": "H1",
+                "historical": [{"datetime": "t1", "open": 1, "high": 2, "low": 0.5, "close": 1.5}],
+                "projected": [{"datetime": "t2", "open": 1.5, "high": 2, "low": 1.4, "close": 1.8}],
+            },
+        }
+        for i in range(5):
+            tracker.record_prediction(f"SYM{i}", "H1", base)
+
+        page1 = tracker.get_history(limit=2, offset=0)
+        assert len(page1["predictions"]) == 2
+        assert page1["pagination"]["total"] == 5
+        assert page1["pagination"]["total_pages"] == 3
+        assert page1["pagination"]["page"] == 1
+
+        page2 = tracker.get_history(limit=2, offset=2)
+        assert len(page2["predictions"]) == 2
+        assert page2["pagination"]["page"] == 2
+
+        page3 = tracker.get_history(result="pending")
+        assert all(p.get("overall_result") == "pending" for p in page3["predictions"])
+
+        evaluated = tracker.get_history(status="evaluated")
+        assert evaluated["pagination"]["total"] == 0
+
+
+def test_delete_all_predictions():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "proj.json"
+        tracker = ProjectionTracker(path=path)
+        base = {
+            "enabled": True,
+            "current_price": 100,
+            "confidence_score": 50,
+            "candles": [],
+            "chart_data": {
+                "timeframe": "H1",
+                "historical": [{"datetime": "t1", "open": 1, "high": 2, "low": 0.5, "close": 1.5}],
+                "projected": [{"datetime": "t2", "open": 1.5, "high": 2, "low": 1.4, "close": 1.8}],
+            },
+        }
+        tracker.record_prediction("EURUSD", "H1", base)
+        tracker.record_prediction("GBPUSD", "H1", base)
+        result = tracker.delete_all_predictions()
+        assert result["deleted"] == 2
+        assert tracker.get_history()["predictions"] == []
+        assert tracker.get_status()["active_keys"] == []

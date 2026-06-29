@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>سجل توقعات السعر المستقبلي</title>
   <link rel="icon" type="image/png" href="/static/img/organization-logo.png">
-  <link rel="stylesheet" href="/static/css/dashboard.css?v=20260625proj">
+  <link rel="stylesheet" href="/static/css/dashboard.css?v=20260629ph">
   <script src="https://cdn.plot.ly/plotly-2.27.0.min.js"></script>
 </head>
 <body class="projection-history-page">
@@ -46,10 +46,11 @@
       <label>النتيجة
         <select id="filter-result">
           <option value="">الكل</option>
-          <option value="win">رابح</option>
-          <option value="loss">خاسر</option>
-          <option value="partial">جزئي</option>
           <option value="pending">معلّق</option>
+          <option value="partial">جزئي</option>
+          <option value="win">كامل (رابح)</option>
+          <option value="loss">خاسر</option>
+          <option value="evaluated">مُقيَّم</option>
         </select>
       </label>
       <button type="button" class="btn btn-primary btn-xs" id="btn-apply-filters">تطبيق</button>
@@ -69,11 +70,26 @@
   </section>
 
   <section class="glass-panel ph-table-panel">
-    <div class="panel-title">سجل التوقعات التفصيلي</div>
+    <div class="ph-table-header">
+      <div class="panel-title">سجل التوقعات التفصيلي</div>
+      <div class="ph-table-actions">
+        <button type="button" class="btn btn-xs btn-secondary" id="ph-btn-delete-selected" disabled title="حذف العناصر المحدّدة">حذف المحدّد</button>
+        <button type="button" class="btn btn-xs btn-danger" id="ph-btn-delete-all" title="حذف جميع التوقعات">حذف الكل</button>
+      </div>
+    </div>
+    <div class="ph-table-filters" id="ph-table-filters" role="group" aria-label="فلترة النتائج">
+      <button type="button" class="ph-filter-chip active" data-filter="" data-filter-type="">الكل</button>
+      <button type="button" class="ph-filter-chip" data-filter="pending" data-filter-type="result">معلّق</button>
+      <button type="button" class="ph-filter-chip" data-filter="partial" data-filter-type="result">جزئي</button>
+      <button type="button" class="ph-filter-chip" data-filter="win" data-filter-type="result">كامل</button>
+      <button type="button" class="ph-filter-chip" data-filter="loss" data-filter-type="result">خاسر</button>
+      <button type="button" class="ph-filter-chip" data-filter="evaluated" data-filter-type="status">مُقيَّم</button>
+    </div>
     <div class="ph-table-wrap">
       <table class="ph-table" id="ph-predictions-table">
         <thead>
           <tr>
+            <th class="ph-col-check"><input type="checkbox" id="ph-select-all" title="تحديد الكل" aria-label="تحديد الكل"></th>
             <th>التاريخ</th>
             <th>الأصل</th>
             <th>الإطار</th>
@@ -86,9 +102,19 @@
           </tr>
         </thead>
         <tbody id="ph-predictions-body">
-          <tr><td colspan="9" class="muted">جاري التحميل...</td></tr>
+          <tr><td colspan="10" class="muted">جاري التحميل...</td></tr>
         </tbody>
       </table>
+    </div>
+    <div class="ph-pagination" id="ph-pagination">
+      <span class="ph-page-info muted xs" id="ph-page-info">—</span>
+      <div class="ph-page-btns">
+        <button type="button" class="btn btn-xs btn-secondary" id="ph-page-first" disabled title="الصفحة الأولى">«</button>
+        <button type="button" class="btn btn-xs btn-secondary" id="ph-page-prev" disabled>السابق</button>
+        <span class="ph-page-num" id="ph-page-num">1 / 1</span>
+        <button type="button" class="btn btn-xs btn-secondary" id="ph-page-next" disabled>التالي</button>
+        <button type="button" class="btn btn-xs btn-secondary" id="ph-page-last" disabled title="الصفحة الأخيرة">»</button>
+      </div>
     </div>
   </section>
 
@@ -108,6 +134,18 @@
   </div>
 </div>
 
-<script src="/static/js/projection_history.js?v=20260625proj"></script>
+<div class="ph-modal" id="ph-confirm-modal" hidden>
+  <div class="ph-modal-backdrop" data-ph-confirm-cancel></div>
+  <div class="ph-modal-card ph-confirm-card glass-panel">
+    <h3 id="ph-confirm-title">تأكيد الحذف</h3>
+    <p id="ph-confirm-message" class="ph-confirm-message"></p>
+    <div class="ph-confirm-actions">
+      <button type="button" class="btn btn-secondary" data-ph-confirm-cancel>إلغاء</button>
+      <button type="button" class="btn btn-danger" id="ph-confirm-ok">حذف</button>
+    </div>
+  </div>
+</div>
+
+<script src="/static/js/projection_history.js?v=20260629ph"></script>
 </body>
 </html>

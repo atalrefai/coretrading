@@ -4,6 +4,7 @@ trade_memory.py — محرك الذاكرة والتعلم الذاتي من ا�
 
 import json
 import sqlite3
+from contextlib import closing
 from dataclasses import dataclass, asdict
 from datetime import datetime
 from pathlib import Path
@@ -44,8 +45,8 @@ class TradeMemoryEngine:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
 
-    def _conn(self) -> sqlite3.Connection:
-        return sqlite3.connect(str(self.db_path))
+    def _conn(self):
+        return closing(sqlite3.connect(str(self.db_path)))
 
     def _init_db(self) -> None:
         with self._conn() as conn:
@@ -93,6 +94,11 @@ class TradeMemoryEngine:
             "risk_reward": signal.get("risk_reward"),
             "trade_type": signal.get("trade_type"),
             "timeframe_confluence": signal.get("timeframe_confluence"),
+            "engine_votes": signal.get("engine_votes") or (signal.get("zcte") or {}).get("audit_trail", {}).get("votes"),
+            "decision_score": signal.get("decision_score"),
+            "execution_mode": signal.get("execution_mode"),
+            "zcte": signal.get("zcte"),
+            "staged_entry": signal.get("staged_entry"),
         }
         with self._conn() as conn:
             conn.execute("""
@@ -156,6 +162,28 @@ class TradeMemoryEngine:
             conn.execute(
                 "UPDATE open_trades SET partial_stage = ? WHERE ticket = ?",
                 (stage, ticket),
+            )
+            conn.commit()
+
+    def update_staged_stage(self, ticket: int, stage: int, added_volume: float = 0.0) -> None:
+        """تحديث مرحلة الدخول المرحلي ZCTE في market_context."""
+        ctx = self.get_open_trade(ticket)
+        if not ctx:
+            return
+        mc = ctx.get("market_context") or {}
+        if isinstance(mc, str):
+            try:
+                mc = json.loads(mc)
+            except json.JSONDecodeError:
+                mc = {}
+        staged = mc.get("staged_entry") or {}
+        staged["stage"] = stage
+        staged["leg2_volume"] = added_volume
+        mc["staged_entry"] = staged
+        with self._conn() as conn:
+            conn.execute(
+                "UPDATE open_trades SET market_context = ? WHERE ticket = ?",
+                (json.dumps(mc, ensure_ascii=False), ticket),
             )
             conn.commit()
 

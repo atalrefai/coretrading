@@ -6,7 +6,7 @@ from typing import Any
 
 import pandas as pd
 
-from src.indicators import get_market_condition
+from src.indicators import get_market_condition, row_scalar, row_scalar_bool
 
 CONDITION_AR = {
     "trending_up": "اتجاه صاعد",
@@ -102,9 +102,10 @@ def indicator_signal(name: str, value: float, row: pd.Series = None) -> str:
     if name == "Momentum":
         return "BUY" if value > 0 else "SELL" if value < 0 else "NEUTRAL"
     if row is not None and name in ("EMA_9", "EMA_21"):
-        if row.get("EMA_9", 0) > row.get("EMA_21", 0):
+        ema9, ema21 = row_scalar(row, "EMA_9"), row_scalar(row, "EMA_21")
+        if ema9 > ema21:
             return "BUY"
-        if row.get("EMA_9", 0) < row.get("EMA_21", 0):
+        if ema9 < ema21:
             return "SELL"
     return "NEUTRAL"
 
@@ -122,7 +123,7 @@ def build_indicator_panel(row: pd.Series, df: pd.DataFrame) -> list[dict]:
     for col in cols:
         if col not in row.index:
             continue
-        val = float(row[col])
+        val = row_scalar(row, col)
         meta = INDICATOR_EXPLANATIONS.get(col, {"name": col, "desc": ""})
         sig = indicator_signal(col, val, row)
         ai_explanation = _ai_explain(col, val, sig, row, df)
@@ -169,7 +170,7 @@ def _ai_explain(col: str, val: float, sig: str, row: pd.Series, df: pd.DataFrame
 def build_extracted_info(row: pd.Series, df: pd.DataFrame, symbol: str, tf: str) -> dict:
     highlights = [
         f"الرمز: {symbol} | الإطار: {tf}",
-        f"السعر: {row['close']:.2f} | الشمعة: {'صاعدة' if row.get('Is_Bullish') else 'هابطة'}",
+        f"السعر: {row_scalar(row, 'close'):.2f} | الشمعة: {'صاعدة' if row_scalar_bool(row, 'Is_Bullish') else 'هابطة'}",
         f"RSI: {row['RSI']:.1f} | MACD Hist: {row['MACD_Hist']:.4f}",
         f"ATR: {row['ATR']:.4f} | حجم نسبي: {row.get('Volume_Ratio', 1):.2f}",
         f"دعم: {row.get('Support', 0):.2f} | مقاومة: {row.get('Resistance', 0):.2f}",

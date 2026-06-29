@@ -6,31 +6,91 @@
 
 
 
-async function phApi(path) {
-
-  const r = await fetch(path, { credentials: 'same-origin' });
-
+async function phApi(path, options = {}) {
+  const r = await fetch(path, { credentials: 'same-origin', ...options });
   if (r.status === 401) {
-
     window.location.href = '/login?next=' + encodeURIComponent(window.location.pathname);
-
     throw new Error('غير مصرح');
-
   }
-
-  const data = await r.json();
-
+  const ct = r.headers.get('content-type') || '';
+  let data = null;
+  if (ct.includes('application/json')) {
+    data = await r.json();
+  } else {
+    await r.text();
+    if (r.status === 404 || r.status === 405) {
+      throw new Error('الخادم يحتاج إعادة تشغيل — أوقف لوحة التحكم ثم: python main.py --mode dashboard');
+    }
+    throw new Error(`استجابة غير متوقعة من الخادم (${r.status})`);
+  }
   if (!r.ok) throw new Error(data.error || r.statusText);
-
   return data;
+}
 
+function phToast(msg, type = 'info') {
+  if (typeof window.toast === 'function') {
+    window.toast(msg, type);
+    return;
+  }
+  let c = document.getElementById('toast-container');
+  if (!c) {
+    c = document.createElement('div');
+    c.id = 'toast-container';
+    c.className = 'toast-container';
+    document.body.appendChild(c);
+  }
+  const el = document.createElement('div');
+  el.className = 'toast ' + type;
+  el.textContent = msg;
+  c.appendChild(el);
+  setTimeout(() => el.remove(), 4000);
+}
+
+function phConfirm(message, { title = 'تأكيد الحذف', confirmLabel = 'حذف', cancelLabel = 'إلغاء' } = {}) {
+  return new Promise(resolve => {
+    const modal = phQs('ph-confirm-modal');
+    const titleEl = phQs('ph-confirm-title');
+    const msgEl = phQs('ph-confirm-message');
+    const okBtn = phQs('ph-confirm-ok');
+    if (!modal || !msgEl || !okBtn) {
+      resolve(false);
+      return;
+    }
+    if (titleEl) titleEl.textContent = title;
+    msgEl.textContent = message;
+    okBtn.textContent = confirmLabel;
+    modal.hidden = false;
+
+    const cleanup = () => {
+      modal.hidden = true;
+      okBtn.removeEventListener('click', onOk);
+      modal.querySelectorAll('[data-ph-confirm-cancel]').forEach(el => {
+        el.removeEventListener('click', onCancel);
+      });
+    };
+    const onOk = () => { cleanup(); resolve(true); };
+    const onCancel = () => { cleanup(); resolve(false); };
+
+    okBtn.addEventListener('click', onOk);
+    modal.querySelectorAll('[data-ph-confirm-cancel]').forEach(el => {
+      el.addEventListener('click', onCancel);
+    });
+  });
+}
+
+async function phApiPost(path, body) {
+  return phApi(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
 }
 
 
 
 const RESULT_LABELS = {
 
-  win: 'رابح',
+  win: 'كامل',
 
   loss: 'خاسر',
 
@@ -38,9 +98,17 @@ const RESULT_LABELS = {
 
   pending: 'معلّق',
 
-  evaluated: 'مُقيَّم',
+  evaluated: 'مُقيَّم',
 
 };
+
+
+
+const PH_PAGE_SIZE = 50;
+
+let phCurrentPage = 1;
+
+let phActiveFilter = { type: '', value: '' };
 
 
 
@@ -76,7 +144,7 @@ function buildQuery() {
 
   const to = phQs('filter-to')?.value;
 
-  const result = phQs('filter-result')?.value;
+  const resultSel = phQs('filter-result')?.value;
 
   if (sym) params.set('symbol', sym);
 
@@ -86,15 +154,99 @@ function buildQuery() {
 
   if (to) params.set('to', to + 'T23:59:59');
 
-  if (result) params.set('result', result);
+  if (resultSel === 'evaluated') {
+    params.set('status', 'evaluated');
+  } else if (resultSel) {
+    params.set('result', resultSel);
+  } else if (phActiveFilter.type === 'status' && phActiveFilter.value) {
+    params.set('status', phActiveFilter.value);
+  } else if (phActiveFilter.type === 'result' && phActiveFilter.value) {
+    params.set('result', phActiveFilter.value);
+  }
 
-  params.set('limit', '100');
+  params.set('limit', String(PH_PAGE_SIZE));
+
+  params.set('page', String(phCurrentPage));
 
   return params.toString() ? '?' + params.toString() : '';
 
 }
 
 
+
+function renderPagination(pagination) {
+  const pag = pagination || {};
+  const total = pag.total ?? 0;
+  const page = pag.page ?? 1;
+  const totalPages = pag.total_pages ?? 1;
+  const limit = pag.limit ?? PH_PAGE_SIZE;
+  const from = total ? (page - 1) * limit + 1 : 0;
+  const to = total ? Math.min(page * limit, total) : 0;
+
+  phCurrentPage = page;
+
+  const infoEl = phQs('ph-page-info');
+  const numEl = phQs('ph-page-num');
+  if (infoEl) {
+    infoEl.textContent = total
+      ? `عرض ${from}–${to} من ${total} توقع (${limit} لكل صفحة)`
+      : 'لا توجد توقعات';
+  }
+  if (numEl) numEl.textContent = `${page} / ${totalPages}`;
+
+  const firstBtn = phQs('ph-page-first');
+  const prevBtn = phQs('ph-page-prev');
+  const nextBtn = phQs('ph-page-next');
+  const lastBtn = phQs('ph-page-last');
+  const atStart = page <= 1;
+  const atEnd = page >= totalPages || total === 0;
+  if (firstBtn) firstBtn.disabled = atStart;
+  if (prevBtn) prevBtn.disabled = atStart;
+  if (nextBtn) nextBtn.disabled = atEnd;
+  if (lastBtn) lastBtn.disabled = atEnd;
+}
+
+function syncFilterChips() {
+  const resultSel = phQs('filter-result')?.value || '';
+  let type = '';
+  let value = '';
+  if (resultSel === 'evaluated') {
+    type = 'status';
+    value = 'evaluated';
+  } else if (resultSel) {
+    type = 'result';
+    value = resultSel;
+  } else {
+    type = phActiveFilter.type;
+    value = phActiveFilter.value;
+  }
+  document.querySelectorAll('.ph-filter-chip').forEach(chip => {
+    const chipType = chip.dataset.filterType || '';
+    const chipVal = chip.dataset.filter || '';
+    const active = chipType === type && chipVal === value;
+    chip.classList.toggle('active', active);
+  });
+}
+
+function setResultFilter(type, value) {
+  phActiveFilter = { type: type || '', value: value || '' };
+  const sel = phQs('filter-result');
+  if (sel) {
+    if (type === 'status' && value === 'evaluated') {
+      sel.value = 'evaluated';
+    } else if (type === 'result' && value) {
+      sel.value = value;
+    } else {
+      sel.value = '';
+    }
+  }
+  syncFilterChips();
+}
+
+function goToPage(page) {
+  phCurrentPage = Math.max(1, page);
+  loadProjectionHistory();
+}
 
 function renderSummary(summary, modelState) {
 
@@ -194,68 +346,79 @@ function resultClass(result) {
 
 
 
+function getSelectedPredictionIds() {
+  return [...document.querySelectorAll('.ph-row-check:checked')]
+    .map(cb => cb.dataset.id)
+    .filter(Boolean);
+}
+
+function updateDeleteButtons() {
+  const selected = getSelectedPredictionIds();
+  const btnSelected = phQs('ph-btn-delete-selected');
+  const btnAll = phQs('ph-btn-delete-all');
+  if (btnSelected) btnSelected.disabled = selected.length === 0;
+  if (btnAll) btnAll.disabled = !(historyData?.pagination?.total || historyData?.predictions?.length);
+}
+
+function syncSelectAllCheckbox() {
+  const selectAll = phQs('ph-select-all');
+  const checks = document.querySelectorAll('.ph-row-check');
+  if (!selectAll || !checks.length) {
+    if (selectAll) selectAll.checked = false;
+    return;
+  }
+  const checked = document.querySelectorAll('.ph-row-check:checked').length;
+  selectAll.checked = checked === checks.length;
+  selectAll.indeterminate = checked > 0 && checked < checks.length;
+}
+
 function renderPredictionsTable(predictions) {
-
   const tbody = phQs('ph-predictions-body');
-
   if (!tbody) return;
 
-
-
   if (!predictions?.length) {
-
-    tbody.innerHTML = '<tr><td colspan="9" class="muted">لا توجد توقعات مسجّلة</td></tr>';
-
+    tbody.innerHTML = '<tr><td colspan="10" class="muted">لا توجد توقعات مسجّلة</td></tr>';
+    updateDeleteButtons();
+    syncSelectAllCheckbox();
     return;
-
   }
 
-
-
   tbody.innerHTML = predictions.map((p, idx) => {
-
     const match = p.match_score != null ? Math.round(p.match_score * 100) + '%' : '—';
-
     const impCount = (p.model_improvements?.length || 0) + (p.corrections?.length || 0);
-
-    return `<tr class="ph-row-clickable" data-idx="${idx}">
-
+    const pid = p.id || '';
+    return `<tr class="ph-row-clickable" data-idx="${idx}" data-id="${pid}">
+      <td class="ph-col-check"><input type="checkbox" class="ph-row-check" data-id="${pid}" aria-label="تحديد"></td>
       <td>${(p.created_at || '').replace('T', ' ').slice(0, 16)}</td>
-
       <td>${p.symbol || '—'}</td>
-
       <td>${p.timeframe || '—'}</td>
-
       <td>${TYPE_LABELS[p.prediction_type] || p.prediction_type || '—'}</td>
-
       <td>v${p.version || 1}</td>
-
       <td>${p.confidence_score != null ? p.confidence_score + '%' : '—'}</td>
-
       <td>${match}</td>
-
       <td class="${resultClass(p.overall_result)}">${RESULT_LABELS[p.overall_result] || p.overall_result || '—'}</td>
-
       <td>${impCount || '—'}</td>
-
     </tr>`;
-
   }).join('');
 
-
-
-  tbody.querySelectorAll('.ph-row-clickable').forEach(row => {
-
-    row.addEventListener('click', () => {
-
-      const idx = parseInt(row.dataset.idx, 10);
-
-      showPredictionDetail(predictions[idx]);
-
+  tbody.querySelectorAll('.ph-row-check').forEach(cb => {
+    cb.addEventListener('click', e => e.stopPropagation());
+    cb.addEventListener('change', () => {
+      updateDeleteButtons();
+      syncSelectAllCheckbox();
     });
-
   });
 
+  tbody.querySelectorAll('.ph-row-clickable').forEach(row => {
+    row.addEventListener('click', e => {
+      if (e.target.closest('.ph-col-check')) return;
+      const idx = parseInt(row.dataset.idx, 10);
+      showPredictionDetail(predictions[idx]);
+    });
+  });
+
+  updateDeleteButtons();
+  syncSelectAllCheckbox();
 }
 
 
@@ -580,32 +743,111 @@ async function loadProjectionHistory() {
 
     renderImprovements(history.improvements);
 
+    renderPagination(history.pagination);
+
+    syncFilterChips();
+
   } catch (e) {
 
     const tbody = phQs('ph-predictions-body');
 
-    if (tbody) tbody.innerHTML = `<tr><td colspan="9" class="negative">${e.message}</td></tr>`;
-
+    if (tbody) tbody.innerHTML = `<tr><td colspan="10" class="negative">${e.message}</td></tr>`;
+    renderPagination({ total: 0, page: 1, total_pages: 1, limit: PH_PAGE_SIZE });
   }
-
 }
 
+async function deleteSelectedPredictions() {
+  const ids = getSelectedPredictionIds();
+  if (!ids.length) return;
+  const msg = ids.length === 1
+    ? 'حذف التوقع المحدّد؟ لا يمكن التراجع عن هذه العملية.'
+    : `حذف ${ids.length} توقعات محدّدة؟ لا يمكن التراجع عن هذه العملية.`;
+  if (!await phConfirm(msg)) return;
+  const btn = phQs('ph-btn-delete-selected');
+  if (btn) btn.disabled = true;
+  try {
+    const result = await phApiPost('/api/projection/history', { action: 'delete', ids });
+    phToast(`تم حذف ${result.deleted || ids.length} توقع`, 'ok');
+    await loadProjectionHistory();
+  } catch (e) {
+    phToast('فشل الحذف: ' + (e.message || e), 'err');
+    updateDeleteButtons();
+  }
+}
 
+async function deleteAllPredictions() {
+  const total = historyData?.pagination?.total ?? historyData?.predictions?.length ?? 0;
+  if (!total) return;
+  if (!await phConfirm(
+    `حذف جميع التوقعات (${total})؟ لا يمكن التراجع عن هذه العملية.`,
+    { title: 'حذف الكل' }
+  )) return;
+  const btn = phQs('ph-btn-delete-all');
+  if (btn) btn.disabled = true;
+  try {
+    const result = await phApiPost('/api/projection/history', { action: 'delete', all: true });
+    phToast(`تم حذف ${result.deleted || total} توقع`, 'ok');
+    await loadProjectionHistory();
+  } catch (e) {
+    phToast('فشل الحذف: ' + (e.message || e), 'err');
+    updateDeleteButtons();
+  }
+}
 
 function initProjectionHistoryFilters() {
-
   if (projectionHistoryReady) return;
-
-  phQs('btn-apply-filters')?.addEventListener('click', loadProjectionHistory);
-
-  document.querySelectorAll('[data-close-modal]').forEach(el => {
-
-    el.addEventListener('click', () => { const m = phQs('ph-detail-modal'); if (m) m.hidden = true; });
-
+  phQs('btn-apply-filters')?.addEventListener('click', () => {
+    phCurrentPage = 1;
+    const resultSel = phQs('filter-result')?.value || '';
+    if (resultSel === 'evaluated') {
+      setResultFilter('status', 'evaluated');
+    } else if (resultSel) {
+      setResultFilter('result', resultSel);
+    } else {
+      setResultFilter('', '');
+    }
+    loadProjectionHistory();
   });
-
+  phQs('filter-result')?.addEventListener('change', () => {
+    phCurrentPage = 1;
+    const resultSel = phQs('filter-result')?.value || '';
+    if (resultSel === 'evaluated') {
+      setResultFilter('status', 'evaluated');
+    } else if (resultSel) {
+      setResultFilter('result', resultSel);
+    } else {
+      setResultFilter('', '');
+    }
+    loadProjectionHistory();
+  });
+  document.querySelectorAll('.ph-filter-chip').forEach(chip => {
+    chip.addEventListener('click', () => {
+      phCurrentPage = 1;
+      const type = chip.dataset.filterType || '';
+      const value = chip.dataset.filter || '';
+      setResultFilter(type, value);
+      loadProjectionHistory();
+    });
+  });
+  phQs('ph-page-first')?.addEventListener('click', () => goToPage(1));
+  phQs('ph-page-prev')?.addEventListener('click', () => goToPage(phCurrentPage - 1));
+  phQs('ph-page-next')?.addEventListener('click', () => goToPage(phCurrentPage + 1));
+  phQs('ph-page-last')?.addEventListener('click', () => {
+    const last = historyData?.pagination?.total_pages || 1;
+    goToPage(last);
+  });
+  phQs('ph-btn-delete-selected')?.addEventListener('click', deleteSelectedPredictions);
+  phQs('ph-btn-delete-all')?.addEventListener('click', deleteAllPredictions);
+  phQs('ph-select-all')?.addEventListener('change', e => {
+    const checked = e.target.checked;
+    document.querySelectorAll('.ph-row-check').forEach(cb => { cb.checked = checked; });
+    updateDeleteButtons();
+    syncSelectAllCheckbox();
+  });
+  document.querySelectorAll('[data-close-modal]').forEach(el => {
+    el.addEventListener('click', () => { const m = phQs('ph-detail-modal'); if (m) m.hidden = true; });
+  });
   projectionHistoryReady = true;
-
 }
 
 

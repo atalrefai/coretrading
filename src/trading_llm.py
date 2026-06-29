@@ -151,6 +151,7 @@ class TradingLLM:
         max_tokens: int = 400,
         analysis_max_tokens: Optional[int] = None,
         explain_max_tokens: int = 100,
+        analysis_temperature: Optional[float] = None,
         use_few_shot: bool = False,
     ):
         if not os.path.exists(model_path):
@@ -162,6 +163,7 @@ class TradingLLM:
         self.max_tokens = max_tokens
         self.analysis_max_tokens = analysis_max_tokens or min(max_tokens, 260)
         self.explain_max_tokens = explain_max_tokens
+        self.analysis_temperature = analysis_temperature
         self.use_few_shot = use_few_shot
         self._inference_times = []
         self._parser = EnhancedSignalParser()
@@ -243,10 +245,14 @@ class TradingLLM:
         from src.system_monitor import request_start, request_end, record_request
         request_start()
 
+        max_out = self.cap_output_tokens(prompt, self.analysis_max_tokens)
+        temp = self.analysis_temperature if self.analysis_temperature is not None else self.temperature
+
         try:
             raw_text = self._run_completion(
                 prompt,
-                max_tokens=self.analysis_max_tokens,
+                max_tokens=max_out,
+                temperature=temp,
                 stop=_ANALYSIS_STOPS,
                 cache_prompt=True,
             )

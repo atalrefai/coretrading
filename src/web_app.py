@@ -24,9 +24,8 @@ from loguru import logger
 
 from src.json_utils import json_safe
 from src.ml_train_job import MLTrainJob
-from src.trading_bot import BacktestJob, TradingBot
-from src.ml_backtester import MLBacktestJob
-from src.atie_backtest_job import ATIEBacktestJob
+from src.trading_bot import TradingBot
+from src.backtest_job_hub import BacktestJobHub
 from src.analysis_pipeline import AnalysisJob
 from src.historical_analyzer import HistoricalAnalysisJob
 from src.live_feed import get_live_feed
@@ -44,9 +43,7 @@ _state = {
 }
 
 _trading_bot = TradingBot()
-_backtest_job = BacktestJob()
-_ml_backtest_job = MLBacktestJob()
-_atie_backtest_job = ATIEBacktestJob()
+_backtest_hub = BacktestJobHub()
 _ml_train_job = MLTrainJob()
 _analysis_job = AnalysisJob()
 _historical_job = HistoricalAnalysisJob()
@@ -126,7 +123,7 @@ def _disconnect_mt5() -> None:
     get_live_feed().stop()
     if _state["mt5_connected"]:
         from src.data_fetcher import shutdown_mt5
-        shutdown_mt5()
+        shutdown_mt5(force=True)
         _state["mt5_connected"] = False
 
 
@@ -342,9 +339,15 @@ def _get_model():
             max_tokens          = model_cfg.get("max_tokens", 300),
             analysis_max_tokens = model_cfg.get("analysis_max_tokens"),
             explain_max_tokens  = model_cfg.get("explain_max_tokens", 100),
+            analysis_temperature = model_cfg.get("analysis_temperature"),
             use_few_shot        = model_cfg.get("use_few_shot", False),
         )
         _state["model_loaded"] = True
+        try:
+            from src.decision.meta_ai_layer import register_meta_llm
+            register_meta_llm(_state["model"].explain_signal)
+        except Exception:  # noqa: BLE001
+            pass
         return _state["model"], None
     except Exception as e:
         return None, str(e)
@@ -370,6 +373,140 @@ def _read_log_tail(path: str, lines: int = 80) -> list:
         return []
 
 
+def _normalize_backtest_result(data: dict, filename: str) -> dict:
+    """توحيد حقول العرض ومسار HTML للنتائج."""
+    data["filename"] = filename
+    hr = data.get("html_report")
+    if hr:
+        data["html_report"] = Path(str(hr).replace("\\", "/")).name
+
+    rm = data.get("run_meta") or {}
+    data.setdefault("run_started_at", rm.get("run_started_at") or data.get("run_started_at"))
+    data.setdefault("run_finished_at", rm.get("run_finished_at") or data.get("run_finished_at"))
+    data.setdefault("period_start", rm.get("period_start") or data.get("period_start"))
+    data.setdefault("period_end", rm.get("period_end") or data.get("period_end"))
+    data.setdefault("sample_size", rm.get("sample_size") or data.get("sample_size"))
+    if rm.get("run_started_display"):
+        data.setdefault("run_started_display", rm["run_started_display"])
+    if rm.get("run_finished_full"):
+        data.setdefault("run_finished_display", rm["run_finished_full"])
+    if rm.get("duration_display"):
+        data.setdefault("duration_display", rm["duration_display"])
+
+    am = data.get("advanced_metrics") or {}
+
+    wr = data.get("نسبة الربح %")
+    if wr is not None and "win_rate" not in data:
+        try:
+            data["win_rate"] = float(str(wr).replace("%", "").strip()) / 100.0
+        except (ValueError, TypeError):
+            pass
+    if "win_rate" not in data and am.get("win_rate") is not None:
+        wrn = float(am["win_rate"])
+        data["win_rate"] = wrn / 100.0 if wrn > 1 else wrn
+
+    if "profit_factor" not in data:
+        pf = data.get("Profit Factor")
+        if pf is not None:
+            try:
+                data["profit_factor"] = float(str(pf))
+            except (ValueError, TypeError):
+                pass
+        elif am.get("profit_factor") is not None:
+            data["profit_factor"] = float(am["profit_factor"])
+
+    if "total_trades" not in data:
+        data["total_trades"] = (
+            data.get("إجمالي الصفقات")
+            or data.get("trade_count")
+            or am.get("total_trades")
+            or data.get("segment_count")
+        )
+
+    if "timestamp" not in data:
+        stem = filename.replace(".json", "")
+        for p in ("atie_wf_backtest_", "atie_backtest_", "ml_wf_backtest_", "ml_backtest_", "backtest_"):
+            if stem.startswith(p):
+                data.setdefault("timestamp", stem[len(p):])
+                break
+
+    return data
+
+
+def _backtest_timestamp_from_filename(filename: str) -> str:
+    stem = Path(filename).stem
+    for prefix in (
+        "atie_wf_backtest_", "atie_backtest_", "ml_wf_backtest_", "ml_backtest_", "backtest_",
+    ):
+        if stem.startswith(prefix):
+            return stem[len(prefix):]
+    return ""
+
+
+def _related_backtest_paths(filename: str, html_name: Optional[str] = None) -> list[Path]:
+    """ملفات JSON/HTML/trades المرتبطة بنتيجة backtest."""
+    results_dir = ROOT / "data" / "backtest_results"
+    safe = Path(filename).name
+    if not safe.endswith(".json") or ".." in safe or "/" in safe or "\\" in safe:
+        return []
+
+    paths: list[Path] = []
+    main = results_dir / safe
+    if main.exists():
+        paths.append(main)
+
+    ts = _backtest_timestamp_from_filename(safe)
+    companions: list[str] = []
+    if safe.startswith("atie_wf_backtest_"):
+        companions = [f"atie_wf_trades_{ts}.json", f"atie_report_{ts}.html"]
+    elif safe.startswith("atie_backtest_"):
+        companions = [f"atie_trades_{ts}.json", f"atie_report_{ts}.html"]
+    elif safe.startswith("ml_wf_backtest_"):
+        companions = [f"ml_wf_trades_{ts}.json", f"ml_report_{ts}.html"]
+    elif safe.startswith("ml_backtest_"):
+        companions = [f"ml_trades_{ts}.json", f"ml_report_{ts}.html"]
+    elif safe.startswith("backtest_"):
+        companions = [f"trades_{ts}.json", f"report_{ts}.html"]
+
+    for name in companions:
+        p = results_dir / name
+        if p.exists() and p not in paths:
+            paths.append(p)
+
+    if html_name:
+        hp = results_dir / Path(str(html_name).replace("\\", "/")).name
+        if hp.exists() and hp not in paths:
+            paths.append(hp)
+
+    return paths
+
+
+def _delete_backtest_result(filename: str) -> tuple[bool, str]:
+    safe = Path(filename).name
+    results_dir = ROOT / "data" / "backtest_results"
+    json_path = results_dir / safe
+    html_name = None
+    if json_path.exists():
+        try:
+            with open(json_path, encoding="utf-8") as fh:
+                html_name = json.load(fh).get("html_report")
+        except (json.JSONDecodeError, OSError):
+            pass
+
+    targets = _related_backtest_paths(safe, html_name)
+    if not targets:
+        return False, "النتيجة غير موجودة"
+
+    removed = 0
+    for p in targets:
+        try:
+            p.unlink(missing_ok=True)
+            removed += 1
+        except OSError:
+            pass
+    return True, f"تم حذف {removed} ملف/ملفات"
+
+
 def _list_backtest_results() -> list:
     """قائمة نتائج الاختبار الخلفي (LLM + ML)."""
     results_dir = ROOT / "data" / "backtest_results"
@@ -386,11 +523,10 @@ def _list_backtest_results() -> list:
     files = sorted(files, key=lambda p: p.stat().st_mtime, reverse=True)
 
     items = []
-    for f in files[:20]:
+    for f in files[:50]:
         try:
             with open(f, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
-            data["filename"] = f.name
             if f.name.startswith("atie_wf"):
                 data.setdefault("backtest_type", "atie_walk_forward")
             elif f.name.startswith("atie_"):
@@ -408,7 +544,7 @@ def _list_backtest_results() -> list:
                     if html.exists():
                         data["html_report"] = html.name
                         break
-            items.append(data)
+            items.append(_normalize_backtest_result(data, f.name))
         except (json.JSONDecodeError, OSError):
             continue
     return items
@@ -946,7 +1082,7 @@ def _get_monitoring_overview(probe: bool = False) -> dict:
         "detail": (
             "Telegram جاهز"
             if tg_token and tg_chat and notif.get("enabled")
-            else "فعّل الإشعارات وأدخل Token + Chat ID من تبويب الذاكرة"
+            else "فعّل الإشعارات وأدخل Token + Chat ID من تبويب المتابعة"
         ),
     }
 
@@ -1048,6 +1184,12 @@ def create_app(config_path: str = "config.yaml") -> Flask:
     """إنشاء تطبيق Flask."""
     _state["config_path"] = config_path
     _state["config"] = _load_config(config_path)
+
+    try:
+        from src.decision.zcte_bootstrap import bootstrap_zcte
+        _state["config"] = bootstrap_zcte(_state["config"])
+    except Exception as e:  # noqa: BLE001
+        logger.debug(f"ZCTE bootstrap: {e}")
 
     from src.credentials import migrate_mt5_password_to_keyring
     from src.dashboard_auth import (
@@ -1166,7 +1308,7 @@ def create_app(config_path: str = "config.yaml") -> Flask:
                 _state["mt5_connected"] = False
 
         bot = _trading_bot.get_status()
-        bt_job = _backtest_job.get_status()
+        bt_job = _backtest_hub.combined_status(cfg)
 
         from src.dashboard_auth import auth_status as dash_auth_status
 
@@ -1344,7 +1486,7 @@ def create_app(config_path: str = "config.yaml") -> Flask:
             return jsonify({"error": err or "MT5 غير متصل"}), 503
 
         from src.data_fetcher import fetch_historical_data, fetch_live_tick, validate_data_quality, bars_for_days
-        from src.indicators import add_technical_indicators, get_market_condition, get_market_session, enrich_advanced_indicators
+        from src.indicators import add_technical_indicators, get_market_condition, get_market_session, enrich_advanced_indicators, row_scalar
         from src.market_intelligence import build_indicator_panel
         from src.economic_calendar import EconomicCalendar
 
@@ -1382,10 +1524,12 @@ def create_app(config_path: str = "config.yaml") -> Flask:
             chart_df = df[[c for c in chart_cols if c in df.columns]].tail(chart_bars)
 
             market_levels = []
-            if "Support" in row and pd.notna(row["Support"]):
-                market_levels.append({"type": "level", "price": float(row["Support"]), "label": "Support", "color": "#22c55e"})
-            if "Resistance" in row and pd.notna(row["Resistance"]):
-                market_levels.append({"type": "level", "price": float(row["Resistance"]), "label": "Resistance", "color": "#ef4444"})
+            sup = row_scalar(row, "Support", default=float("nan"))
+            res = row_scalar(row, "Resistance", default=float("nan"))
+            if pd.notna(sup):
+                market_levels.append({"type": "level", "price": float(sup), "label": "Support", "color": "#22c55e"})
+            if pd.notna(res):
+                market_levels.append({"type": "level", "price": float(res), "label": "Resistance", "color": "#ef4444"})
 
             return jsonify({
                 "symbol":           symbol,
@@ -1448,23 +1592,27 @@ def create_app(config_path: str = "config.yaml") -> Flask:
         def generate():
             last_hash = ""
             idle_ticks = 0
-            for _ in range(720):  # ~6 دقائق كحد أقصى
+            for _ in range(2400):  # ~6 دقائق عند 0.15s للتيك النشط
                 st = _analysis_job.get_status()
-                if st.get("chart_overlays"):
-                    pass  # overlays تُقرأ من /status
                 payload = json.dumps(st, ensure_ascii=False, default=str)
-                if payload != last_hash:
+                # تجاهل heartbeat_ts في المقارنة — يمنع وميض الواجهة دون تغيير بيانات
+                st_stable = {k: v for k, v in st.items() if k != "heartbeat_ts"}
+                stable_payload = json.dumps(st_stable, ensure_ascii=False, default=str)
+                if stable_payload != last_hash:
                     yield f"data: {payload}\n\n"
-                    last_hash = payload
+                    last_hash = stable_payload
                     idle_ticks = 0
                 else:
                     idle_ticks += 1
+                    busy = st.get("running") or st.get("explanation_loading")
+                    if busy:
+                        yield ": keepalive\n\n"
 
                 busy = st.get("running") or st.get("explanation_loading")
                 if not busy:
                     if idle_ticks >= 2:
                         break
-                time.sleep(0.45)
+                time.sleep(0.15 if busy else 0.45)
 
         return Response(
             generate(),
@@ -1511,6 +1659,63 @@ def create_app(config_path: str = "config.yaml") -> Flask:
                 "rules": ak._data.get("learned_rules", [])[:20],
                 "statistical_relations": ak._data.get("statistical_relations", [])[:15],
                 "behavioral_relations": ak._data.get("behavioral_relations", [])[:15],
+            })
+        except Exception as e:
+            return jsonify({"error": str(e)}), 500
+
+    @app.route("/api/zcte/status")
+    def api_zcte_status():
+        """حالة ZCTE — Reliability + Shadow + Wait."""
+        try:
+            from src.decision.reliability_engine import get_reliability_report
+            from src.decision.shadow_mode import get_shadow_stats
+            from src.decision.zcte_wait import load_wait_state
+            from src.decision.zcte_walk_forward import analyze_walk_forward_windows
+            zcte = _state["config"].get("zcte", {})
+            st = _analysis_job.get_status()
+            recent_trades = []
+            try:
+                from src.trade_memory import TradeMemory
+                recent_trades = TradeMemory().get_recent_trades(80)
+            except Exception:  # noqa: BLE001
+                pass
+            return jsonify({
+                "enabled": zcte.get("enabled", False),
+                "auto_trade": _state["config"].get("intelligence_engine", {}).get("auto_trade", False),
+                "shadow_mode": zcte.get("shadow_mode", False),
+                "reliability": get_reliability_report(),
+                "shadow": get_shadow_stats(),
+                "wait_state": load_wait_state(),
+                "walk_forward": analyze_walk_forward_windows(recent_trades),
+                "base_weights": zcte.get("base_weights", {}),
+                "last_brief": st.get("zcte_decision_brief") or (st.get("signal") or {}).get("zcte_decision_brief"),
+                "last_signal": {
+                    "signal": (st.get("signal") or {}).get("signal"),
+                    "decision_score": (st.get("signal") or {}).get("decision_score"),
+                    "execution_mode": (st.get("signal") or {}).get("execution_mode"),
+                    "conflict_index": (st.get("signal") or {}).get("conflict_index"),
+                },
+            })
+        except Exception as e:
+            return jsonify({"error": str(e)}), 500
+
+    @app.route("/api/zcte/reliability")
+    def api_zcte_reliability():
+        try:
+            from src.decision.reliability_engine import get_reliability_report
+            return jsonify(get_reliability_report())
+        except Exception as e:
+            return jsonify({"error": str(e)}), 500
+
+    @app.route("/api/zcte/experts")
+    def api_zcte_experts():
+        """قائمة خبراء ZCTE المسجّلين + plugins."""
+        try:
+            from src.decision.expert_registry import list_experts
+            from src.decision.zcte_plugins import list_plugin_specs
+            return jsonify({
+                "experts": list_experts(),
+                "plugins": list_plugin_specs(_state["config"]),
             })
         except Exception as e:
             return jsonify({"error": str(e)}), 500
@@ -2364,88 +2569,109 @@ def create_app(config_path: str = "config.yaml") -> Flask:
     @app.route("/api/backtests/reports/<filename>")
     def api_backtest_report(filename: str):
         """عرض تقرير HTML للاختبار الخلفي."""
-        safe = Path(filename).name
+        safe = Path(str(filename).replace("\\", "/")).name
         report_path = ROOT / "data" / "backtest_results" / safe
         if not report_path.exists() or not safe.endswith(".html"):
             return jsonify({"error": "التقرير غير موجود"}), 404
         return open(report_path, "r", encoding="utf-8").read(), 200, {"Content-Type": "text/html; charset=utf-8"}
 
+    @app.route("/api/backtests/<filename>", methods=["DELETE"])
+    def api_backtest_delete(filename: str):
+        ok, msg = _delete_backtest_result(filename)
+        if ok:
+            return jsonify({"success": True, "message": msg})
+        return jsonify({"success": False, "message": msg}), 404
+
+    @app.route("/api/backtests/delete-all", methods=["POST"])
+    def api_backtest_delete_all():
+        results_dir = ROOT / "data" / "backtest_results"
+        if not results_dir.exists():
+            return jsonify({"success": True, "message": "لا توجد نتائج", "deleted": 0})
+        deleted = 0
+        for pat in (
+            "backtest_*.json", "ml_backtest_*.json", "ml_wf_backtest_*.json",
+            "atie_backtest_*.json", "atie_wf_backtest_*.json",
+            "*_trades_*.json", "*_report_*.html", "report_*.html",
+        ):
+            for f in results_dir.glob(pat):
+                try:
+                    f.unlink(missing_ok=True)
+                    deleted += 1
+                except OSError:
+                    pass
+        return jsonify({"success": True, "message": f"حُذفت {deleted} ملف", "deleted": deleted})
+
     @app.route("/api/backtests/run", methods=["POST"])
     def api_backtest_run():
-        if _backtest_job.is_running():
-            return jsonify({"success": False, "message": "Backtest قيد التشغيل"}), 409
+        cfg = _state["config"]
+        if _backtest_hub.is_running("llm", cfg):
+            return jsonify({"success": False, "message": "Backtest LLM قيد التشغيل"}), 409
         body = request.get_json(silent=True) or {}
         bars = body.get("bars")
         capital = body.get("capital")
+        fast = bool(body.get("fast", False))
         walk_forward = body.get(
             "walk_forward",
-            _state["config"].get("backtesting", {}).get("walk_forward", False),
+            cfg.get("backtesting", {}).get("walk_forward", False),
         )
-        if _ml_backtest_job.is_running():
-            return jsonify({"success": False, "message": "ML Backtest قيد التشغيل"}), 409
-        if _atie_backtest_job.is_running():
-            return jsonify({"success": False, "message": "ATIE Backtest قيد التشغيل"}), 409
-        ok, msg = _backtest_job.start(_state["config"], bars=bars, capital=capital, walk_forward=walk_forward)
+        ok, msg = _backtest_hub.start(
+            "llm", cfg, bars=bars, capital=capital, walk_forward=walk_forward,
+            fast=fast, config_path=_state.get("config_path", "config.yaml"),
+        )
         if ok:
             return jsonify({"success": True, "message": msg})
         return jsonify({"success": False, "message": msg}), 400
 
     @app.route("/api/backtests/status")
     def api_backtest_status():
-        llm = _backtest_job.get_status()
-        ml = _ml_backtest_job.get_status()
-        atie = _atie_backtest_job.get_status()
-        if llm.get("running"):
-            return jsonify({**llm, "engine": "llm"})
-        if ml.get("running"):
-            return jsonify({**ml, "engine": "ml"})
-        if atie.get("running"):
-            return jsonify({**atie, "engine": "atie"})
-        return jsonify({**llm, "engine": "llm", "ml_job": ml, "atie_job": atie})
+        return jsonify(_backtest_hub.combined_status(_state["config"]))
 
     @app.route("/api/ml/backtest/run", methods=["POST"])
     def api_ml_backtest_run():
-        if _ml_backtest_job.is_running():
+        cfg = _state["config"]
+        if _backtest_hub.is_running("ml", cfg):
             return jsonify({"success": False, "message": "ML Backtest قيد التشغيل"}), 409
-        if _backtest_job.is_running():
-            return jsonify({"success": False, "message": "Backtest LLM قيد التشغيل"}), 409
         body = request.get_json(silent=True) or {}
         bars = body.get("bars")
+        fast = bool(body.get("fast", False))
         walk_forward = body.get(
             "walk_forward",
-            _state["config"].get("ml_engine", {}).get("backtest", {}).get("walk_forward", False),
+            cfg.get("ml_engine", {}).get("backtest", {}).get("walk_forward", False),
         )
-        ok, msg = _ml_backtest_job.start(_state["config"], bars=bars, walk_forward=walk_forward)
+        ok, msg = _backtest_hub.start(
+            "ml", cfg, bars=bars, walk_forward=walk_forward, fast=fast,
+            config_path=_state.get("config_path", "config.yaml"),
+        )
         if ok:
             return jsonify({"success": True, "message": msg})
         return jsonify({"success": False, "message": msg}), 400
 
     @app.route("/api/ml/backtest/status")
     def api_ml_backtest_status():
-        return jsonify(_ml_backtest_job.get_status())
+        return jsonify(_backtest_hub.get_status("ml", _state["config"]))
 
     @app.route("/api/intelligence/backtest/run", methods=["POST"])
     def api_atie_backtest_run():
-        if _atie_backtest_job.is_running():
+        cfg = _state["config"]
+        if _backtest_hub.is_running("atie", cfg):
             return jsonify({"success": False, "message": "ATIE Backtest قيد التشغيل"}), 409
-        if _backtest_job.is_running():
-            return jsonify({"success": False, "message": "Backtest LLM قيد التشغيل"}), 409
-        if _ml_backtest_job.is_running():
-            return jsonify({"success": False, "message": "ML Backtest قيد التشغيل"}), 409
         body = request.get_json(silent=True) or {}
         bars = body.get("bars")
         walk_forward = body.get(
             "walk_forward",
-            _state["config"].get("intelligence_engine", {}).get("backtest", {}).get("walk_forward", False),
+            cfg.get("intelligence_engine", {}).get("backtest", {}).get("walk_forward", False),
         )
-        ok, msg = _atie_backtest_job.start(_state["config"], bars=bars, walk_forward=walk_forward)
+        ok, msg = _backtest_hub.start(
+            "atie", cfg, bars=bars, walk_forward=walk_forward,
+            config_path=_state.get("config_path", "config.yaml"),
+        )
         if ok:
             return jsonify({"success": True, "message": msg})
         return jsonify({"success": False, "message": msg}), 400
 
     @app.route("/api/intelligence/backtest/status")
     def api_atie_backtest_status():
-        return jsonify(_atie_backtest_job.get_status())
+        return jsonify(_backtest_hub.get_status("atie", _state["config"]))
 
     @app.route("/api/trading/status")
     def api_trading_status():
@@ -3145,10 +3371,26 @@ def create_app(config_path: str = "config.yaml") -> Flask:
             logger.error(f"projection refresh: {e}")
             return jsonify({"error": str(e)}), 500
 
-    @app.route("/api/projection/history")
+    @app.route("/api/projection/history", methods=["GET", "POST"])
     def api_projection_history():
         from src.projection_tracker import get_projection_tracker
         tracker = get_projection_tracker(_state["config"])
+
+        if request.method == "POST":
+            body = request.get_json(silent=True) or {}
+            if body.get("action") != "delete":
+                return jsonify({"error": "إجراء غير معروف — استخدم action: delete"}), 400
+            if body.get("all"):
+                result = tracker.delete_all_predictions()
+            else:
+                ids = body.get("ids") or []
+                if not isinstance(ids, list) or not ids:
+                    return jsonify({"error": "حدّد معرّفات للحذف أو استخدم all: true"}), 400
+                result = tracker.delete_predictions([str(i) for i in ids])
+            if result.get("deleted", 0) == 0 and not body.get("all"):
+                return jsonify({"error": "لم يُعثر على التوقعات المحددة"}), 404
+            return jsonify({"ok": True, **result})
+
         cfg = _state["config"]
         trading = cfg.get("trading", {})
         symbol = request.args.get("symbol") or None
@@ -3156,14 +3398,25 @@ def create_app(config_path: str = "config.yaml") -> Flask:
         date_from = request.args.get("from") or None
         date_to = request.args.get("to") or None
         result = request.args.get("result") or None
+        status = request.args.get("status") or None
         limit = min(200, max(1, int(request.args.get("limit", 50))))
+        offset = max(0, int(request.args.get("offset", 0)))
+        page = request.args.get("page")
+        if page is not None:
+            try:
+                page_num = max(1, int(page))
+                offset = (page_num - 1) * limit
+            except (TypeError, ValueError):
+                pass
         data = tracker.get_history(
             symbol=symbol,
             timeframe=timeframe,
             date_from=date_from,
             date_to=date_to,
             result=result,
+            status=status,
             limit=limit,
+            offset=offset,
         )
         data["filters"] = {
             "symbol": symbol or trading.get("symbol", "XAUUSD"),

@@ -45,6 +45,7 @@ def load_market_snapshot(
     on_fetch: Optional[Callable[[str, str], None]] = None,
     on_indicators: Optional[Callable[[str], None]] = None,
     use_cache: bool = False,
+    include_mtf: bool = True,
 ) -> MarketSnapshot:
     """
     جلب البيانات، حساب المؤشرات، وإعداد precomputed لمحركات ATIE/LLM/Vision.
@@ -78,7 +79,7 @@ def load_market_snapshot(
         _tick = fetch_live_tick(symbol)
         return _df, _tick
 
-    if is_threading_enabled(config):
+    if include_mtf and is_threading_enabled(config):
         loaded = run_parallel(
             {"primary": _load_primary, "mtf": lambda: MTFAnalyzer(symbol).analyze_all_timeframes()},
             config=config,
@@ -86,9 +87,12 @@ def load_market_snapshot(
         )
         df, tick = loaded["primary"]
         mtf_data = loaded["mtf"]
-    else:
+    elif include_mtf:
         df, tick = _load_primary()
         mtf_data = MTFAnalyzer(symbol).analyze_all_timeframes()
+    else:
+        df, tick = _load_primary()
+        mtf_data = {}
 
     quality_ok = validate_data_quality(df, min_bars=quality_min)
     data_sources = [
@@ -148,7 +152,7 @@ def load_market_snapshot(
         }
 
     bar_time = str(row.name) if row.name is not None else str(df.index[-2] if len(df) >= 2 else df.index[-1])
-    cache_key = f"{symbol}:{tf}:{bar_time}"
+    cache_key = f"{symbol}:{tf}:{bar_time}:mtf={int(include_mtf)}"
 
     dec_cfg = config.get("decision_engine", {})
     cache_enabled = use_cache or dec_cfg.get("snapshot_cache", False)

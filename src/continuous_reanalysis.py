@@ -111,6 +111,21 @@ class ContinuousReanalysisWatcher:
         if not snapshot:
             return
 
+        from src.decision.zcte_wait import check_and_trigger_wait_reanalysis
+        if check_and_trigger_wait_reanalysis(snapshot, config, on_trigger):
+            with self._lock:
+                self._stats["triggers"] += 1
+                self._stats["last_trigger"] = datetime.now().isoformat()
+                self._stats["last_reason"] = "zcte_wait_confirm"
+                self._last_snapshot = snapshot
+            get_ops_log().log(
+                "إعادة تحليل ZCTE — تأكيد WAIT",
+                category="analysis",
+                source="zcte_wait",
+                detail=snapshot,
+            )
+            return
+
         reason = self._detect_changes(snapshot)
         with self._lock:
             self._last_snapshot = snapshot

@@ -137,6 +137,15 @@ class MT5TradeExecutor:
             self.risk_manager.resolve_risk_percent(signal, risk_percent),
             balance, self.performance_stats,
         )
+        size_mult = float(signal.get("position_size_multiplier", 1.0) or 1.0)
+        if 0 < size_mult < 1.0:
+            info = mt5.symbol_info(self.symbol)
+            if info:
+                step = info.volume_step
+                lot = max(info.volume_min, round((lot * size_mult) / step) * step)
+            else:
+                lot = round(lot * size_mult, 2)
+        signal["position_size_multiplier"] = size_mult
         signal["resolved_risk_pct"] = self.risk_manager.resolve_risk_percent(signal, risk_percent)
         signal["position_lot"] = lot
 
@@ -178,6 +187,7 @@ class MT5TradeExecutor:
                     "sl": sl, "tp": tp, "confidence": signal.get("confidence"),
                     "session": session, "reason": signal.get("reason", ""),
                 })
+            self._register_staged_if_needed(ticket, signal, price, sl, float(tp), lot)
             return {"success": True, "dry_run": True, "ticket": ticket, "signal": signal, "request": request}
 
         check = mt5.order_check(request)
@@ -210,6 +220,8 @@ class MT5TradeExecutor:
                 "session": session, "reason": signal.get("reason", ""),
             })
 
+        self._register_staged_if_needed(ticket, signal, price, sl, float(tp), lot)
+
         return {
             "success": True, "ticket": ticket, "signal": signal,
             "volume": lot, "price": price, "sl": sl, "tp": tp,
@@ -217,6 +229,113 @@ class MT5TradeExecutor:
             "indicators_snapshot": indicators_snapshot,
             "session": session,
         }
+
+    def _register_staged_if_needed(
+        self, ticket: int, signal: dict, price: float, sl: float, tp: float, lot: float,
+    ) -> None:
+        staged = signal.get("staged_entry") or {}
+        if not staged.get("staged") or float(staged.get("pending_mult", 0) or 0) <= 0:
+            return
+        try:
+            from src.decision.staged_entry import register_staged_entry
+            register_staged_entry(
+                ticket=ticket,
+                signal=signal.get("signal", "HOLD"),
+                pending_mult=float(staged.get("pending_mult", 0)),
+                immediate_mult=float(staged.get("immediate_mult", 0) or signal.get("position_size_multiplier", 1)),
+                first_volume=float(lot),
+                entry_price=price,
+                sl=sl,
+                tp=tp,
+                symbol=self.symbol,
+                decision_score=int(signal.get("decision_score", 0) or 0),
+            )
+            logger.info(f"ZCTE staged entry مسجّل — المرحلة 2 معلّقة لـ ticket {ticket}")
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"staged entry register: {e}")
+
+    def process_staged_second_legs(self, atr: float = 0.0) -> list:
+        """تنفيذ المرحلة الثانية من الدخول المرحلي عند تأكيد السعر."""
+        actions: list = []
+        try:
+            from src.decision.staged_entry import complete_staged_entry, get_pending_entries
+        except ImportError:
+            return actions
+
+        pending_list = get_pending_entries(self.symbol)
+        if not pending_list:
+            return actions
+
+        positions = get_open_positions(self.symbol)
+        open_tickets = {int(p["ticket"]) for _, p in positions.iterrows()} if not positions.empty else set()
+        tick = fetch_live_tick(self.symbol)
+        info = mt5.symbol_info(self.symbol)
+
+        for pending in pending_list:
+            ticket = int(pending.get("ticket", 0))
+            if ticket not in open_tickets or int(pending.get("stage", 1)) != 1:
+                if ticket not in open_tickets:
+                    complete_staged_entry(ticket)
+                continue
+
+            sig = pending.get("signal", "HOLD")
+            entry_price = float(pending.get("entry_price", 0))
+            first_vol = float(pending.get("first_volume", 0))
+            imm = float(pending.get("immediate_mult", 0) or 0.5)
+            pend = float(pending.get("pending_mult", 0))
+            if first_vol <= 0 or pend <= 0:
+                continue
+
+            current = tick["bid"] if sig == "SELL" else tick["ask"]
+            atr = float(atr or 0)
+            min_move = atr * 0.15 if atr > 0 else entry_price * 0.0003
+            confirmed = (
+                (sig == "BUY" and current >= entry_price + min_move)
+                or (sig == "SELL" and current <= entry_price - min_move)
+            )
+            if not confirmed:
+                continue
+
+            add_vol = first_vol * (pend / imm) if imm > 0 else first_vol
+            if info:
+                step = info.volume_step
+                add_vol = max(info.volume_min, round(add_vol / step) * step)
+
+            order_type = mt5.ORDER_TYPE_BUY if sig == "BUY" else mt5.ORDER_TYPE_SELL
+            sl = float(pending.get("sl", 0))
+            tp = float(pending.get("tp", 0))
+
+            if self.dry_run:
+                logger.info(f"🔵 [DRY RUN] ZCTE stage-2 {sig} +{add_vol} @ {current}")
+                complete_staged_entry(ticket)
+                actions.append({"ticket": ticket, "action": "staged_leg2", "volume": add_vol, "dry_run": True})
+                continue
+
+            request = {
+                "action": mt5.TRADE_ACTION_DEAL,
+                "symbol": self.symbol,
+                "volume": add_vol,
+                "type": order_type,
+                "price": current,
+                "sl": sl,
+                "tp": tp,
+                "deviation": 20,
+                "magic": self.magic_number,
+                "comment": "ZCTE Stage2",
+                "type_time": mt5.ORDER_TIME_GTC,
+                "type_filling": self._get_filling_mode_for(self.symbol),
+            }
+            result = self._order_send_resilient(request)
+            if result is not None and result.retcode == mt5.TRADE_RETCODE_DONE:
+                complete_staged_entry(ticket)
+                if self.trade_memory:
+                    self.trade_memory.update_staged_stage(ticket, 2, add_vol)
+                logger.info(f"✅ ZCTE stage-2 {sig} +{add_vol} @ {current} (ticket {ticket})")
+                actions.append({"ticket": ticket, "action": "staged_leg2", "volume": add_vol})
+            else:
+                logger.warning(f"فشل ZCTE stage-2: {mt5.last_error()}")
+
+        return actions
 
     def manage_open_positions(self, atr: float) -> list:
         actions = []
@@ -284,6 +403,9 @@ class MT5TradeExecutor:
                 if hit_tp3 and pos["volume"] > 0:
                     self.close_position(ticket)
                     actions.append({"ticket": ticket, "action": "tp3_close"})
+
+        staged_actions = self.process_staged_second_legs(atr=atr)
+        actions.extend(staged_actions)
 
         return actions
 

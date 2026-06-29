@@ -16,6 +16,24 @@ let atieWatchdogInterval = null;
 const workflowScrollKeys = {};
 let lastRenderedAtieReportKey = '';
 
+function setNavRailTip(el, text) {
+  if (!el || text == null) return;
+  const tip = String(text);
+  el.title = tip;
+  el.setAttribute('aria-label', tip);
+  const tipEl = el.querySelector('.nav-rail-tip');
+  if (tipEl) tipEl.textContent = tip;
+}
+
+function setNavRailState(el, stateClass, tip) {
+  if (!el) return;
+  const classes = [el.tagName === 'BUTTON' ? 'nav-rail-btn' : 'nav-rail-status'];
+  if (el.id === 'btn-auto-analysis') classes.push('nav-rail-btn-primary');
+  if (stateClass) classes.push(...String(stateClass).split(/\s+/).filter(Boolean));
+  el.className = classes.join(' ');
+  setNavRailTip(el, tip);
+}
+
 function atieReportFingerprint(report) {
   if (!report?.enabled) return '';
   return JSON.stringify({
@@ -76,6 +94,8 @@ function markChartUpdating(promise) {
 }
 
 function switchToTab(tabId) {
+  activeModePage = null;
+  document.querySelectorAll('.modes-rail-btn').forEach(b => b.classList.remove('active'));
   document.querySelectorAll('.tab-btn').forEach(b => {
     b.classList.toggle('active', b.dataset.tab === tabId);
   });
@@ -92,6 +112,334 @@ function switchToTab(tabId) {
   if (tabId === 'chart-vision') loadChartVision();
   if (tabId === 'projection-history' && typeof window.initProjectionHistoryTab === 'function') {
     window.initProjectionHistoryTab();
+  }
+}
+
+let activeModePage = null;
+
+const MODE_PAGE_LOADERS = {
+  analyze: () => { refreshAnalysisView(); renderModeAnalyzePage(lastAnalyzeStatus); },
+  backtest: () => loadModeBacktestPage(),
+  demo: () => loadModeBotPage('demo'),
+  live: () => loadModeBotPage('live'),
+  'train-ml': () => loadModeTrainMlPage(),
+  'train-vision-cnn': () => loadModeVisionCnnPage(),
+};
+
+function switchToModePage(modeId) {
+  if (!modeId || !document.getElementById('tab-mode-' + modeId)) return;
+  activeModePage = modeId;
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+  document.querySelectorAll('.modes-rail-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.mode === modeId);
+  });
+  document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
+  const panel = document.getElementById('tab-mode-' + modeId);
+  if (panel) panel.classList.add('active');
+  const loader = MODE_PAGE_LOADERS[modeId];
+  if (loader) loader();
+}
+window.switchToModePage = switchToModePage;
+
+function _modeInfoRow(label, value) {
+  return `<div class="mode-info-row"><span class="lbl">${label}</span><span class="val">${value ?? '—'}</span></div>`;
+}
+
+function renderModeAnalyzePage(st) {
+  const dot = document.getElementById('mode-analyze-dot');
+  const label = document.getElementById('mode-analyze-status-label');
+  const meta = document.getElementById('mode-analyze-status-meta');
+  const output = document.getElementById('mode-analyze-output');
+  const summary = document.getElementById('mode-analyze-summary');
+  const sigBox = document.getElementById('mode-analyze-signal');
+  const confEl = document.getElementById('mode-analyze-conf');
+  if (!dot || !label) return;
+
+  const busy = !!(st?.running || st?.explanation_loading);
+  if (busy) {
+    dot.className = 'mode-status-dot running';
+    label.textContent = 'جاري التحليل...';
+    meta.textContent = st.current_stage || st.message || '—';
+  } else if (st?.signal) {
+    dot.className = 'mode-status-dot idle';
+    label.textContent = 'اكتمل التحليل';
+    meta.textContent = st.analyzed_at ? new Date(st.analyzed_at).toLocaleString('ar') : '—';
+  } else {
+    dot.className = 'mode-status-dot idle';
+    label.textContent = 'في انتظار التشغيل';
+    meta.textContent = st?.error ? `خطأ: ${st.error}` : '—';
+  }
+
+  const sig = (st?.signal?.signal || 'HOLD').toUpperCase();
+  const bi = SIGNAL_BILINGUAL[sig] || { ar: sig, en: sig };
+  if (sigBox) {
+    sigBox.className = 'signal-box ' + (sig === 'BUY' ? 'buy' : sig === 'SELL' ? 'sell' : 'hold');
+    const sl = sigBox.querySelector('.signal-label');
+    if (sl) sl.innerHTML = `<span class="sig-ar">${bi.ar}</span><span class="sig-en">${bi.en}</span>`;
+    const fill = sigBox.querySelector('.confidence-fill');
+    const conf = Math.round((st?.signal?.confidence || 0) * 100);
+    if (fill) fill.style.width = conf + '%';
+    if (confEl) confEl.textContent = 'الثقة: ' + conf + '%';
+  }
+
+  if (summary && st?.signal) {
+    const mqs = st.market_quality?.score;
+    summary.innerHTML = [
+      _modeInfoRow('الرمز', st.symbol || '—'),
+      _modeInfoRow('MQS', mqs != null ? mqs.toFixed(2) : '—'),
+      _modeInfoRow('ATIE', st.atie_report?.enabled ? (st.atie_report['1_executive_summary']?.signal || '—') : 'معطّل'),
+      _modeInfoRow('ML', st.ml_signal?.enabled ? (st.ml_signal.signal || '—') : '—'),
+    ].join('');
+  }
+
+  if (output) {
+    if (st?.explanation) {
+      output.classList.remove('empty');
+      output.textContent = st.explanation;
+    } else if (busy) {
+      output.classList.remove('empty');
+      output.textContent = st.current_stage || 'جاري التحليل...';
+    } else if (st?.error) {
+      output.classList.remove('empty');
+      output.textContent = 'خطأ: ' + st.error;
+    }
+  }
+}
+
+async function loadModeBacktestPage() {
+  const resultsEl = document.getElementById('mode-backtest-results');
+  try {
+    const [data, job] = await Promise.all([
+      api('/api/backtests'),
+      api('/api/backtests/status').catch(() => ({})),
+    ]);
+    updateModeBacktestProgress(job);
+    const results = (data.results || []).slice(0, 8);
+    if (!resultsEl) return;
+    if (!results.length) {
+      resultsEl.innerHTML = '<p class="muted xs">لا نتائج بعد — شغّل Backtest</p>';
+      return;
+    }
+    resultsEl.innerHTML = `<div class="table-wrap"><table><thead><tr>
+      <th>النوع</th><th>Win Rate</th><th>PF</th><th>صفقات</th><th>HTML</th><th>التاريخ</th>
+    </tr></thead><tbody>${results.map(r => {
+      const m = backtestDisplayMetrics(r);
+      const wr = m.winRate != null ? (m.winRate * 100).toFixed(1) + '%' : (r['نسبة الربح %'] || '—');
+      const pf = m.pf != null && Number.isFinite(Number(m.pf)) ? Number(m.pf).toFixed(2) : '—';
+      const html = m.htmlReport ? `<a href="/api/backtests/reports/${encodeURIComponent(m.htmlReport)}" target="_blank" rel="noopener">فتح</a>` : '—';
+      return `<tr onclick="switchToTab('backtests');loadBacktestDetail('${r.filename}')" style="cursor:pointer">
+      <td>${backtestTypeLabel(r)}</td>
+      <td>${wr}</td>
+      <td>${pf}</td>
+      <td>${m.trades}</td>
+      <td>${html}</td>
+      <td class="xs">${m.timestamp}</td>
+    </tr>`;
+    }).join('')}</tbody></table></div>`;
+  } catch (e) {
+    if (resultsEl) resultsEl.innerHTML = '<p class="negative xs">' + e.message + '</p>';
+  }
+}
+
+function updateModeBacktestProgress(job) {
+  if (!job || activeModePage !== 'backtest') return;
+  const panel = document.getElementById('mode-backtest-progress');
+  const fill = document.getElementById('mode-backtest-fill');
+  const msg = document.getElementById('mode-backtest-msg');
+  const active = isBacktestJobActive(job);
+  if (panel) panel.style.display = active ? 'block' : 'none';
+  if (fill) fill.style.width = Math.min(100, job.progress || 0) + '%';
+  if (msg) msg.textContent = job.error && !job.result ? ('خطأ: ' + job.error) : (job.message || '—');
+  if (isBacktestJobComplete(job)) {
+    setTimeout(() => { if (panel) panel.style.display = 'none'; loadModeBacktestPage(); }, 1500);
+  }
+}
+
+function renderModeBotPage(bot, mode) {
+  const prefix = mode === 'live' ? 'mode-live' : 'mode-demo';
+  const dot = document.getElementById(prefix + '-dot');
+  const label = document.getElementById(prefix + '-status-label');
+  const meta = document.getElementById(prefix + '-status-meta');
+  const stats = document.getElementById(prefix + '-stats');
+  const last = document.getElementById(prefix + '-last');
+  if (!dot || !bot) return;
+
+  const isLiveMode = mode === 'live';
+  const running = bot.running && (isLiveMode ? bot.mode === 'live' : bot.mode !== 'live');
+  dot.className = 'mode-status-dot ' + (running ? 'running' : 'stopped');
+  label.textContent = running ? 'يعمل' : 'متوقف';
+  meta.textContent = running
+    ? (isLiveMode ? 'تداول حقيقي على MT5' : 'محاكاة Demo (dry-run)')
+    : '—';
+
+  if (stats) {
+    stats.innerHTML = [
+      _modeInfoRow('الدورات', bot.cycles ?? 0),
+      _modeInfoRow('آخر دورة', bot.last_cycle_at ? new Date(bot.last_cycle_at).toLocaleString('ar') : '—'),
+      _modeInfoRow('الوضع الفعلي', bot.mode === 'live' ? 'Live ⚠️' : 'Demo'),
+    ].join('');
+  }
+
+  if (last) {
+    const sig = bot.last_signal?.signal || '—';
+    const tr = bot.last_trade_result;
+    let execText = '—';
+    if (tr?.success) {
+      execText = tr.dry_run
+        ? `تجريبي: ${tr.signal?.signal || ''} · ticket ${tr.ticket || '—'}`
+        : `حقيقي: ${tr.signal?.signal || ''} · ticket ${tr.ticket || '—'}`;
+    } else if (tr?.reason) {
+      execText = tr.reason;
+    }
+    last.innerHTML = [
+      _modeInfoRow('آخر إشارة', sig),
+      _modeInfoRow('التنفيذ', execText),
+      bot.last_error ? _modeInfoRow('خطأ', bot.last_error) : '',
+    ].join('');
+  }
+}
+
+async function loadModeBotPage(mode) {
+  try {
+    const bot = await api('/api/trading/status');
+    renderModeBotPage(bot, mode);
+  } catch (e) { /* ignore */ }
+}
+
+async function loadModeTrainMlPage() {
+  const statusEl = document.getElementById('mode-ml-train-status');
+  const resultsEl = document.getElementById('mode-ml-train-results');
+  const panel = document.getElementById('mode-ml-train-progress');
+  const fill = document.getElementById('mode-ml-train-fill');
+  const msg = document.getElementById('mode-ml-train-msg');
+  try {
+    const [st, ml] = await Promise.all([
+      api('/api/ml/train/status'),
+      api('/api/ml/status').catch(() => ({})),
+    ]);
+    if (st.running) {
+      if (panel) panel.style.display = 'block';
+      if (fill) fill.style.width = (st.progress || 10) + '%';
+      if (msg) msg.textContent = st.message || 'جاري التدريب...';
+    } else if (panel && !mlTrainPoll) {
+      panel.style.display = 'none';
+    }
+    if (statusEl) {
+      statusEl.innerHTML = [
+        _modeInfoRow('الحالة', st.running ? 'جاري التدريب' : 'متوقف'),
+        _modeInfoRow('التقدم', st.progress != null ? st.progress + '%' : '—'),
+        _modeInfoRow('آخر تدريب', ml.last_training ? new Date(ml.last_training).toLocaleString('ar') : '—'),
+        _modeInfoRow('النماذج', (ml.sklearn_models?.length || 0) + (ml.deep_models?.length || 0)),
+      ].join('');
+    }
+    if (resultsEl) {
+      const sum = ml.training_summary;
+      if (!sum || !Object.keys(sum).length) {
+        resultsEl.innerHTML = '<p class="muted xs">لم يُدرَّب بعد</p>';
+      } else {
+        resultsEl.innerHTML = Object.entries(sum).slice(0, 6).map(([k, v]) =>
+          _modeInfoRow(k, typeof v === 'number' ? v.toFixed(4) : String(v))
+        ).join('');
+      }
+    }
+  } catch (e) {
+    if (statusEl) statusEl.innerHTML = '<p class="negative xs">' + e.message + '</p>';
+  }
+}
+
+async function loadModeVisionCnnPage() {
+  const infoEl = document.getElementById('mode-vision-cnn-info');
+  const dot = document.getElementById('mode-vision-cnn-dot');
+  const label = document.getElementById('mode-vision-cnn-status-label');
+  try {
+    const status = await api('/api/vision/status');
+    const tr = status.cnn_train || {};
+    const loaded = !!status.cnn_loaded;
+    if (dot) dot.className = 'mode-status-dot ' + (loaded ? 'running' : 'idle');
+    if (label) label.textContent = loaded ? 'CNN محمّل' : 'CNN غير محمّل';
+    if (infoEl) {
+      const errLine = tr.error ? _modeInfoRow('خطأ', tr.error) : '';
+      infoEl.innerHTML = [
+        _modeInfoRow('PyTorch', tr.pytorch_available ?? status.pytorch_available ? 'متاح ✓' : '—'),
+        _modeInfoRow('Val Accuracy', tr.val_accuracy != null ? (tr.val_accuracy * 100).toFixed(1) + '%' : '—'),
+        _modeInfoRow('عيّنات', tr.samples ?? '—'),
+        _modeInfoRow('Epochs', tr.epochs ?? '—'),
+        _modeInfoRow('آخر تدريب', tr.trained_at ? new Date(tr.trained_at).toLocaleString('ar') : '—'),
+        errLine,
+      ].filter(Boolean).join('');
+    }
+  } catch (e) {
+    if (infoEl) infoEl.innerHTML = '<p class="negative xs">' + e.message + '</p>';
+  }
+}
+
+function initModesRail() {
+  document.querySelectorAll('.modes-rail-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const mode = btn.dataset.mode;
+      if (activeModePage === mode) {
+        switchToTab('overview');
+        return;
+      }
+      switchToModePage(mode);
+    });
+  });
+
+  bindClick('btn-mode-analyze-run', () => { switchToModePage('analyze'); runAnalysis(false, false); });
+  bindClick('btn-mode-analyze-continuous', () => toggleContinuousAnalysis());
+  bindClick('btn-mode-backtest-run', () => { switchToModePage('backtest'); runModeBacktest(false); });
+  bindClick('btn-mode-backtest-wf', () => { switchToModePage('backtest'); runModeBacktest(true); });
+  bindClick('btn-mode-demo-start', () => { switchToModePage('demo'); startBot('demo'); });
+  bindClick('btn-mode-demo-stop', () => stopBot().then(() => loadModeBotPage('demo')));
+  bindClick('btn-mode-live-start', () => { switchToModePage('live'); startBot('live'); });
+  bindClick('btn-mode-live-stop', () => stopBot().then(() => loadModeBotPage('live')));
+  bindClick('btn-mode-train-ml', () => { switchToModePage('train-ml'); trainML(); });
+  bindClick('btn-mode-train-vision-cnn', () => { switchToModePage('train-vision-cnn'); runModeVisionTrainCnn(); });
+}
+
+async function runModeBacktest(walkForward) {
+  const btn = walkForward ? document.getElementById('btn-mode-backtest-wf') : document.getElementById('btn-mode-backtest-run');
+  if (btn) btn.disabled = true;
+  try {
+    const r = await apiRaw('/api/backtests/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ walk_forward: !!walkForward }),
+    });
+    if (!r.ok) throw new Error(r.data.message);
+    toast(r.data.message, 'ok');
+    document.getElementById('mode-backtest-progress').style.display = 'block';
+    pollAllBacktests();
+  } catch (e) { toast(e.message, 'err'); }
+  finally { if (btn) btn.disabled = false; }
+}
+
+async function runModeVisionTrainCnn() {
+  const btn = document.getElementById('btn-mode-train-vision-cnn');
+  const output = document.getElementById('mode-vision-cnn-output');
+  if (btn) btn.disabled = true;
+  if (output) {
+    output.classList.remove('empty');
+    output.textContent = 'جاري تدريب Vision CNN...';
+  }
+  try {
+    const result = await api('/api/vision/train-cnn', { method: 'POST' });
+    const acc = result.val_accuracy != null ? `${(result.val_accuracy * 100).toFixed(1)}%` : '—';
+    if (result.enabled) {
+      const text = `اكتمل التدريب\nVal Accuracy: ${acc}\nعيّنات: ${result.samples || 0}\nEpochs: ${result.epochs ?? '—'}`;
+      if (output) output.textContent = text;
+      toast(`CNN: val_acc ${acc}`, 'ok');
+    } else {
+      const err = result.error || result.message || 'فشل التدريب';
+      if (output) output.textContent = 'خطأ: ' + err;
+      toast(`CNN: ${err}`, 'err');
+    }
+    loadModeVisionCnnPage();
+  } catch (e) {
+    if (output) output.textContent = 'خطأ: ' + e.message;
+    toast('CNN: ' + e.message, 'err');
+  } finally {
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -746,25 +1094,23 @@ async function loadStatus(connect = false) {
 
     const mt5Badge = document.getElementById('badge-mt5');
     if (mt5Badge) {
-      mt5Badge.textContent = s.mt5_connected ? 'MT5 ✓' : 'MT5 ✗';
-      mt5Badge.className = 'badge ' + (s.mt5_connected ? 'ok' : 'err');
+      const tip = s.mt5_connected ? 'MT5 متصل' : 'MT5 غير متصل';
+      setNavRailState(mt5Badge, s.mt5_connected ? 'state-ok' : 'state-err', tip);
     }
 
     const modelBadge = document.getElementById('badge-model');
     if (modelBadge) {
-      if (s.model_loaded) { modelBadge.textContent = 'Model ✓'; modelBadge.className = 'badge ok'; }
-      else if (s.model_exists) { modelBadge.textContent = 'Model ○'; modelBadge.className = 'badge warn'; }
-      else { modelBadge.textContent = 'Model ✗'; modelBadge.className = 'badge err'; }
+      if (s.model_loaded) setNavRailState(modelBadge, 'state-ok', 'Model محمّل ✓');
+      else if (s.model_exists) setNavRailState(modelBadge, 'state-warn', 'Model موجود — غير محمّل');
+      else setNavRailState(modelBadge, 'state-err', 'Model غير متوفر');
     }
 
     const botBadge = document.getElementById('badge-bot');
     if (botBadge) {
       if (s.trading_bot?.running) {
-        botBadge.textContent = 'Bot: ' + (s.trading_bot.mode || 'on');
-        botBadge.className = 'badge ok';
+        setNavRailState(botBadge, 'state-ok', 'Bot: ' + (s.trading_bot.mode || 'on'));
       } else {
-        botBadge.textContent = 'Bot: off';
-        botBadge.className = 'badge info';
+        setNavRailState(botBadge, 'state-info', 'Bot: متوقف');
       }
     }
 
@@ -1093,6 +1439,7 @@ function renderCandlesTable(rows) {
 // ─── Analysis ─────────────────────────────────────────
 function updateContinuousRunBadges(st = lastAnalyzeStatus) {
   if (st) lastAnalyzeStatus = st;
+  if (activeModePage === 'analyze') renderModeAnalyzePage(st);
 
   const analyzeBadge = document.getElementById('badge-analyze-run');
   const atieBadge = document.getElementById('badge-atie-run');
@@ -1106,37 +1453,25 @@ function updateContinuousRunBadges(st = lastAnalyzeStatus) {
   const atieErr = continuousAtieAnalysis && st?.error && !busy && mode === 'atie';
 
   if (analyzeBusy) {
-    analyzeBadge.textContent = 'Analyze: ●';
-    analyzeBadge.className = 'badge badge-click ok';
-    analyzeBadge.title = 'تحليل السوق قيد التشغيل — انقر لفتح التبويب';
+    setNavRailState(analyzeBadge, 'state-ok is-running', 'تحليل السوق قيد التشغيل — انقر لفتح التبويب');
   } else if (analyzeErr) {
-    analyzeBadge.textContent = 'Analyze: ✗';
-    analyzeBadge.className = 'badge badge-click err';
-    analyzeBadge.title = 'فشل التحليل — انقر لإعادة التشغيل';
+    setNavRailState(analyzeBadge, 'state-err', 'فشل التحليل — انقر لإعادة التشغيل');
   } else if (continuousAnalysis) {
-    analyzeBadge.textContent = 'Analyze: ↻';
-    analyzeBadge.className = 'badge badge-click warn';
-    analyzeBadge.title = 'تشغيل مستمر مفعّل — انقر لبدء دورة جديدة';
+    setNavRailState(analyzeBadge, 'state-warn', 'تشغيل مستمر مفعّل — انقر لبدء دورة جديدة');
   } else {
-    analyzeBadge.textContent = 'Analyze: off';
-    analyzeBadge.className = 'badge badge-click info';
-    analyzeBadge.title = 'تشغيل مستمر متوقف — انقر للتفعيل';
+    setNavRailState(analyzeBadge, 'state-info', 'Analyze متوقف — انقر للتشغيل المستمر');
   }
 
   if (atieBusy) {
-    atieBadge.textContent = 'ATIE: ●';
-    atieBadge.className = 'badge badge-click ok';
-    atieBadge.title = 'تحليل ATIE قيد التشغيل — انقر لفتح التبويب';
+    setNavRailState(atieBadge, 'state-ok is-running', 'تحليل ATIE قيد التشغيل — انقر لفتح التبويب');
   } else if (continuousAtieAnalysis) {
-    atieBadge.textContent = atieErr ? 'ATIE: ↻' : 'ATIE: ✓';
-    atieBadge.className = 'badge badge-click ok';
-    atieBadge.title = atieErr
-      ? 'خطأ مؤقت — إعادة المحاولة تلقائياً'
-      : 'ATIE يعمل بشكل مستمر — انقر لفتح التبويب';
+    setNavRailState(
+      atieBadge,
+      'state-ok',
+      atieErr ? 'خطأ مؤقت — إعادة المحاولة تلقائياً' : 'ATIE يعمل بشكل مستمر — انقر لفتح التبويب',
+    );
   } else {
-    atieBadge.textContent = 'ATIE: off';
-    atieBadge.className = 'badge badge-click info';
-    atieBadge.title = 'ATIE متوقف — انقر للتحقق والتشغيل المستمر';
+    setNavRailState(atieBadge, 'state-info', 'ATIE متوقف — انقر للتحقق والتشغيل المستمر');
   }
 }
 
@@ -1196,8 +1531,7 @@ function stopAtieContinuousWatchdog() {
 async function enableAtieContinuous(silent = false) {
   const badge = document.getElementById('badge-atie-run');
   if (badge && !continuousAtieAnalysis) {
-    badge.textContent = 'ATIE: ...';
-    badge.className = 'badge badge-click warn';
+    setNavRailState(badge, 'state-warn', 'جاري التحقق من ATIE...');
   }
   try {
     const health = await checkAtieReady();
@@ -1249,9 +1583,22 @@ async function refreshAnalysisView() {
     renderAnalysisWorkflow(st);
     renderAtieWorkflow(st);
     renderLiveDecisionsBar(st);
+    renderOverviewHeaderStatus(st);
+    renderOverviewEnginesSummary(st);
+    renderOverviewVisionSummary(st);
+    if (st.chart_overlays?.length) {
+      chartOverlays = st.chart_overlays;
+      const marketTab = document.getElementById('tab-market');
+      const overviewTab = document.getElementById('tab-overview');
+      if (marketTab?.classList.contains('active') || overviewTab?.classList.contains('active')) {
+        loadMarket(false);
+      }
+    }
+    if (st.atie_report?.enabled) renderAtieReport(st.atie_report, false, st);
     if (st.signal) renderAnalysisResult(st);
+    else if (st.atie_report?.enabled || st.market_condition) renderAnalyzeSummary(st);
     else if (st.price_projection) renderPriceProjection(st);
-    else if (st.running) pollAnalysis();
+    if (st.running || st.explanation_loading) pollAnalysis();
   } catch (_) {
     updateContinuousRunBadges();
   }
@@ -1284,6 +1631,7 @@ async function runAnalysis(silent = false, stayOnTab = false) {
     }
     if (!r.ok) throw new Error(r.data.message || r.data.error);
     if (!silent) toast('بدأ التحليل', 'info');
+    resetAnalysisViewFingerprints();
     pollAnalysis();
   } catch (e) {
     if (!silent) toast('خطأ: ' + e.message, 'err');
@@ -1319,6 +1667,7 @@ async function runAtieAnalysis(silent = false) {
     }
     if (!r.ok) throw new Error(r.data.message || r.data.error);
     if (!silent) toast('بدأ تحليل ATIE', 'info');
+    resetAnalysisViewFingerprints();
     pollAnalysis();
   } catch (e) {
     if (!silent) toast('خطأ: ' + e.message, 'err');
@@ -1371,12 +1720,33 @@ function stopAnalysisStream() {
 
 function applyAnalysisStatus(st) {
   lastAnalyzeStatus = st;
-  stashOverviewInsights(st);
-  updateContinuousRunBadges(st);
-  renderAnalysisWorkflow(st);
-  renderAtieWorkflow(st);
-  renderLiveDecisionsBar(st);
-  renderOverviewHeaderStatus(st);
+
+  const wfFp = workflowDataFingerprint(st);
+  if (wfFp !== _lastWorkflowFp) {
+    _lastWorkflowFp = wfFp;
+    updateContinuousRunBadges(st);
+    renderAnalysisWorkflow(st);
+    renderAtieWorkflow(st);
+    renderLiveDecisionsBar(st);
+  } else if (st.running) {
+    softUpdateWorkflowProgress(st);
+    updateContinuousRunBadges(st);
+  }
+
+  if (st.running) startWorkflowElapsedLocalTimer();
+  else stopWorkflowElapsedLocalTimer();
+
+  const ovFp = overviewDataFingerprint(st);
+  if (ovFp !== _lastOverviewFp) {
+    _lastOverviewFp = ovFp;
+    stashOverviewInsights(st);
+    renderOverviewHeaderStatus(st);
+    renderOverviewEnginesSummary(st);
+    renderOverviewVisionSummary(st);
+    renderAnalysisMLInline(st);
+    scheduleOverviewInsightsRefresh(st);
+  }
+
   if (st.atie_report?.enabled) {
     const reportKey = atieReportFingerprint(st.atie_report);
     if (reportKey !== lastRenderedAtieReportKey) renderAtieReport(st.atie_report, false, st);
@@ -1401,7 +1771,11 @@ function applyAnalysisStatus(st) {
 }
 
 function finishAnalysisCycle(st) {
+  stopWorkflowElapsedLocalTimer();
   stopAnalysisStream();
+  _lastWorkflowFp = '';
+  renderAnalysisWorkflow(st);
+  renderAtieWorkflow(st);
   const btn = document.getElementById('btn-analyze');
   const btnOv = document.getElementById('btn-analyze-overview');
   const btnAtie = document.getElementById('btn-atie-analyze');
@@ -1509,7 +1883,7 @@ function pollAnalysisFallback() {
       const st = await api('/api/analyze/status');
       applyAnalysisStatus(st);
     } catch (e) { /* ignore */ }
-  }, 800);
+  }, 400);
 }
 
 function pollAnalysis() {
@@ -1565,22 +1939,41 @@ function toggleContinuousAtieAnalysisUI(on) {
   updateContinuousRunBadges();
 }
 
-function formatStageDuration(s) {
+function formatStageDuration(s, running = false) {
   if (s.duration_label) return s.duration_label;
   if (s.duration_ms != null) return s.duration_ms + 'ms';
+  if (s.status === 'active' && s.ts && running) {
+    const elapsed = Date.now() - new Date(s.ts).getTime();
+    if (elapsed > 300) return (elapsed / 1000).toFixed(1) + 's';
+  }
   if (s.status === 'active') return 'جاري...';
   return '';
 }
 
 function _workflowCurrentStage(st, stagesKey) {
   const stages = st[stagesKey] || [];
-  const active = stages.find(s => s.status === 'active');
-  if (active) return active.id;
+  const active = stages.filter(s => s.status === 'active');
+  if (active.length === 1) return active[0].id;
+  if (active.length > 1) return active[0].id;
   if (!st.running) {
     const last = [...stages].reverse().find(s => s.status === 'done' || s.status === 'error');
     return last?.id || '';
   }
-  return '';
+  const pending = stages.find(s => s.status === 'pending');
+  return pending?.id || '';
+}
+
+function _workflowProgressFromStages(stages) {
+  if (!stages?.length) return 0;
+  const done = stages.filter(s => s.status === 'done' || s.status === 'error').length;
+  const active = stages.some(s => s.status === 'active') ? 0.5 : 0;
+  return Math.round((done + active) / stages.length * 100);
+}
+
+function _workflowStageLabel(stages, stageId) {
+  if (!stageId || !stages?.length) return '';
+  const hit = stages.find(s => s.id === stageId);
+  return hit?.label || '';
 }
 
 function renderWorkflowPanel(st, prefix) {
@@ -1590,17 +1983,24 @@ function renderWorkflowPanel(st, prefix) {
   const pointerEl = document.getElementById(prefix + '-workflow-pointer');
   if (!fill || !label || !stagesEl) return;
 
-  fill.style.width = (st.progress || 0) + '%';
-  const total = st.total_duration_ms ? ` | الإجمالي: ${(st.total_duration_ms / 1000).toFixed(1)}s` : '';
-  label.textContent = st.current_stage_label
-    ? `${st.current_stage_label} (${st.progress || 0}%)${total}`
-    : (st.running ? 'جاري التحليل...' : '—');
-
-  const currentId = st.current_stage || '';
   const stages = st.stages || [];
+  let progress = Number(st.progress);
+  if (!Number.isFinite(progress) || (progress <= 0 && stages.length)) {
+    progress = _workflowProgressFromStages(stages);
+  }
+  fill.style.width = progress + '%';
+  const stageLabel = st.current_stage_label || _workflowStageLabel(stages, st.current_stage);
+  const total = st.total_duration_ms ? ` | الإجمالي: ${(st.total_duration_ms / 1000).toFixed(1)}s` : '';
+  label.textContent = stageLabel
+    ? `${stageLabel} (${progress}%)${total}`
+    : (st.running ? 'جاري التحليل...' : (stages.length ? 'اكتمل المسار' : '—'));
+  const currentId = st.current_stage || '';
   let currentIdx = -1;
   if (stages.length) {
-    currentIdx = stages.findIndex(s => s.status === 'active' || (currentId && s.id === currentId));
+    currentIdx = stages.findIndex(s => s.status === 'active');
+    if (currentIdx < 0) {
+      currentIdx = stages.findIndex(s => currentId && s.id === currentId);
+    }
     if (currentIdx < 0 && !st.running) {
       currentIdx = [...stages].reverse().findIndex(s => s.status === 'done' || s.status === 'error');
       if (currentIdx >= 0) currentIdx = stages.length - 1 - currentIdx;
@@ -1609,20 +2009,25 @@ function renderWorkflowPanel(st, prefix) {
 
     if (pointerEl) {
       if (currentStage) {
-        pointerEl.hidden = false;
-        pointerEl.className = 'workflow-pointer' + (st.running ? ' running' : '');
-        pointerEl.innerHTML = `
+        const pointerHtml = `
           <span class="workflow-pointer-dot" aria-hidden="true"></span>
           <span class="workflow-pointer-step">المرحلة ${currentIdx + 1} من ${stages.length}</span>
           <span class="workflow-pointer-label">${currentStage.label}</span>
           <span class="stage-current-marker">${st.running ? '● هنا الآن' : '◆ آخر نقطة'}</span>`;
+        pointerEl.hidden = false;
+        pointerEl.className = 'workflow-pointer' + (st.running ? ' running' : '');
+        if (pointerEl._lastHtml !== pointerHtml) {
+          pointerEl._lastHtml = pointerHtml;
+          pointerEl.innerHTML = pointerHtml;
+        }
       } else {
         pointerEl.hidden = true;
+        pointerEl._lastHtml = '';
         pointerEl.innerHTML = '';
       }
     }
 
-    stagesEl.innerHTML = stages.map((s, idx) => {
+    const stagesHtml = stages.map((s, idx) => {
       const isCurrent = idx === currentIdx;
       const statusCls = s.status || 'pending';
       const icon = statusCls === 'done' ? '✓' : statusCls === 'active' ? '●' : statusCls === 'error' ? '✗' : '○';
@@ -1642,12 +2047,14 @@ function renderWorkflowPanel(st, prefix) {
         <div class="stage-body">
           <div class="stage-row">
             <strong>${marker}${idx + 1}. ${s.label}</strong>
-            <span class="stage-duration">${formatStageDuration(s)}</span>
+            <span class="stage-duration">${formatStageDuration(s, st.running)}</span>
           </div>
           <p class="muted xs">${s.detail || ''}</p>
         </div>
       </div>`;
     }).join('');
+
+    setInnerHTMLIfChanged(stagesEl, stagesHtml);
 
     if (currentIdx >= 0) {
       const currentEl = stagesEl.querySelector('.workflow-stage.current');
@@ -1686,13 +2093,20 @@ function renderAnalysisWorkflow(st) {
 }
 
 function renderAtieWorkflow(st) {
+  const atieStages = (st.atie_stages && st.atie_stages.length) ? st.atie_stages : st.stages;
+  const currentStage = _workflowCurrentStage(st, 'atie_stages') || st.current_atie_stage || st.current_stage || '';
+  let progress = st.atie_progress ?? st.progress;
+  if (!Number.isFinite(Number(progress)) || (Number(progress) <= 0 && atieStages?.length)) {
+    progress = _workflowProgressFromStages(atieStages);
+  }
   const wf = {
-    progress: st.atie_progress ?? st.progress ?? 0,
-    current_stage: _workflowCurrentStage(st, 'atie_stages') || st.current_atie_stage || st.current_stage || '',
-    current_stage_label: st.current_atie_stage_label || st.current_stage_label,
+    progress,
+    current_stage: currentStage,
+    current_stage_label: st.current_atie_stage_label || st.current_stage_label
+      || _workflowStageLabel(atieStages, currentStage),
     total_duration_ms: st.total_duration_ms,
     running: st.running,
-    stages: (st.atie_stages && st.atie_stages.length) ? st.atie_stages : st.stages,
+    stages: atieStages,
   };
   renderWorkflowPanel(wf, 'atie');
 }
@@ -1752,8 +2166,139 @@ function signalTone(signal) {
 
 function applyMetricTone(wrapEl, tone) {
   if (!wrapEl) return;
+  const t = 'tone-' + (tone || 'neutral');
+  if (wrapEl.classList.contains(t)) return;
   wrapEl.classList.remove('tone-bullish', 'tone-bearish', 'tone-neutral');
-  wrapEl.classList.add('tone-' + (tone || 'neutral'));
+  wrapEl.classList.add(t);
+}
+
+function setTextIfChanged(el, text) {
+  if (!el) return;
+  const next = text == null ? '' : String(text);
+  if (el.textContent !== next) el.textContent = next;
+}
+
+function setInnerHTMLIfChanged(el, html) {
+  if (!el) return false;
+  if (el._lastHtml === html) return false;
+  el._lastHtml = html;
+  el.innerHTML = html;
+  return true;
+}
+
+let _lastWorkflowFp = '';
+let _lastOverviewFp = '';
+
+function workflowDataFingerprint(st) {
+  if (!st) return '';
+  return JSON.stringify({
+    stages: (st.stages || []).map(s => ({ id: s.id, status: s.status, detail: s.detail })),
+    atie_stages: (st.atie_stages || []).map(s => ({ id: s.id, status: s.status, detail: s.detail })),
+    progress: st.progress,
+    atie_progress: st.atie_progress,
+    current_stage: st.current_stage,
+    current_atie_stage: st.current_atie_stage,
+    current_stage_label: st.current_stage_label,
+    current_atie_stage_label: st.current_atie_stage_label,
+    running: st.running,
+    explanation_loading: st.explanation_loading,
+    parallel_status: st.parallel_status,
+    total_duration_ms: st.total_duration_ms,
+  });
+}
+
+function overviewDataFingerprint(st) {
+  if (!st) return '';
+  const merged = mergeOverviewStatus(st);
+  const llm = getLlmSignal(merged);
+  const atie = getAtieSignal(merged);
+  const v = getVisionSignal(merged);
+  return JSON.stringify({
+    condition: merged.market_condition,
+    regime: merged.market_regime,
+    mqs: merged.market_quality,
+    llm: llm ? { s: llm.signal, c: llm.confidence } : null,
+    atie: atie ? { s: atie.signal, c: atie.confidence } : null,
+    atie_fp: merged.atie_report?.enabled ? atieReportFingerprint(merged.atie_report) : null,
+    ml: merged.ml_signal
+      ? { s: merged.ml_signal.signal, c: merged.ml_signal.confidence, e: merged.ml_signal.error, n: merged.ml_signal.models_count }
+      : null,
+    rl: merged.rl_signal?.signal,
+    ext: merged.external_data?.dxy,
+    vision: v?.enabled ? { s: v.signal, c: v.confidence, m: v.decision_mode } : null,
+    anomaly: merged.anomaly_report?.enabled ? merged.anomaly_report.severity : null,
+    proj: merged.price_projection?.enabled,
+    sig: merged.signal
+      ? { s: merged.signal.signal, r: (merged.signal.reason || '').slice(0, 100), inf: merged.signal.inference_ms }
+      : null,
+    running: merged.running,
+  });
+}
+
+function softUpdateWorkflowProgress(st) {
+  ['analysis', 'atie'].forEach((prefix) => {
+    const isAtie = prefix === 'atie';
+    const stages = isAtie
+      ? ((st.atie_stages && st.atie_stages.length) ? st.atie_stages : (st.stages || []))
+      : (st.stages || []);
+    let progress = isAtie ? (st.atie_progress ?? st.progress ?? 0) : (st.progress || 0);
+    if ((!progress || progress <= 0) && stages.length) {
+      progress = _workflowProgressFromStages(stages);
+    }
+    const fill = document.getElementById(prefix + '-progress-fill');
+    const label = document.getElementById(prefix + '-progress-label');
+    const stageId = isAtie
+      ? (_workflowCurrentStage(st, 'atie_stages') || st.current_atie_stage || st.current_stage || '')
+      : (_workflowCurrentStage(st, 'stages') || st.current_stage || '');
+    const stageLabel = isAtie
+      ? (st.current_atie_stage_label || st.current_stage_label || _workflowStageLabel(stages, stageId))
+      : (st.current_stage_label || _workflowStageLabel(stages, stageId));
+    if (fill) fill.style.width = `${progress}%`;
+    if (label) {
+      const total = st.total_duration_ms ? ` | الإجمالي: ${(st.total_duration_ms / 1000).toFixed(1)}s` : '';
+      setTextIfChanged(
+        label,
+        stageLabel ? `${stageLabel} (${progress}%)${total}` : (st.running ? 'جاري التحليل...' : '—'),
+      );
+    }
+  });
+  if (!st?.running) return;
+  const now = Date.now();
+  const allStages = [...(st.stages || []), ...(st.atie_stages || [])];
+  document.querySelectorAll('.workflow-stage.active').forEach((el) => {
+    const stageId = el.dataset.stageId;
+    const s = allStages.find(x => x.id === stageId);
+    if (!s?.ts) return;
+    const durEl = el.querySelector('.stage-duration');
+    if (!durEl) return;
+    const elapsed = now - new Date(s.ts).getTime();
+    if (elapsed > 300) setTextIfChanged(durEl, `${(elapsed / 1000).toFixed(1)}s`);
+  });
+}
+
+function resetAnalysisViewFingerprints() {
+  _lastWorkflowFp = '';
+  _lastOverviewFp = '';
+}
+
+let _workflowElapsedTimer = null;
+
+function startWorkflowElapsedLocalTimer() {
+  if (_workflowElapsedTimer) return;
+  _workflowElapsedTimer = setInterval(() => {
+    if (!lastAnalyzeStatus?.running) {
+      stopWorkflowElapsedLocalTimer();
+      return;
+    }
+    softUpdateWorkflowProgress(lastAnalyzeStatus);
+  }, 500);
+}
+
+function stopWorkflowElapsedLocalTimer() {
+  if (_workflowElapsedTimer) {
+    clearInterval(_workflowElapsedTimer);
+    _workflowElapsedTimer = null;
+  }
 }
 
 function fmtLevelPrice(v) {
@@ -1812,7 +2357,7 @@ function renderOverviewHeaderStatus(st) {
     ? (CONDITION_AR[conditionRaw] || conditionRaw)
     : '—';
   const condEl = document.getElementById('ov-market-condition');
-  if (condEl) condEl.textContent = conditionLabel;
+  setTextIfChanged(condEl, conditionLabel);
   applyMetricTone(document.getElementById('ov-condition-wrap'), conditionRaw ? conditionTone(conditionRaw) : 'neutral');
 
   const regime = st?.market_regime || {};
@@ -1820,23 +2365,21 @@ function renderOverviewHeaderStatus(st) {
   const regimeEl = document.getElementById('ov-regime');
   const mqsEl = document.getElementById('ov-mqs');
   if (regimeEl) {
-    regimeEl.textContent = regime.ar || '—';
+    setTextIfChanged(regimeEl, regime.ar || '—');
     applyMetricTone(document.getElementById('ov-regime-wrap'), regime.class?.includes('volatile') ? 'bearish' : regime.class?.includes('trending') ? 'bullish' : 'neutral');
   }
   if (mqsEl && mqs.enabled) {
-    mqsEl.textContent = `${mqs.score} (${mqs.grade || '—'})`;
+    setTextIfChanged(mqsEl, `${mqs.score} (${mqs.grade || '—'})`);
     const mqsTone = mqs.score >= 75 ? 'bullish' : mqs.score >= 45 ? 'neutral' : 'bearish';
     applyMetricTone(document.getElementById('ov-mqs-wrap'), mqsTone);
   } else if (mqsEl) {
-    mqsEl.textContent = '—';
+    setTextIfChanged(mqsEl, '—');
   }
 
   const llm = st ? getLlmSignal(st) : null;
   const atie = st ? getAtieSignal(st) : null;
-  const llmDecEl = document.getElementById('ov-llm-decision');
-  const atieDecEl = document.getElementById('ov-atie-decision');
-  if (llmDecEl) llmDecEl.textContent = formatDecisionShort(llm, 10);
-  if (atieDecEl) atieDecEl.textContent = formatDecisionShort(atie, 1);
+  setTextIfChanged(document.getElementById('ov-llm-decision'), formatDecisionShort(llm, 10));
+  setTextIfChanged(document.getElementById('ov-atie-decision'), formatDecisionShort(atie, 1));
   applyMetricTone(document.getElementById('ov-llm-decision-wrap'), llm?.signal ? signalTone(llm.signal) : 'neutral');
   applyMetricTone(document.getElementById('ov-atie-decision-wrap'), atie?.signal ? signalTone(atie.signal) : 'neutral');
 
@@ -1845,7 +2388,7 @@ function renderOverviewHeaderStatus(st) {
   if (infEl) {
     const infMs = sig?.inference_ms ? `${sig.inference_ms}ms` : '—';
     const totalMs = st?.total_duration_ms ? `${(st.total_duration_ms / 1000).toFixed(1)}s` : '';
-    infEl.textContent = totalMs ? `${infMs} · ${totalMs}` : infMs;
+    setTextIfChanged(infEl, totalMs ? `${infMs} · ${totalMs}` : infMs);
   }
 
   renderOverviewVisionMetric(st);
@@ -2004,24 +2547,37 @@ function renderLiveDecisionsBar(st) {
       anBadge.className = 'ldb-anomaly-badge ' + sev;
     }
   }
-
-  scheduleOverviewInsightsRefresh(st);
-  renderOverviewHeaderStatus(st);
-  renderAnalysisMLInline(st);
 }
 
 let overviewInsightsTimer = null;
 let overviewInsightsInFlight = false;
 const cachedOverviewInsights = {
+  signal: null,
+  llm_signal: null,
+  signal_display: null,
+  signal_explanation: null,
+  market_condition: null,
+  market_regime: null,
+  market_quality: null,
+  atie_report: null,
   ml_signal: null,
   anomaly_report: null,
   external_data: null,
   rl_signal: null,
   price_projection: null,
+  vision_signal: null,
 };
 
 function stashOverviewInsights(st) {
   if (!st) return;
+  if (st.signal) cachedOverviewInsights.signal = st.signal;
+  if (st.llm_signal?.signal) cachedOverviewInsights.llm_signal = st.llm_signal;
+  if (st.signal_display) cachedOverviewInsights.signal_display = st.signal_display;
+  if (st.signal_explanation) cachedOverviewInsights.signal_explanation = st.signal_explanation;
+  if (st.market_condition) cachedOverviewInsights.market_condition = st.market_condition;
+  if (st.market_regime) cachedOverviewInsights.market_regime = st.market_regime;
+  if (st.market_quality) cachedOverviewInsights.market_quality = st.market_quality;
+  if (st.atie_report?.enabled) cachedOverviewInsights.atie_report = st.atie_report;
   if (st.ml_signal && (st.ml_signal.enabled || st.ml_signal.signal)) {
     cachedOverviewInsights.ml_signal = st.ml_signal;
   }
@@ -2029,10 +2585,31 @@ function stashOverviewInsights(st) {
   if (st.external_data && !st.external_data.error) cachedOverviewInsights.external_data = st.external_data;
   if (st.rl_signal?.enabled) cachedOverviewInsights.rl_signal = st.rl_signal;
   if (st.price_projection?.enabled) cachedOverviewInsights.price_projection = st.price_projection;
+  if (st.vision_signal?.enabled) cachedOverviewInsights.vision_signal = st.vision_signal;
 }
 
 function withCachedOverviewInsights(st) {
   const merged = { ...(st || {}) };
+  if (!merged.signal && cachedOverviewInsights.signal) merged.signal = cachedOverviewInsights.signal;
+  if (!merged.llm_signal && cachedOverviewInsights.llm_signal) merged.llm_signal = cachedOverviewInsights.llm_signal;
+  if (!merged.signal_display && cachedOverviewInsights.signal_display) {
+    merged.signal_display = cachedOverviewInsights.signal_display;
+  }
+  if (!merged.signal_explanation && cachedOverviewInsights.signal_explanation) {
+    merged.signal_explanation = cachedOverviewInsights.signal_explanation;
+  }
+  if (!merged.market_condition && cachedOverviewInsights.market_condition) {
+    merged.market_condition = cachedOverviewInsights.market_condition;
+  }
+  if (!merged.market_regime && cachedOverviewInsights.market_regime) {
+    merged.market_regime = cachedOverviewInsights.market_regime;
+  }
+  if (!merged.market_quality && cachedOverviewInsights.market_quality) {
+    merged.market_quality = cachedOverviewInsights.market_quality;
+  }
+  if (!merged.atie_report?.enabled && cachedOverviewInsights.atie_report) {
+    merged.atie_report = cachedOverviewInsights.atie_report;
+  }
   if (!merged.ml_signal && cachedOverviewInsights.ml_signal) merged.ml_signal = cachedOverviewInsights.ml_signal;
   if (!merged.anomaly_report && cachedOverviewInsights.anomaly_report) {
     merged.anomaly_report = cachedOverviewInsights.anomaly_report;
@@ -2041,10 +2618,18 @@ function withCachedOverviewInsights(st) {
     merged.external_data = cachedOverviewInsights.external_data;
   }
   if (!merged.rl_signal && cachedOverviewInsights.rl_signal) merged.rl_signal = cachedOverviewInsights.rl_signal;
+  if (!merged.vision_signal?.enabled && cachedOverviewInsights.vision_signal) {
+    merged.vision_signal = cachedOverviewInsights.vision_signal;
+  }
   if (!merged.price_projection && cachedOverviewInsights.price_projection) {
     merged.price_projection = cachedOverviewInsights.price_projection;
   }
   return merged;
+}
+
+/** دمج آخر تحليل مع تحديثات جزئية (ML/شذوذ) دون فقدان Analyze أو ATIE */
+function mergeOverviewStatus(partial) {
+  return withCachedOverviewInsights({ ...(lastAnalyzeStatus || {}), ...(partial || {}) });
 }
 
 function scheduleOverviewInsightsRefresh(st, proj) {
@@ -2053,12 +2638,13 @@ function scheduleOverviewInsightsRefresh(st, proj) {
 }
 
 async function refreshOverviewFutureInsights(st, proj) {
-  const base = withCachedOverviewInsights({ ...(st || lastAnalyzeStatus || {}) });
+  const base = mergeOverviewStatus(st);
   const needMl = !base.ml_signal || base.ml_signal.enabled !== true || !!base.ml_signal.error;
   const needAnomaly = !base.anomaly_report?.enabled || !!base.anomaly_report?.error;
   const needExt = !base.external_data?.dxy;
+  const needVision = !getVisionSignal(base)?.enabled;
 
-  if (needMl || needAnomaly || needExt) {
+  if (needMl || needAnomaly || needExt || needVision) {
     if (overviewInsightsInFlight) {
       renderOverviewFutureInsights(base, proj ?? base.price_projection, { refreshing: true });
       return;
@@ -2076,8 +2662,11 @@ async function refreshOverviewFutureInsights(st, proj) {
         needExt
           ? fetchExternalDataCached().catch(() => null)
           : Promise.resolve(base.external_data),
+        needVision
+          ? api('/api/vision/status').catch(() => null)
+          : Promise.resolve(null),
       ]);
-      const [ml, an, ext] = fetches;
+      const [ml, an, ext, visionStatus] = fetches;
       if (ml) {
         base.ml_signal = ml;
         if (lastAnalyzeStatus) lastAnalyzeStatus.ml_signal = ml;
@@ -2087,6 +2676,14 @@ async function refreshOverviewFutureInsights(st, proj) {
       }
       if (an) base.anomaly_report = an;
       if (ext && !ext.error) base.external_data = ext;
+      if (visionStatus) {
+        const v = visionStatus.last_analysis_vision || visionStatus.last_result;
+        if (v?.enabled) {
+          base.vision_signal = v;
+          if (lastAnalyzeStatus) lastAnalyzeStatus.vision_signal = v;
+          renderOverviewVisionMetric(base);
+        }
+      }
       stashOverviewInsights(base);
     } catch (_) {
       /* ignore */
@@ -2099,44 +2696,306 @@ async function refreshOverviewFutureInsights(st, proj) {
   renderOverviewFutureInsights(base, proj ?? base.price_projection);
 }
 
+function truncateOverviewText(s, max = 110) {
+  if (!s) return '—';
+  const t = String(s).trim();
+  return t.length > max ? t.slice(0, max - 1) + '…' : t;
+}
+
+function overviewMetricHtml(label, value, wide = false) {
+  const cls = wide ? 'overview-engine-metric wide' : 'overview-engine-metric';
+  return `<div class="${cls}"><span class="lbl">${label}</span><span class="val">${escHtml(value ?? '—')}</span></div>`;
+}
+
+function _overviewVisionPatternsSummary(v) {
+  const patterns = v?.patterns || [];
+  if (!patterns.length) return '—';
+  return patterns.slice(0, 2).map(p => {
+    const name = p.label || p.name || 'نمط';
+    const conf = p.confidence != null ? ` ${Math.round(p.confidence * 100)}%` : '';
+    return `${name}${conf}`;
+  }).join(' · ');
+}
+
+function _overviewVisionSrSummary(v) {
+  const sup = v?.support_zones?.[0]?.price;
+  const res = v?.resistance_zones?.[0]?.price;
+  const parts = [];
+  if (sup != null) parts.push(`دعم ${sup}`);
+  if (res != null) parts.push(`مقا ${res}`);
+  return parts.length ? parts.join(' · ') : '—';
+}
+
+function _overviewVisionMtfSummary(v) {
+  const mtf = v?.mtf_alignment;
+  if (!mtf?.enabled) return '—';
+  const score = Math.round((mtf.alignment_score || 0) * 100);
+  const sig = mtf.consensus_signal || '—';
+  return `${score}% · ${sig}${mtf.aligned ? ' ✓' : ''}`;
+}
+
+function _overviewVisionCnnSummary(v) {
+  const cnn = v?.cnn;
+  if (!cnn?.signal) return '—';
+  const conf = cnn.confidence != null ? ` ${Math.round(cnn.confidence * 100)}%` : '';
+  return `${cnn.signal}${conf}`;
+}
+
+function _overviewVisionCrowdSummary(v) {
+  const crowd = v?.crowd_signal;
+  if (!crowd || crowd === '—') return '—';
+  const bi = SIGNAL_BILINGUAL[crowd] || { ar: crowd };
+  const strength = v.crowd_strength != null ? ` · ${Math.round(v.crowd_strength * 100)}%` : '';
+  return `${bi.ar}${strength}`;
+}
+
+function renderOverviewVisionSummary(st) {
+  const el = document.getElementById('overview-vision-summary');
+  if (!el) return;
+
+  const merged = mergeOverviewStatus(st);
+  const v = getVisionSignal(merged);
+
+  if (!v?.enabled) {
+    setInnerHTMLIfChanged(
+      el,
+      '<p class="muted xs overview-engines-empty">شغّل <strong>تحليل فوري</strong> أو <strong>تحديث من MT5</strong> في تبويب الرؤية الحاسوبية</p>',
+    );
+    return;
+  }
+
+  const sig = (v.signal || 'HOLD').toUpperCase();
+  const sigAction = sig.toLowerCase();
+  const confPct = Math.round((Number(v.confidence) || 0) * 100);
+  const trendText = v.trend_visual
+    ? `${v.trend_visual}${v.trend_strength != null ? ` · ${Math.round(v.trend_strength * 100)}%` : ''}`
+    : '—';
+  const stability = v.signal_stability != null ? `${Math.round(v.signal_stability * 100)}%` : '—';
+  const conflict = v.conflict_level != null ? `${Math.round(v.conflict_level * 100)}%` : '—';
+  const mode = VISION_MODE_LABELS[v.decision_mode] || v.decision_mode || '—';
+  const volume = v.volume_bias && v.volume_bias !== 'neutral'
+    ? `${v.volume_bias}${v.volume_reading ? ` · ${v.volume_reading}` : ''}`
+    : (v.volume_reading || '—');
+  const tfMeta = [v.symbol, v.timeframe].filter(Boolean).join(' · ') || '—';
+  const reason = truncateOverviewText(v.reason, 140);
+
+  let badges = '';
+  if (v.autonomous_override) badges += '<span class="overview-vision-badge override">تجاوز مستقل</span>';
+  if (v.contrarian) badges += '<span class="overview-vision-badge contrarian">قرار معاكس</span>';
+  if (v.anomaly_blocked) badges += '<span class="overview-vision-badge blocked">شذوذ — منع تجاوز</span>';
+  if (v.regime_label) badges += `<span class="overview-vision-badge">${escHtml(v.regime_label)}</span>`;
+
+  const visionHtml = `
+    <div class="overview-engine-card vision">
+      <div class="overview-engine-head">
+        <span class="overview-engine-title">👁️ الرؤية الحاسوبية — ${escHtml(tfMeta)}</span>
+        <span class="overview-engine-signal ${sigAction}">${SIGNAL_BILINGUAL[sig]?.ar || sig} · ${confPct}%</span>
+      </div>
+      ${badges ? `<div class="overview-vision-badges">${badges}</div>` : ''}
+      <div class="overview-engine-metrics">
+        ${overviewMetricHtml('نظام السوق', v.regime_label || v.regime)}
+        ${overviewMetricHtml('الاتجاه البصري', trendText)}
+        ${overviewMetricHtml('وضع القرار', mode)}
+        ${overviewMetricHtml('استقرار الإشارة', stability)}
+        ${overviewMetricHtml('مستوى التعارض', conflict)}
+        ${overviewMetricHtml('محاذاة MTF', _overviewVisionMtfSummary(v))}
+        ${overviewMetricHtml('الأنماط', _overviewVisionPatternsSummary(v))}
+        ${overviewMetricHtml('دعم / مقاومة', _overviewVisionSrSummary(v))}
+        ${overviewMetricHtml('انحياز الحجم', volume)}
+        ${overviewMetricHtml('إجماع الآخرين', _overviewVisionCrowdSummary(v))}
+        ${overviewMetricHtml('CNN', _overviewVisionCnnSummary(v))}
+        ${overviewMetricHtml('الاستنتاج', reason, true)}
+      </div>
+      <button type="button" class="overview-engine-link" onclick="switchToTab('chart-vision')">التفاصيل ←</button>
+    </div>`;
+  setInnerHTMLIfChanged(el, visionHtml);
+}
+
+function renderOverviewEnginesSummary(st) {
+  const el = document.getElementById('overview-engines-summary');
+  if (!el) return;
+
+  const merged = mergeOverviewStatus(st);
+  const llm = getLlmSignal(merged);
+  const atie = getAtieSignal(merged);
+  const report = merged?.atie_report || merged?.signal?._atie_report;
+  const ml = merged?.ml_signal;
+  const rl = merged?.rl_signal;
+  const ext = merged?.external_data;
+  const sig = merged?.signal;
+  const an = merged?.anomaly_report;
+
+  const hasAnalyze = !!(llm?.signal || merged?.market_condition || merged?.signal?.reason);
+  const hasAtie = !!(atie?.signal || report?.enabled);
+  const hasMl = !!(ml?.enabled || ml?.signal || rl?.enabled || ext?.dxy || an?.enabled);
+
+  if (!hasAnalyze && !hasAtie && !hasMl) {
+    setInnerHTMLIfChanged(
+      el,
+      '<p class="muted xs overview-engines-empty">شغّل <strong>تحليل فوري</strong> لعرض أهم القيم من المحاور الثلاثة</p>',
+    );
+    return;
+  }
+
+  let html = '';
+
+  if (hasAnalyze) {
+    const sigAction = (llm?.signal || 'HOLD').toLowerCase();
+    const conf10 = llm ? normalizeConfidence10(llm.confidence).toFixed(1) : '—';
+    const condition = merged.market_condition
+      ? (CONDITION_AR[merged.market_condition] || merged.market_condition)
+      : '—';
+    const regime = merged.market_regime?.ar || '—';
+    const mqs = merged.market_quality?.enabled
+      ? `${merged.market_quality.score} (${merged.market_quality.grade || '—'})`
+      : '—';
+    const levels = getLlmTradeLevels(merged);
+    const reason = truncateOverviewText(
+      merged.signal_explanation || sig?.reason || merged.signal_display?.summary
+    );
+    html += `
+      <div class="overview-engine-card analyze">
+        <div class="overview-engine-head">
+          <span class="overview-engine-title">تحليل السوق — Analyze</span>
+          <span class="overview-engine-signal ${sigAction}">${SIGNAL_BILINGUAL[llm?.signal]?.ar || llm?.signal || '—'} · ${conf10}/10</span>
+        </div>
+        <div class="overview-engine-metrics">
+          ${overviewMetricHtml('حالة السوق', condition)}
+          ${overviewMetricHtml('نظام السوق', regime)}
+          ${overviewMetricHtml('جودة السوق MQS', mqs)}
+          ${overviewMetricHtml('وقف الخسارة', levels.sl)}
+          ${overviewMetricHtml('جني الأرباح', levels.tp)}
+          ${overviewMetricHtml('الاستنتاج', reason, true)}
+        </div>
+        <button type="button" class="overview-engine-link" onclick="switchToTab('analysis')">التفاصيل ←</button>
+      </div>`;
+  } else {
+    html += `
+      <div class="overview-engine-card analyze">
+        <div class="overview-engine-head"><span class="overview-engine-title">تحليل السوق — Analyze</span></div>
+        <p class="muted xs">لا بيانات — شغّل التحليل</p>
+      </div>`;
+  }
+
+  if (hasAtie) {
+    const exec = report?.['1_executive_summary'] || {};
+    const concluded = report?.['8_ai_discoveries']?.what_concluded || {};
+    const risk = report?.['11_risk_assessment'] || {};
+    const stat = report?.['4_statistical_analysis'] || {};
+    const mgmt = report?.['14_trade_management_plan'] || {};
+    const conf = report?.['10_confidence_score'] || {};
+    const sigAction = (atie?.signal || 'HOLD').toLowerCase();
+    const atieConf = atie
+      ? `${(Number(atie.confidence) * 100).toFixed(0)}%`
+      : conf.overall != null ? `${(conf.overall * 100).toFixed(0)}%` : '—';
+    const headline = truncateOverviewText(exec.headline || concluded.most_likely_scenario);
+    const keyPoint = truncateOverviewText((exec.key_points || [])[0], 90);
+    html += `
+      <div class="overview-engine-card atie">
+        <div class="overview-engine-head">
+          <span class="overview-engine-title">محرك الذكاء التداولي — ATIE</span>
+          <span class="overview-engine-signal ${sigAction}">${SIGNAL_BILINGUAL[atie?.signal]?.ar || atie?.signal || '—'} · ${atieConf}</span>
+        </div>
+        <div class="overview-engine-metrics">
+          ${overviewMetricHtml('الاتجاه المتوقع', concluded.expected_direction || stat.trend_direction)}
+          ${overviewMetricHtml('مستوى المخاطر', risk.risk_level)}
+          ${overviewMetricHtml('نسبة RR', risk.risk_reward_ratio || stat.risk_reward_ratio)}
+          ${overviewMetricHtml('استمرار الاتجاه', stat.trend_continuation_probability != null ? `${(stat.trend_continuation_probability * 100).toFixed(0)}%` : '—')}
+          ${overviewMetricHtml('وقف الخسارة', fmtLevelPrice(mgmt.stop_loss))}
+          ${overviewMetricHtml('جني الأرباح', fmtLevelPrice(mgmt.take_profit_1))}
+          ${overviewMetricHtml('الملخص', headline || keyPoint, true)}
+        </div>
+        <button type="button" class="overview-engine-link" onclick="switchToTab('intelligence')">التفاصيل ←</button>
+      </div>`;
+  } else {
+    html += `
+      <div class="overview-engine-card atie">
+        <div class="overview-engine-head"><span class="overview-engine-title">محرك الذكاء التداولي — ATIE</span></div>
+        <p class="muted xs">لا بيانات — شغّل التحليل</p>
+      </div>`;
+  }
+
+  if (hasMl) {
+    const mlSig = (ml?.signal || 'HOLD').toLowerCase();
+    const mlConf = ml?.confidence != null ? `${Math.round(ml.confidence * 100)}%` : '—';
+    const mlFusion = sig?.ml_confirms === true
+      ? 'متوافق مع القرار'
+      : sig?.ml_confirms === false
+        ? 'متعارض مع القرار'
+        : sig?.ml_decision || '—';
+    const anLabels = { none: 'طبيعي', info: 'ملاحظة', warning: 'تحذير', critical: 'حرج' };
+    const anLabel = an?.enabled ? (anLabels[an.severity] || an.severity) : '—';
+    const votesSummary = Array.isArray(ml?.votes) && ml.votes.length
+      ? ml.votes.slice(0, 3).map(v => `${v.model || '?'}:${v.signal}`).join(' · ')
+      : '—';
+    const rlText = rl?.enabled ? `${rl.signal} ${Math.round((rl.confidence || 0) * 100)}%` : '—';
+    html += `
+      <div class="overview-engine-card ml">
+        <div class="overview-engine-head">
+          <span class="overview-engine-title">محرك التعلم الآلي — ML</span>
+          <span class="overview-engine-signal ${mlSig}">${SIGNAL_BILINGUAL[ml?.signal]?.ar || ml?.signal || '—'} · ${mlConf}</span>
+        </div>
+        <div class="overview-engine-metrics">
+          ${overviewMetricHtml('نماذج مشاركة', ml?.models_count ?? '—')}
+          ${overviewMetricHtml('طريقة الدمج', ml?.method)}
+          ${overviewMetricHtml('إشارة RL', rlText)}
+          ${overviewMetricHtml('DXY', ext?.dxy ? `${ext.dxy} (${ext.dxy_bias || ''})` : '—')}
+          ${overviewMetricHtml('دمج في القرار', mlFusion)}
+          ${overviewMetricHtml('كشف الشذوذ', anLabel)}
+          ${overviewMetricHtml('أصوات النماذج', votesSummary, true)}
+        </div>
+        <button type="button" class="overview-engine-link" onclick="switchToTab('ml-engine')">التفاصيل ←</button>
+      </div>`;
+  } else {
+    html += `
+      <div class="overview-engine-card ml">
+        <div class="overview-engine-head"><span class="overview-engine-title">محرك التعلم الآلي — ML</span></div>
+        <p class="muted xs">لا بيانات — شغّل التحليل أو «تنبؤ فوري»</p>
+      </div>`;
+  }
+
+  setInnerHTMLIfChanged(el, html);
+  renderZcteDecisionPanel(merged, '-overview');
+}
+
 function renderOverviewAnomalySummary(report) {
   const sevEl = document.getElementById('overview-anomaly-severity');
   const listEl = document.getElementById('overview-anomaly-list');
   if (!listEl) return false;
   if (report?.error && !report?.enabled) {
-    if (sevEl) { sevEl.textContent = '—'; sevEl.className = 'anomaly-badge none'; }
-    listEl.innerHTML = `<p class="muted xs negative">${report.error}</p>`;
+    if (sevEl) { setTextIfChanged(sevEl, '—'); sevEl.className = 'anomaly-badge none'; }
+    setInnerHTMLIfChanged(listEl, `<p class="muted xs negative">${report.error}</p>`);
     return false;
   }
   if (!report?.enabled) {
-    if (sevEl) { sevEl.textContent = '—'; sevEl.className = 'anomaly-badge none'; }
-    listEl.innerHTML = '<p class="muted xs">لا بيانات بعد — شغّل التحليل</p>';
+    if (sevEl) { setTextIfChanged(sevEl, '—'); sevEl.className = 'anomaly-badge none'; }
+    setInnerHTMLIfChanged(listEl, '<p class="muted xs">لا بيانات بعد — شغّل التحليل</p>');
     return false;
   }
   const sev = report.severity || 'none';
   const labels = { none: 'طبيعي', info: 'ملاحظة', warning: 'تحذير', critical: 'حرج' };
   if (sevEl) {
-    sevEl.textContent = labels[sev] || sev;
+    setTextIfChanged(sevEl, labels[sev] || sev);
     sevEl.className = 'anomaly-badge ' + sev;
   }
   const items = report.anomalies || [];
   if (!items.length) {
-    listEl.innerHTML = '<p class="muted xs positive">لا شذوذ مكتشف — السوق ضمن النطاق الطبيعي</p>';
+    setInnerHTMLIfChanged(listEl, '<p class="muted xs positive">لا شذوذ مكتشف — السوق ضمن النطاق الطبيعي</p>');
     return true;
   }
-  listEl.innerHTML = items.map(a => `
+  const listHtml = items.map(a => `
     <div class="anomaly-item ${a.severity || 'info'}">
       <strong>${a.type || 'anomaly'}</strong>
       <div>${a.message || ''}</div>
-    </div>`).join('');
-  if (report.should_pause) {
-    listEl.innerHTML += '<p class="negative xs" style="margin-top:.5rem">إيقاف التداول — شذوذ حرج</p>';
-  }
+    </div>`).join('') + (report.should_pause
+    ? '<p class="negative xs" style="margin-top:.5rem">إيقاف التداول — شذوذ حرج</p>'
+    : '');
+  setInnerHTMLIfChanged(listEl, listHtml);
   return true;
 }
 
 function renderOverviewFutureInsights(st, proj, { refreshing = false } = {}) {
-  st = withCachedOverviewInsights(st);
+  st = mergeOverviewStatus(st);
   const emptyEl = document.getElementById('overview-future-empty');
   const mlEl = document.getElementById('overview-ml-summary');
   const detailsEl = document.getElementById('overview-projection-details');
@@ -2203,11 +3062,11 @@ function renderOverviewFutureInsights(st, proj, { refreshing = false } = {}) {
       html += `<div class="ml-overview-chip"><div class="val xs">${sig.ml_confirms === true ? 'متوافق' : sig.ml_confirms === false ? 'متعارض' : sig.ml_decision}</div><div class="lbl">دمج ML في القرار</div></div>`;
     }
     if (html) {
-      mlEl.innerHTML = html;
+      setInnerHTMLIfChanged(mlEl, html);
     } else if (refreshing && mlEl.childElementCount) {
       /* إبقاء العرض الحالي أثناء التحديث */
     } else {
-      mlEl.innerHTML = '<p class="muted xs">جاري تحميل توقعات ML...</p>';
+      setInnerHTMLIfChanged(mlEl, '<p class="muted xs">جاري تحميل توقعات ML...</p>');
     }
   }
 
@@ -2224,6 +3083,9 @@ function renderOverviewFutureInsights(st, proj, { refreshing = false } = {}) {
     if (hasContent) emptyEl.setAttribute('hidden', '');
     else emptyEl.removeAttribute('hidden');
   }
+
+  renderOverviewEnginesSummary(st);
+  renderOverviewVisionSummary(st);
 }
 
 function renderDecisionBox(decision, elementId, { scale = 10 } = {}) {
@@ -2335,6 +3197,9 @@ function renderAnalyzeSummary(st) {
   if (ovCond && condition !== '—') {
     ovCond.textContent = CONDITION_AR[condition] || condition;
   }
+
+  renderOverviewEnginesSummary(st);
+  renderOverviewVisionSummary(st);
 }
 
 function renderPriceProjection(st, { skipAutoRefresh = false } = {}) {
@@ -2506,13 +3371,14 @@ async function renderProjectionChart(proj) {
       font: { color: '#d4af37', size: 11 },
       xanchor: 'center',
     });
-    pred.forEach((c, i) => {
+    pred.forEach((c) => {
+      const isBull = +c.close >= +c.open;
       annotations.push({
         x: String(c.datetime),
         y: +c.high + yPad * 0.15,
-        text: (c.confidence ?? proj.candles?.[i]?.confidence ?? '') + '%',
+        text: isBull ? 'صاعدة' : 'هابطة',
         showarrow: false,
-        font: { color: '#d4af37', size: 10 },
+        font: { color: isBull ? '#4ade80' : '#f87171', size: 11 },
         yanchor: 'bottom',
       });
     });
@@ -2712,6 +3578,157 @@ function renderAnalysisResult(st) {
   renderAnalyzeSummary(st);
   renderLiveDecisionsBar(st);
   renderAnalysisMLInline(st);
+  renderZcteDecisionPanel(st);
+  renderZcteDecisionPanel(st, '-overview');
+}
+
+function isZctePanelVisible(st) {
+  const zcteOn = configRaw?.zcte?.enabled || st?.signal?.zcte_enabled;
+  if (!zcteOn) return false;
+  return !!(
+    configRaw?.zcte?.show_decision_panel
+    || configRaw?.intelligence_engine?.auto_trade
+    || st?.zcte_decision_brief
+    || st?.signal?.zcte_decision_brief
+  );
+}
+
+function isAutoTradeEnabled() {
+  return !!(configRaw?.intelligence_engine?.auto_trade || configRaw?.zcte?.show_decision_panel);
+}
+
+function renderZcteDecisionPanel(st, suffix = '') {
+  const panel = document.getElementById('zcte-decision-panel' + suffix);
+  const summaryEl = document.getElementById('zcte-decision-summary' + suffix);
+  const axesEl = document.getElementById('zcte-decision-axes' + suffix);
+  const enginesEl = document.getElementById('zcte-decision-engines' + suffix);
+  const rationaleEl = document.getElementById('zcte-decision-rationale' + suffix);
+  if (!panel) return;
+
+  const brief = st?.zcte_decision_brief || st?.signal?.zcte_decision_brief || st?.decision_meta?.zcte_decision_brief;
+  const show = isZctePanelVisible(st) && brief && Object.keys(brief).length > 0;
+
+  panel.hidden = !show;
+  if (!show) return;
+
+  const score = brief.decision_score ?? 0;
+  const scoreCls = score >= 80 ? 'score-high' : score >= 60 ? 'score-mid' : 'score-low';
+  const action = brief.display_action || brief.action || 'HOLD';
+
+  if (summaryEl) {
+    summaryEl.innerHTML = `
+      <div class="zcte-metric"><div class="zcte-metric-label">القرار</div><div class="zcte-metric-value">${action}</div></div>
+      <div class="zcte-metric"><div class="zcte-metric-label">Decision Score</div><div class="zcte-metric-value ${scoreCls}">${score}/100</div></div>
+      <div class="zcte-metric"><div class="zcte-metric-label">وضع التنفيذ</div><div class="zcte-metric-value">${brief.execution_mode || '—'}</div></div>
+      <div class="zcte-metric"><div class="zcte-metric-label">حجم اللوت</div><div class="zcte-metric-value">${Math.round((brief.position_size_multiplier || 0) * 100)}%</div></div>
+      <div class="zcte-metric"><div class="zcte-metric-label">التعارض</div><div class="zcte-metric-value">${Math.round((brief.conflict_index || 0) * 100)}%</div></div>
+    `;
+  }
+
+  if (axesEl && brief.axes?.length) {
+    axesEl.innerHTML = brief.axes.map(a =>
+      `<span class="zcte-axis-chip" title="${escHtml(a.detail || '')}">${escHtml(a.axis)}: ${a.score}</span>`
+    ).join('');
+  }
+
+  if (enginesEl && brief.engines?.length) {
+    const rows = brief.engines.map(e => {
+      const cls = e.action === 'BUY' ? 'buy' : e.action === 'SELL' ? 'sell' : '';
+      return `<div class="zcte-engine-row ${cls}">
+        <span>${escHtml(e.engine_label)}</span>
+        <span class="engine-action">${e.action}</span>
+        <span>${e.confidence}%</span>
+        <span>وزن ${e.weight_pct}%</span>
+        <span>موثوقية ${e.reliability_pct}%</span>
+      </div>`;
+    }).join('');
+    enginesEl.innerHTML = `
+      <div class="zcte-engine-row header"><span>المحرك</span><span>إشارة</span><span>ثقة</span><span>الوزن</span><span>الموثوقية</span></div>
+      ${rows}`;
+  }
+
+  if (rationaleEl) {
+    const items = [];
+    if (brief.meta_narrative) items.push(`<li class="zcte-meta-narrative">${escHtml(brief.meta_narrative)}</li>`);
+    if (brief.meta_recommendation) items.push(`<li><strong>توصية:</strong> ${escHtml(brief.meta_recommendation)}</li>`);
+    if (brief.monte_carlo?.interpretation) items.push(`<li class="muted">${escHtml(brief.monte_carlo.interpretation)}</li>`);
+    (brief.rationale || []).forEach(r => items.push(`<li>${escHtml(r)}</li>`));
+    rationaleEl.innerHTML = items.length ? `<ul class="zcte-rationale">${items.join('')}</ul>` : '';
+  }
+}
+
+async function pollZcteStatus() {
+  if (!configRaw?.zcte?.enabled) {
+    const panel = document.getElementById('zcte-reliability-panel');
+    if (panel) panel.hidden = true;
+    return;
+  }
+  try {
+    const [data, experts] = await Promise.all([
+      api('/api/zcte/status'),
+      api('/api/zcte/experts').catch(() => ({ experts: [] })),
+    ]);
+    data.experts = experts.experts || [];
+    renderZcteReliabilityPanel(data);
+  } catch (_) {}
+}
+
+function renderZcteReliabilityPanel(data) {
+  const panel = document.getElementById('zcte-reliability-panel');
+  if (!panel) return;
+  panel.hidden = !data?.enabled;
+  if (!data?.enabled) return;
+
+  const waitEl = document.getElementById('zcte-wait-banner');
+  if (waitEl) {
+    const ws = data.wait_state;
+    if (ws?.pending_direction) {
+      waitEl.hidden = false;
+      waitEl.textContent = `ZCTE WAIT: انتظار تأكيد ${ws.pending_direction} — Score ${ws.decision_score ?? '—'}`;
+    } else {
+      waitEl.hidden = true;
+    }
+  }
+
+  const shadowEl = document.getElementById('zcte-shadow-stats');
+  if (shadowEl && data.shadow) {
+    const s = data.shadow;
+    const agreePct = s.agreement_rate > 1 ? s.agreement_rate : Math.round((s.agreement_rate ?? 0) * 100);
+    shadowEl.innerHTML = `
+      <div class="zcte-metric"><div class="zcte-metric-label">Shadow مقارنات</div><div class="zcte-metric-value">${s.total_comparisons ?? s.total ?? 0}</div></div>
+      <div class="zcte-metric"><div class="zcte-metric-label">اتفاق ZCTE/Legacy</div><div class="zcte-metric-value">${agreePct}%</div></div>
+      <div class="zcte-metric"><div class="zcte-metric-label">اختلافات</div><div class="zcte-metric-value">${s.disagreements ?? 0}</div></div>
+    `;
+  }
+
+  const relEl = document.getElementById('zcte-reliability-table');
+  const engines = data.reliability?.engines || {};
+  if (relEl && Object.keys(engines).length) {
+    const rows = Object.entries(engines).map(([id, e]) => `
+      <div class="zcte-engine-row">
+        <span>${escHtml(id)}</span>
+        <span>${e.reliability ?? '—'}</span>
+        <span>WR ${e.win_rate ?? 0}%</span>
+        <span>PF ${e.profit_factor ?? '—'}</span>
+        <span>n=${e.total ?? 0}</span>
+      </div>`).join('');
+    relEl.innerHTML = `
+      <div class="zcte-engine-row header"><span>محرك</span><span>موثوقية</span><span>فوز</span><span>PF</span><span>عيّنة</span></div>
+      ${rows}`;
+  }
+
+  const expertsEl = document.getElementById('zcte-experts-list');
+  if (expertsEl && data.experts?.length) {
+    expertsEl.innerHTML = data.experts.map(e =>
+      `<span class="zcte-axis-chip">${escHtml(e.label || e.id)} <span class="muted">v${e.version || '1'}</span></span>`
+    ).join('');
+  }
+
+  const wfEl = document.getElementById('zcte-walk-forward');
+  if (wfEl && data.walk_forward?.enabled) {
+    const wf = data.walk_forward;
+    wfEl.textContent = `Walk-Forward: ${wf.windows} نافذة · متوسط WR ${wf.avg_win_rate}% · ${wf.stable ? 'مستقر' : 'متذبذب'}`;
+  }
 }
 
 function initAtieTabs() {
@@ -4092,6 +5109,85 @@ function renderQuant(el, q) {
 }
 
 // ─── Backtests ──────────────────────────────────────────
+function backtestDisplayMetrics(r) {
+  const am = r.advanced_metrics || {};
+  const rm = r.run_meta || {};
+  const parsePct = (v) => {
+    if (v == null || v === '—') return null;
+    if (typeof v === 'number') return v > 1 ? v / 100 : v;
+    const n = parseFloat(String(v).replace('%', '').trim());
+    return Number.isFinite(n) ? n / 100 : null;
+  };
+  const htmlName = r.html_report ? String(r.html_report).split(/[/\\]/).pop() : null;
+  const fmtPeriod = (a, b) => {
+    if (a && b) return `${a} → ${b}`;
+    if (a) return String(a);
+    return '—';
+  };
+  const started = r.run_started_display || rm.run_started_display || r.run_started_at || '';
+  const finished = r.run_finished_display || rm.run_finished_full || r.run_finished_at || '';
+  return {
+    type: r.backtest_type || 'llm',
+    runMode: r.run_mode || (r.diagnostics?.fast_mode ? 'fast' : 'full'),
+    winRate: r.win_rate ?? parsePct(r['نسبة الربح %']) ?? (am.win_rate != null ? (am.win_rate > 1 ? am.win_rate / 100 : am.win_rate) : null),
+    returnPct: r['العائد الكلي %'] || (am.total_return != null ? am.total_return.toFixed(1) + '%' : '—'),
+    sharpe: r['Sharpe Ratio'] ?? (am.sharpe_ratio != null ? am.sharpe_ratio.toFixed(2) : '—'),
+    pf: r.profit_factor ?? parseFloat(r['Profit Factor']) ?? am.profit_factor,
+    trades: r.total_trades ?? r.trade_count ?? r['إجمالي الصفقات'] ?? am.total_trades ?? r.segment_count ?? '—',
+    capital: r['رأس المال النهائي'] || '—',
+    htmlReport: htmlName,
+    timestamp: r.timestamp || r.filename || '—',
+    period: fmtPeriod(r.period_start || rm.period_start, r.period_end || rm.period_end),
+    started: started ? String(started).replace('T', ' ').slice(0, 16) : '—',
+    finished: finished ? String(finished).replace('T', ' ').slice(0, 16) : '—',
+    sampleSize: r.sample_size ?? rm.sample_size ?? r.diagnostics?.sample_points ?? r.diagnostics?.bars_analyzed ?? '—',
+    duration: r.duration_display || rm.duration_display || '—',
+  };
+}
+
+function backtestTypeLabel(r) {
+  const t = r.backtest_type || 'llm';
+  const map = {
+    llm: 'LLM', ml: 'ML', ml_walk_forward: 'ML-WF', llm_walk_forward: 'LLM-WF',
+    atie: 'ATIE', atie_walk_forward: 'ATIE-WF',
+  };
+  return map[t] || String(t).toUpperCase();
+}
+
+function backtestZeroTradesHint(r) {
+  const trades = r.total_trades ?? r.trade_count ?? r['إجمالي الصفقات'] ?? 0;
+  if (Number(trades) > 0) return '';
+  const d = r.diagnostics || {};
+  if (d.warning) return d.warning;
+  if (d.zero_trades_reason) return `لا صفقات: ${d.zero_trades_reason}`;
+  if (d.bars_analyzed === 0) return 'لم يُحلَّل أي شمعة — تحقق من MT5 وbars_history';
+  if (d.bars_analyzed) {
+    return `حُلّل ${d.bars_analyzed} شمعة — ${d.trades_taken ?? 0} صفقة (معظمها HOLD أو ثقة منخفضة)`;
+  }
+  return 'لا صفقات — شغّل الاختبار مجدداً أو افتح تقرير HTML';
+}
+
+async function deleteBacktestResult(filename, ev) {
+  if (ev) ev.stopPropagation();
+  if (!filename || !confirm('حذف هذه النتيجة وجميع ملفاتها (JSON/HTML/trades)؟')) return;
+  try {
+    const r = await apiRaw('/api/backtests/' + encodeURIComponent(filename), { method: 'DELETE' });
+    if (!r.ok) throw new Error(r.data.message || r.data.error);
+    toast(r.data.message || 'تم الحذف', 'ok');
+    loadBacktests();
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+async function deleteAllBacktestResults() {
+  if (!confirm('حذف جميع نتائج Backtest (LLM + ML + ATIE)؟ لا يمكن التراجع.')) return;
+  try {
+    const r = await apiRaw('/api/backtests/delete-all', { method: 'POST' });
+    if (!r.ok) throw new Error(r.data.message || r.data.error);
+    toast(r.data.message || 'تم الحذف', 'ok');
+    loadBacktests();
+  } catch (e) { toast(e.message, 'err'); }
+}
+
 async function loadBacktests() {
   const el = document.getElementById('backtests-list');
   el.innerHTML = '<div class="loading"><div class="spinner"></div></div>';
@@ -4101,30 +5197,38 @@ async function loadBacktests() {
       el.innerHTML = '<div class="glass-panel"><p class="muted">لا توجد نتائج — شغّل Backtest من الأزرار أعلاه</p></div>';
       return;
     }
-    const typeLabel = (r) => {
-      const t = r.backtest_type || (r.filename?.startsWith('ml_') ? 'ml' : 'llm');
-      const map = {
-        llm: 'LLM', ml: 'ML', ml_walk_forward: 'ML-WF', llm_walk_forward: 'LLM-WF',
-        atie: 'ATIE', atie_walk_forward: 'ATIE-WF',
-      };
-      return map[t] || t.toUpperCase();
-    };
+    const typeLabel = backtestTypeLabel;
     el.innerHTML = data.results.map(r => {
+      const m = backtestDisplayMetrics(r);
       window._backtestResultsCache = window._backtestResultsCache || {};
       window._backtestResultsCache[r.filename] = r;
+      const htmlBtn = m.htmlReport
+        ? `<a class="btn btn-xs btn-secondary" href="/api/backtests/reports/${encodeURIComponent(m.htmlReport)}" target="_blank" rel="noopener" style="margin-right:.35rem" onclick="event.stopPropagation()">HTML</a>`
+        : '';
+      const delBtn = `<button type="button" class="btn btn-xs btn-secondary" style="color:#f87171" onclick="deleteBacktestResult('${r.filename}', event)">حذف</button>`;
+      const wr = m.winRate != null ? (m.winRate * 100).toFixed(1) + '%' : (r['نسبة الربح %'] || '—');
+      const pf = m.pf != null && Number.isFinite(Number(m.pf)) ? Number(m.pf).toFixed(2) : (r['Profit Factor'] || '—');
+      const zeroHint = backtestZeroTradesHint(r);
+      const zeroCls = Number(m.trades) === 0 ? ' negative' : '';
       return `
       <div class="glass-panel backtest-card">
-        <div class="panel-title">
+        <div class="panel-title" style="display:flex;flex-wrap:wrap;align-items:center;gap:.5rem">
           <span class="backtest-type-badge ${r.backtest_type || 'llm'}">${typeLabel(r)}</span>
-          ${r.filename}
-          ${r.html_report ? `<a class="btn btn-xs btn-secondary" href="/api/backtests/reports/${r.html_report}" target="_blank" style="margin-right:.5rem" onclick="event.stopPropagation()">HTML</a>` : ''}
+          ${backtestModeBadge(r)}
+          <span class="muted xs">${m.started !== '—' ? 'بدء ' + m.started : r.filename}</span>
+          ${m.finished !== '—' ? `<span class="muted xs">→ انتهى ${m.finished}</span>` : ''}
+          <span style="margin-right:auto;display:flex;gap:.25rem">${delBtn}${htmlBtn}</span>
         </div>
-        <div class="grid grid-4" onclick="loadBacktestDetail('${r.filename}')">
-          <div><span class="muted xs">نسبة الربح</span><br><strong class="positive">${r['نسبة الربح %']||'—'}</strong></div>
-          <div><span class="muted xs">العائد</span><br><strong>${r['العائد الكلي %']||'—'}</strong></div>
-          <div><span class="muted xs">Sharpe</span><br><strong>${r['Sharpe Ratio']||'—'}</strong></div>
-          <div><span class="muted xs">الصفقات</span><br><strong>${r['إجمالي الصفقات']||r.trade_count||r.segment_count||'—'}</strong></div>
+        <p class="muted xs" style="margin:.25rem 0 .5rem">الفترة: ${m.period} · عيّنة: ${m.sampleSize}${m.duration !== '—' ? ' · مدة ' + m.duration : ''}</p>
+        <div class="grid grid-4" onclick="loadBacktestDetail('${r.filename}')" style="cursor:pointer">
+          <div><span class="muted xs">نسبة الربح</span><br><strong class="positive">${wr}</strong></div>
+          <div><span class="muted xs">العائد</span><br><strong>${m.returnPct}</strong></div>
+          <div><span class="muted xs">Sharpe</span><br><strong>${m.sharpe}</strong></div>
+          <div><span class="muted xs">PF / صفقات</span><br><strong>${pf} · ${m.trades}</strong></div>
         </div>
+        ${r['رأس المال النهائي'] ? `<p class="muted xs" style="margin-top:.5rem">رأس المال: ${r['رأس المال الابتدائي'] || '—'} → ${r['رأس المال النهائي']}</p>` : ''}
+        ${zeroHint ? `<p class="muted xs${zeroCls}" style="margin-top:.5rem">${zeroHint}</p>` : ''}
+        ${(r.segments || []).length ? `<p class="muted xs">Walk-Forward: ${r.segment_count || r.segments.length} قطعة — انقر للتفاصيل</p>` : ''}
       </div>`;
     }).join('');
   } catch (e) { el.innerHTML = '<p class="negative">' + e.message + '</p>'; }
@@ -4133,6 +5237,20 @@ async function loadBacktests() {
 async function loadBacktestDetail(filename) {
   const r = (window._backtestResultsCache || {})[filename] || {};
   await loadBacktestTrades(filename);
+  const diag = r.diagnostics || {};
+  const tradesCard = document.getElementById('backtest-trades-card');
+  if (tradesCard && Object.keys(diag).length) {
+    const hint = document.getElementById('backtest-diag-hint');
+    const diagHtml = `<p class="muted xs" id="backtest-diag-hint" style="margin-bottom:.5rem">
+      ${r.run_mode === 'fast' ? '⚡ وضع سريع · ' : ''}
+      ${diag.sample_points != null ? `عيّنة ${diag.sample_points}` : ''}
+      ${diag.llm_calls != null ? ` · LLM ${diag.llm_calls}` : ''}
+      ${diag.trades_taken != null ? ` · ${diag.trades_taken} trade(s)` : ''}
+      ${diag.batch_ml ? ' · batch ML' : ''}
+    </p>`;
+    if (hint) hint.outerHTML = diagHtml;
+    else tradesCard.insertAdjacentHTML('afterbegin', diagHtml);
+  }
   const segments = r.segments || [];
   const wfCard = document.getElementById('backtest-wf-card');
   const wfTable = document.getElementById('backtest-wf-table');
@@ -4176,51 +5294,147 @@ async function loadBacktestTrades(filename) {
   } catch (e) { el.innerHTML = '<p class="negative">' + e.message + '</p>'; }
 }
 
-async function runBacktest(walkForward = false) {
-  const btn = walkForward ? document.getElementById('btn-run-walkforward') : document.getElementById('btn-run-backtest');
-  btn.disabled = true;
+let _awaitingBacktestRefresh = false;
+const _backtestCompletedSeen = {};
+
+function markBacktestPending() {
+  _awaitingBacktestRefresh = true;
+  _backtestCompletedSeen.llm = null;
+  _backtestCompletedSeen.ml = null;
+  _backtestCompletedSeen.atie = null;
+}
+
+function isBacktestJobActive(job) {
+  if (!job) return false;
+  if (job.running) return true;
+  if (!job.running && (job.finished_at || job.result || job.progress >= 100)) return false;
+  if (job.error && job.progress > 0 && job.progress < 100) return true;
+  return !!(job.progress > 0 && job.progress < 100);
+}
+
+function isBacktestJobComplete(job) {
+  if (!job || job.running) return false;
+  return !!(job.finished_at || job.result || job.progress >= 100);
+}
+
+function onBacktestEngineComplete(engine, job) {
+  const key = job.finished_at || job.started_at || String(Date.now());
+  if (_backtestCompletedSeen[engine] === key) return;
+  _backtestCompletedSeen[engine] = key;
+  const labels = { llm: 'LLM', ml: 'ML', atie: 'ATIE' };
+  const html = job.result?.html_report;
+  if (job.error && !job.result) {
+    toast(`Backtest ${labels[engine] || engine}: ${job.error}`, 'err');
+    return;
+  }
+  toast(`اكتمل Backtest ${labels[engine] || engine}${html ? ' — راجع قائمة النتائج لتقرير HTML' : ''}`, 'ok');
+  loadBacktests();
+}
+
+function backtestModeBadge(r) {
+  const mode = r.run_mode || (r.diagnostics?.fast_mode ? 'fast' : null);
+  if (mode === 'fast') return '<span class="backtest-mode-fast">⚡ سريع</span>';
+  return '';
+}
+
+function renderBacktestLivePreview(preview, engine) {
+  const el = document.getElementById('backtest-live-preview');
+  if (!el || !preview) return;
+  el.style.display = 'grid';
+  const wrCls = preview.win_rate >= 50 ? 'positive' : preview.win_rate > 0 ? '' : 'muted';
+  el.innerHTML = `
+    <div class="lp-stat"><div class="lp-lbl">${(engine || 'BT').toUpperCase()} · ${preview.points_done}/${preview.points_total}</div>
+      <div class="lp-val">${preview.progress_pct || 0}%</div></div>
+    <div class="lp-stat"><div class="lp-lbl">صفقات</div><div class="lp-val">${preview.trades || 0}</div></div>
+    <div class="lp-stat"><div class="lp-lbl">Win Rate</div><div class="lp-val ${wrCls}">${preview.win_rate ?? 0}%</div></div>
+    <div class="lp-stat"><div class="lp-lbl">Equity</div><div class="lp-val">$${Number(preview.capital || 0).toFixed(0)}</div></div>
+    ${preview.fast_mode ? '<div class="lp-stat"><div class="lp-lbl">الوضع</div><div class="lp-val" style="color:#38bdf8">⚡ سريع</div></div>' : ''}`;
+}
+
+async function runBacktest(walkForward = false, fast = false) {
+  const btn = walkForward
+    ? document.getElementById('btn-run-walkforward')
+    : (fast ? document.getElementById('btn-run-backtest-fast') : document.getElementById('btn-run-backtest'));
+  if (btn) btn.disabled = true;
   try {
     const r = await apiRaw('/api/backtests/run', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ walk_forward: !!walkForward }),
+      body: JSON.stringify({ walk_forward: !!walkForward, fast: !!fast }),
     });
     if (!r.ok) throw new Error(r.data.message);
     toast(r.data.message, 'ok');
     document.getElementById('backtest-progress-panel').style.display = 'block';
-    pollBacktest('llm');
+    markBacktestPending();
+    pollAllBacktests();
   } catch (e) { toast(e.message, 'err'); }
-  finally { btn.disabled = false; }
+  finally { if (btn) btn.disabled = false; }
 }
 
-async function runMLBacktest(walkForward = false) {
-  const btn = walkForward ? document.getElementById('btn-run-ml-walkforward') : document.getElementById('btn-run-ml-backtest');
-  btn.disabled = true;
+async function runMLBacktest(walkForward = false, fast = false) {
+  const btn = walkForward
+    ? document.getElementById('btn-run-ml-walkforward')
+    : (fast ? document.getElementById('btn-run-ml-backtest-fast') : document.getElementById('btn-run-ml-backtest'));
+  if (btn) btn.disabled = true;
   try {
     const r = await apiRaw('/api/ml/backtest/run', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ walk_forward: !!walkForward }),
+      body: JSON.stringify({ walk_forward: !!walkForward, fast: !!fast }),
     });
     if (!r.ok) throw new Error(r.data.message || r.data.error);
     toast(r.data.message, 'ok');
     document.getElementById('backtest-progress-panel').style.display = 'block';
-    pollBacktest('ml');
+    markBacktestPending();
+    pollAllBacktests();
   } catch (e) { toast(e.message, 'err'); }
-  finally { btn.disabled = false; }
+  finally { if (btn) btn.disabled = false; }
+}
+
+function updateEngineBacktestProgress(engine, job) {
+  if (!job) return;
+  const eng = engine || job.engine || (job.job_type === 'ml_backtest' ? 'ml' : job.job_type === 'atie_backtest' ? 'atie' : 'llm');
+  const row = document.getElementById('backtest-progress-' + eng);
+  const fill = document.getElementById('backtest-progress-fill-' + eng);
+  const msg = document.getElementById('backtest-progress-msg-' + eng);
+  const panel = document.getElementById('backtest-progress-panel');
+  const active = isBacktestJobActive(job);
+  if (row) row.style.display = active ? 'block' : 'none';
+  if (fill) fill.style.width = Math.min(100, job.progress || 0) + '%';
+  if (msg) {
+    if (job.error && !job.result) msg.textContent = 'خطأ: ' + job.error;
+    else if (isBacktestJobComplete(job)) msg.textContent = job.message || 'اكتمل';
+    else msg.textContent = job.message || '—';
+  }
+  if (panel) {
+    const anyVisible = ['llm', 'ml', 'atie'].some(e => {
+      const r = document.getElementById('backtest-progress-' + e);
+      return r && r.style.display !== 'none';
+    });
+    panel.style.display = anyVisible ? 'block' : 'none';
+  }
+  if (job.live_preview && job.running) renderBacktestLivePreview(job.live_preview, eng);
+  else if (!active) {
+    const lp = document.getElementById('backtest-live-preview');
+    if (lp && eng === 'llm') lp.style.display = 'none';
+  }
+  if (eng === 'atie') updateAtieBacktestProgress(job);
+  if (eng === 'llm') updateModeBacktestProgress(job);
+  if (isBacktestJobComplete(job)) onBacktestEngineComplete(eng, job);
 }
 
 function updateBacktestProgress(job) {
   if (!job) return;
-  const panel = document.getElementById('backtest-progress-panel');
-  if (job.running || job.progress > 0) panel.style.display = 'block';
-  document.getElementById('backtest-progress-fill').style.width = (job.progress || 0) + '%';
-  const eng = job.engine || job.job_type || '';
-  const prefix = String(eng).includes('ml') ? '[ML] ' : eng === 'atie' || String(eng).includes('atie') ? '[ATIE] ' : eng === 'llm' ? '[LLM] ' : '';
-  document.getElementById('backtest-progress-msg').textContent = prefix + (job.message || '—');
-  if (job.error) document.getElementById('backtest-progress-msg').textContent = 'خطأ: ' + job.error;
+  if (job.llm_job || job.ml_job || job.atie_job) {
+    updateEngineBacktestProgress('llm', job.llm_job || job);
+    updateEngineBacktestProgress('ml', job.ml_job || {});
+    updateEngineBacktestProgress('atie', job.atie_job || {});
+    return;
+  }
+  const eng = job.engine || (job.job_type === 'ml_backtest' ? 'ml' : job.job_type === 'atie_backtest' ? 'atie' : 'llm');
+  updateEngineBacktestProgress(eng, job);
   if (!job.running && job.progress === 100) {
-    toast('اكتمل Backtest', 'ok');
+    toast('اكتمل Backtest ' + eng.toUpperCase(), 'ok');
     loadBacktests();
   }
 }
@@ -4241,7 +5455,8 @@ async function runAtieBacktest(walkForward = false) {
     document.getElementById('backtest-progress-panel').style.display = 'block';
     const tabPanel = document.getElementById('atie-backtest-progress');
     if (tabPanel) tabPanel.style.display = 'block';
-    pollBacktest('atie');
+    markBacktestPending();
+    pollAllBacktests();
   } catch (e) { toast(e.message, 'err'); }
   finally {
     if (btn) btn.disabled = false;
@@ -4252,12 +5467,15 @@ async function runAtieBacktest(walkForward = false) {
 function updateAtieBacktestProgress(job) {
   const panel = document.getElementById('atie-backtest-progress');
   if (!panel || !job) return;
-  if (job.running || job.progress > 0) panel.style.display = 'block';
+  const active = isBacktestJobActive(job);
+  panel.style.display = active ? 'block' : 'none';
   const fill = document.getElementById('atie-backtest-fill');
   const msg = document.getElementById('atie-backtest-msg');
-  if (fill) fill.style.width = (job.progress || 0) + '%';
-  if (msg) msg.textContent = job.message || '—';
-  if (job.error && msg) msg.textContent = 'خطأ: ' + job.error;
+  if (fill) fill.style.width = Math.min(100, job.progress || 0) + '%';
+  if (msg) {
+    if (job.error && !job.result) msg.textContent = 'خطأ: ' + job.error;
+    else msg.textContent = job.message || '—';
+  }
 }
 
 async function pollBacktest(engine = 'llm') {
@@ -4268,9 +5486,35 @@ async function pollBacktest(engine = 'llm') {
     const job = await api(url);
     if (job.job_type === 'ml_backtest') job.engine = 'ml';
     if (job.job_type === 'atie_backtest') job.engine = 'atie';
-    updateBacktestProgress(job);
-    if (engine === 'atie') updateAtieBacktestProgress(job);
-    if (job.running) setTimeout(() => pollBacktest(engine), 2000);
+    if (job.llm_job) {
+      updateEngineBacktestProgress('llm', job.llm_job);
+      updateEngineBacktestProgress('ml', job.ml_job || {});
+      updateEngineBacktestProgress('atie', job.atie_job || {});
+    } else {
+      updateBacktestProgress(job);
+    }
+    const statusJob = job.llm_job ? (engine === 'ml' ? job.ml_job : engine === 'atie' ? job.atie_job : job.llm_job) : job;
+    const running = job.any_running || statusJob?.running || job.running;
+    if (running) setTimeout(() => pollBacktest(engine), 2000);
+    else if (statusJob && !statusJob.running && statusJob.progress === 100) loadBacktests();
+  } catch (e) { /* ignore */ }
+}
+
+async function pollAllBacktests() {
+  try {
+    const combined = await api('/api/backtests/status').catch(() => ({}));
+    const llmJob = combined.llm_job || combined;
+    const mlJob = combined.ml_job || await api('/api/ml/backtest/status').catch(() => ({}));
+    const atieJob = combined.atie_job || await api('/api/intelligence/backtest/status').catch(() => ({}));
+    updateEngineBacktestProgress('llm', llmJob);
+    updateEngineBacktestProgress('ml', mlJob);
+    updateEngineBacktestProgress('atie', atieJob);
+    const anyRunning = !!(llmJob?.running || mlJob?.running || atieJob?.running);
+    if (anyRunning) {
+      setTimeout(pollAllBacktests, 2000);
+      return;
+    }
+    _awaitingBacktestRefresh = false;
   } catch (e) { /* ignore */ }
 }
 
@@ -4315,6 +5559,13 @@ function updateBotUI(bot) {
     }
   }
 
+  if (bot.last_signal) {
+    renderZcteDecisionPanel({
+      signal: bot.last_signal,
+      zcte_decision_brief: bot.last_signal.zcte_decision_brief,
+    }, '-trading');
+  }
+
   if (bot.last_error) {
     errEl.style.display = 'block';
     errEl.textContent = bot.last_error;
@@ -4323,6 +5574,8 @@ function updateBotUI(bot) {
   }
 
   updateAutoTradeToggle(bot.running, bot.mode);
+  if (activeModePage === 'demo') renderModeBotPage(bot, 'demo');
+  if (activeModePage === 'live') renderModeBotPage(bot, 'live');
 }
 
 function updateAutoTradeToggle(running, mode) {
@@ -4333,12 +5586,13 @@ function updateAutoTradeToggle(running, mode) {
   btns.forEach(btn => {
     if (!btn) return;
     btn.dataset.running = running ? 'true' : 'false';
-    if (running) {
-      btn.textContent = 'تعطيل التداول الآلي';
-      btn.className = 'btn btn-toggle btn-toggle-on';
+    const tip = running ? 'تعطيل التداول الآلي' : 'تفعيل التداول الآلي (Demo)';
+    if (btn.id === 'btn-toggle-auto-trade') {
+      btn.className = 'nav-rail-btn' + (running ? ' active' : '');
+      setNavRailTip(btn, tip);
     } else {
-      btn.textContent = 'تفعيل التداول الآلي';
-      btn.className = 'btn btn-toggle btn-toggle-off';
+      btn.textContent = running ? 'تعطيل التداول الآلي' : 'تفعيل التداول الآلي';
+      btn.className = 'btn btn-toggle ' + (running ? 'btn-toggle-on' : 'btn-toggle-off');
     }
   });
 }
@@ -4392,22 +5646,37 @@ async function stopBot() {
 
 // ─── Config ─────────────────────────────────────────────
 async function loadConfig() {
+  const editor = document.getElementById('config-editor');
   try {
     configRaw = await api('/api/config');
-    document.getElementById('config-editor').value = JSON.stringify(configRaw, null, 2);
-  } catch (e) { document.getElementById('config-editor').value = e.message; }
+    if (editor) editor.value = JSON.stringify(configRaw, null, 2);
+    if (typeof settingsInit === 'function') settingsInit(configRaw);
+  } catch (e) {
+    if (editor) editor.value = e.message;
+    toast(e.message, 'err');
+  }
 }
 
 async function saveConfig() {
   const el = document.getElementById('config-save-status');
   try {
-    const parsed = JSON.parse(document.getElementById('config-editor').value);
+    let parsed;
+    if (typeof settingsIsAdvancedMode === 'function' && settingsIsAdvancedMode()) {
+      parsed = JSON.parse(document.getElementById('config-editor').value);
+    } else if (typeof settingsCollectFromForm === 'function') {
+      parsed = settingsCollectFromForm(configRaw);
+    } else {
+      parsed = JSON.parse(document.getElementById('config-editor').value);
+    }
     const r = await apiRaw('/api/config', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(parsed) });
     if (!r.ok) throw new Error(r.data.message);
     el.className = 'form-status show ok';
     el.textContent = r.data.message;
     toast('تم حفظ الإعدادات', 'ok');
     configRaw = parsed;
+    const editor = document.getElementById('config-editor');
+    if (editor) editor.value = JSON.stringify(configRaw, null, 2);
+    if (typeof settingsInit === 'function') settingsInit(configRaw);
   } catch (e) {
     el.className = 'form-status show err';
     el.textContent = e.message;
@@ -4553,11 +5822,22 @@ async function loadMonitoring(probe = false) {
   const extGrid = document.getElementById('monitor-external-grid');
   if (extGrid) extGrid.innerHTML = '<div class="loading"><div class="spinner"></div></div>';
   try {
-    const data = await api('/api/monitoring/overview?probe=' + (probe ? '1' : '0'));
+    const [data, tg] = await Promise.all([
+      api('/api/monitoring/overview?probe=' + (probe ? '1' : '0')),
+      api('/api/config/telegram'),
+    ]);
     renderMonitoringData(data);
+    populateTelegramForm(tg);
   } catch (e) {
     if (extGrid) extGrid.innerHTML = '<p class="negative">' + e.message + '</p>';
   }
+}
+
+function populateTelegramForm(tg = {}) {
+  const enabledEl = document.getElementById('tg-enabled');
+  const chatEl = document.getElementById('tg-chat');
+  if (enabledEl) enabledEl.checked = !!tg.enabled;
+  if (chatEl) chatEl.value = tg.telegram_chat_id || '';
 }
 
 function initMonitoringControls() {
@@ -4568,7 +5848,16 @@ function initMonitoringControls() {
     const btn = document.getElementById('monitor-telegram-test');
     if (btn) btn.disabled = true;
     try {
-      const r = await api('/api/notifications/telegram/test', { method: 'POST', body: '{}' });
+      const token = document.getElementById('tg-token')?.value?.trim() || '';
+      const chatId = document.getElementById('tg-chat')?.value?.trim() || '';
+      const body = {};
+      if (token) body.telegram_token = token;
+      if (chatId) body.telegram_chat_id = chatId;
+      const r = await api('/api/notifications/telegram/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
       toast(r.message || 'تم إرسال رسالة الاختبار', 'ok');
     } catch (e) {
       toast(e.message || 'فشل اختبار Telegram', 'error');
@@ -4882,10 +6171,7 @@ async function loadPerformance() {
 
 async function loadMemory() {
   try {
-    const [overview, tg] = await Promise.all([
-      api('/api/memory/overview?limit=30'),
-      api('/api/config/telegram'),
-    ]);
+    const overview = await api('/api/memory/overview?limit=30');
     renderMemoryBarStats(overview);
 
     const tm = overview.trade_memory || {};
@@ -4936,8 +6222,6 @@ async function loadMemory() {
         : '<p class="muted xs">لا صفقات مفتوحة مسجّلة — تُسجَّل عند فتح صفقة عبر البوت</p>';
     }
 
-    document.getElementById('tg-enabled').checked = !!tg.enabled;
-    document.getElementById('tg-chat').value = tg.telegram_chat_id || '';
     const list = tm.trades || [];
     document.getElementById('memory-trades-table').innerHTML = list.length
       ? `<table><tr><th>Ticket</th><th>إشارة</th><th>نتيجة</th><th>جلسة</th><th>ربح</th></tr>
@@ -4993,16 +6277,20 @@ async function loadMemoryBar() {
 
 async function saveTelegram() {
   try {
+    const payload = {
+      enabled: document.getElementById('tg-enabled').checked,
+      telegram_chat_id: document.getElementById('tg-chat').value,
+    };
+    const token = document.getElementById('tg-token').value.trim();
+    if (token) payload.telegram_token = token;
     await api('/api/config/telegram', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        enabled: document.getElementById('tg-enabled').checked,
-        telegram_token: document.getElementById('tg-token').value,
-        telegram_chat_id: document.getElementById('tg-chat').value,
-      }),
+      body: JSON.stringify(payload),
     });
     toast('تم حفظ إعدادات Telegram', 'ok');
+    document.getElementById('tg-token').value = '';
+    loadMonitoring(false);
   } catch (e) { toast(e.message, 'err'); }
 }
 
@@ -5021,24 +6309,16 @@ function updateNewsRunBadge(st = lastNewsStatus) {
   const hasError = !!st.error && !busy;
 
   if (busy) {
-    badge.textContent = 'News: ●';
-    badge.className = 'badge badge-click ok';
-    badge.title = 'تحليل الأخبار قيد التشغيل — انقر لإيقاف المجدول';
+    setNavRailState(badge, 'state-ok is-running', 'تحليل الأخبار قيد التشغيل — انقر لإيقاف المجدول');
     badge.dataset.active = active ? 'true' : 'false';
   } else if (active && hasError) {
-    badge.textContent = 'News: ✗';
-    badge.className = 'badge badge-click err';
-    badge.title = `خطأ: ${st.error} — انقر لإيقاف المجدول`;
+    setNavRailState(badge, 'state-err', `خطأ: ${st.error} — انقر لإيقاف المجدول`);
     badge.dataset.active = 'true';
   } else if (active) {
-    badge.textContent = 'News: ✓';
-    badge.className = 'badge badge-click ok';
-    badge.title = 'التحليل الدوري نشط — انقر لإيقافه';
+    setNavRailState(badge, 'state-ok', 'التحليل الدوري نشط — انقر لإيقافه');
     badge.dataset.active = 'true';
   } else {
-    badge.textContent = 'News: off';
-    badge.className = 'badge badge-click err';
-    badge.title = 'تحليل الأخبار لا يعمل — انقر لتشغيل التحليل الدوري';
+    setNavRailState(badge, 'state-err', 'تحليل الأخبار لا يعمل — انقر لتشغيل التحليل الدوري');
     badge.dataset.active = 'false';
   }
 }
@@ -5064,8 +6344,8 @@ function updateNewsToggleButton(visible) {
   const btn = document.getElementById('btn-news-panel');
   if (!btn) return;
   btn.dataset.visible = visible ? 'true' : 'false';
-  btn.textContent = visible ? 'إخفاء الأخبار' : 'إظهار الأخبار';
-  btn.title = visible ? 'إخفاء لوحة الأخبار' : 'إظهار لوحة الأخبار';
+  const tip = visible ? 'إخفاء لوحة الأخبار' : 'إظهار لوحة الأخبار';
+  setNavRailTip(btn, tip);
 }
 
 function setNewsPanelVisible(visible, persist = true) {
@@ -5867,6 +7147,8 @@ async function refreshVisionFromMt5({ silent = false, force = false } = {}) {
     const analyzeSt = await api('/api/analyze/status').catch(() => ({}));
     renderVisionPanel(status, analyzeSt, result);
     renderOverviewVisionMetric({ vision_signal: result });
+    stashOverviewInsights({ vision_signal: result });
+    renderOverviewVisionSummary({ vision_signal: result });
     return result;
   } catch (e) {
     if (!silent) toast('الرؤية الحاسوبية: ' + e.message, 'err');
@@ -5944,6 +7226,7 @@ async function loadChartVision(tryBootstrap = true) {
     }
     renderVisionPanel(status, analyzeSt, v);
     renderOverviewVisionMetric(analyzeSt?.vision_signal ? analyzeSt : { vision_signal: v });
+    renderOverviewVisionSummary(analyzeSt?.vision_signal ? analyzeSt : { vision_signal: v });
   } catch (e) {
     toast('الرؤية الحاسوبية: ' + e.message, 'err');
   }
@@ -6315,12 +7598,12 @@ function renderVisionCnnTrain(status) {
   if (!el) return;
   const tr = status?.cnn_train;
   const cnnLoaded = status?.cnn_loaded;
-  if (!tr?.enabled && !tr?.trained_at && tr?.val_accuracy == null) {
-    el.innerHTML = `<p class="muted xs">${cnnLoaded ? 'CNN محمّل ✓ — لا سجل تدريب حديث' : 'اضغط «تدريب CNN» (يتطلب PyTorch)'}</p>`;
-    return;
-  }
   if (tr?.error) {
     el.innerHTML = `<p class="negative xs">${tr.error}</p>`;
+    return;
+  }
+  if (!tr?.enabled && !tr?.trained_at && tr?.val_accuracy == null) {
+    el.innerHTML = `<p class="muted xs">${cnnLoaded ? 'CNN محمّل ✓ — لا سجل تدريب حديث' : 'اضغط «تدريب CNN» (يتطلب PyTorch)'}</p>`;
     return;
   }
   el.innerHTML = [
@@ -6338,8 +7621,12 @@ async function runVisionTrainCnn() {
   try {
     toast('جاري تدريب Vision CNN...', 'info');
     const result = await api('/api/vision/train-cnn', { method: 'POST' });
-    const acc = result.val_accuracy != null ? `${(result.val_accuracy * 100).toFixed(1)}%` : '—';
-    toast(`CNN: val_acc ${acc} · ${result.samples || 0} عيّنة`, result.enabled ? 'ok' : 'err');
+    if (result.enabled) {
+      const acc = result.val_accuracy != null ? `${(result.val_accuracy * 100).toFixed(1)}%` : '—';
+      toast(`CNN: val_acc ${acc} · ${result.samples || 0} عيّنة`, 'ok');
+    } else {
+      toast(`CNN: ${result.error || result.message || 'فشل التدريب'}`, 'err');
+    }
     await loadChartVision(false);
   } catch (e) {
     toast('CNN: ' + e.message, 'err');
@@ -6679,8 +7966,8 @@ async function loadMLEngine() {
 window.loadMLEngine = loadMLEngine;
 
 const ML_TRAIN_BTN_DEFAULT = {
-  'btn-ml-train': { className: 'btn btn-primary', text: 'تدريب الآن' },
-  'btn-navbar-ml-train': { className: 'btn btn-secondary btn-sm', text: 'تدريب الآن' },
+  'btn-ml-train': { className: 'btn btn-primary', text: 'تدريب الآن', tip: 'تدريب الآن' },
+  'btn-navbar-ml-train': { className: 'nav-rail-btn', tip: 'بدء تدريب نماذج ML' },
 };
 
 function updateMlTrainButtons(running) {
@@ -6688,13 +7975,22 @@ function updateMlTrainButtons(running) {
     const b = document.getElementById(id);
     if (!b) return;
     if (running) {
-      b.className = def.className.replace('btn-primary', 'btn-success').replace('btn-secondary', 'btn-success') + ' btn-ml-train-running';
-      b.textContent = 'جاري التدريب...';
+      if (id === 'btn-navbar-ml-train') {
+        b.className = 'nav-rail-btn is-running';
+        setNavRailTip(b, 'جاري التدريب...');
+      } else {
+        b.className = def.className.replace('btn-primary', 'btn-success').replace('btn-secondary', 'btn-success') + ' btn-ml-train-running';
+        b.textContent = 'جاري التدريب...';
+      }
       b.disabled = true;
       b.dataset.training = 'true';
     } else {
       b.className = def.className;
-      b.textContent = def.text;
+      if (id === 'btn-navbar-ml-train') {
+        setNavRailTip(b, def.tip);
+      } else {
+        b.textContent = def.text;
+      }
       b.disabled = false;
       b.dataset.training = 'false';
     }
@@ -6710,6 +8006,15 @@ async function pollMlTrainStatus() {
     if (panel) panel.style.display = 'block';
     if (fill) fill.style.width = (st.progress || 10) + '%';
     if (msg) msg.textContent = st.message || 'جاري التدريب...';
+
+    const modeFill = document.getElementById('mode-ml-train-fill');
+    const modeMsg = document.getElementById('mode-ml-train-msg');
+    const modePanel = document.getElementById('mode-ml-train-progress');
+    if (st.running) {
+      if (modePanel) modePanel.style.display = 'block';
+      if (modeFill) modeFill.style.width = (st.progress || 10) + '%';
+      if (modeMsg) modeMsg.textContent = st.message || 'جاري التدريب...';
+    }
 
     renderTrainingTransparency({ job: st, details: st.training_details });
 
@@ -6727,6 +8032,7 @@ async function pollMlTrainStatus() {
         loadMLEngine();
         loadTransparency();
         loadStatus();
+        if (activeModePage === 'train-ml') loadModeTrainMlPage();
       }
       setTimeout(() => { if (panel) panel.style.display = 'none'; }, 4000);
     }
@@ -6877,10 +8183,13 @@ bindClick('btn-ml-predict', predictML);
 bindClick('btn-run-atie-backtest', () => runAtieBacktest(false));
 bindClick('btn-run-atie-walkforward', () => runAtieBacktest(true));
 bindClick('btn-atie-backtest', () => { switchToTab('backtests'); runAtieBacktest(false); });
-bindClick('btn-run-ml-backtest', () => runMLBacktest(false));
-bindClick('btn-run-ml-walkforward', () => runMLBacktest(true));
-bindClick('btn-run-backtest', () => runBacktest(false));
-bindClick('btn-run-walkforward', () => runBacktest(true));
+bindClick('btn-run-ml-backtest', () => runMLBacktest(false, false));
+bindClick('btn-run-ml-backtest-fast', () => runMLBacktest(false, true));
+bindClick('btn-run-ml-walkforward', () => runMLBacktest(true, false));
+bindClick('btn-run-backtest', () => runBacktest(false, false));
+bindClick('btn-run-backtest-fast', () => runBacktest(false, true));
+bindClick('btn-delete-all-backtests', () => deleteAllBacktestResults());
+bindClick('btn-run-walkforward', () => runBacktest(true, false));
 bindClick('btn-toggle-auto-trade', toggleAutoTrade);
 bindClick('btn-toggle-auto-trade-tab', toggleAutoTrade);
 bindClick('btn-start-live', () => startBot('live'));
@@ -6908,6 +8217,7 @@ function initTopnavResponsive() {
 }
 
 function initDashboard() {
+  initModesRail();
   initTabs();
   initTopnavResponsive();
   initAtieTabs();
@@ -6921,6 +8231,8 @@ function initDashboard() {
 
   const tabParam = new URLSearchParams(window.location.search).get('tab');
   if (tabParam) switchToTab(tabParam);
+  const modeParam = new URLSearchParams(window.location.search).get('mode');
+  if (modeParam && MODE_PAGE_LOADERS[modeParam]) switchToModePage(modeParam);
 
   const mt5OverlayEl = document.getElementById('mt5-drawer-overlay');
   if (mt5OverlayEl) mt5OverlayEl.addEventListener('click', closeMt5Drawer);
@@ -6944,15 +8256,17 @@ function initDashboard() {
   loadProject();
   loadMarket();
   loadMonitor();
-  refreshAnalysisView();
+  refreshAnalysisView().then(() => scheduleOverviewInsightsRefresh(lastAnalyzeStatus));
   loadIntelligence();
   loadMemoryBar();
   loadMLEngine();
   initMlTrainStatus();
-  scheduleOverviewInsightsRefresh();
   startLiveFeeds();
   initOpsConsole();
   initMonitoringControls();
+  document.getElementById('btn-refresh-zcte')?.addEventListener('click', () => pollZcteStatus());
+  pollZcteStatus();
+  setInterval(pollZcteStatus, 45000);
 
   setInterval(() => loadStatus(), 30000);
   setInterval(() => loadMemoryBar(), 30000);
@@ -6974,12 +8288,30 @@ function initDashboard() {
   setInterval(() => {
     const tradingTab = document.getElementById('tab-trading');
     if (tradingTab?.classList.contains('active')) loadTradingStatus();
+    if (activeModePage === 'demo') loadModeBotPage('demo');
+    if (activeModePage === 'live') loadModeBotPage('live');
   }, 10000);
   // تحديث تلقائي لجدول الصفقات أثناء فتح التبويب (إصلاح P3)
   setInterval(() => {
     const posTab = document.getElementById('tab-positions');
     if (posTab?.classList.contains('active')) loadPositions();
   }, 7000);
+  api('/api/backtests/status').then(st => {
+    const panel = document.getElementById('backtest-progress-panel');
+    const running = st?.any_running || st?.llm_job?.running || st?.ml_job?.running || st?.atie_job?.running;
+    if (running) {
+      if (panel) panel.style.display = 'block';
+      pollAllBacktests();
+    } else {
+      [st?.llm_job, st?.ml_job, st?.atie_job].forEach(j => {
+        if (j && isBacktestJobComplete(j)) {
+          const eng = j.engine || (j.job_type === 'ml_backtest' ? 'ml' : j.job_type === 'atie_backtest' ? 'atie' : 'llm');
+          updateEngineBacktestProgress(eng, j);
+        }
+      });
+      loadBacktests();
+    }
+  }).catch(() => {});
   window.addEventListener('resize', resizeChart);
 }
 

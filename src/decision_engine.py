@@ -240,7 +240,7 @@ def build_pre_trade_warnings(
     if mqs.get("score", 100) < 40:
         warnings.append({"level": "high", "text": f"جودة سوق منخفضة (MQS={mqs.get('score')})"})
 
-    if signal.get("atie_conflict"):
+    if signal.get("atie_conflict") and not signal.get("zcte_enabled"):
         warnings.append({"level": "high", "text": "تعارض بين LLM و ATIE — حذر قبل التنفيذ"})
 
     if signal.get("ml_confirms") is False:
@@ -465,11 +465,67 @@ def finalize_decision(
     anomaly_report: Optional[dict] = None,
     external_ctx: Optional[dict] = None,
     anomaly_pause: bool = False,
+    row: Any = None,
+    df: Any = None,
+    condition: str = "",
+    session: str = "",
+    mtf_data: Optional[dict] = None,
+    llm_model: Any = None,
 ) -> tuple[dict, dict[str, Any]]:
     """
-    بناء القرار النهائي: دمج → حل تعارض → استقرار → جودة → تحذيرات.
+    بناء القرار النهائي: ZCTE إن مُفعّل، وإلا المسار الكلاسيكي.
     يُرجع (signal, decision_meta).
     """
+    if config.get("zcte", {}).get("enabled", False):
+        from src.decision.orchestrator import build_meta_decision
+        from src.signal_fusion import fuse_signals
+        cond = condition or getattr(snapshot, "condition", "ranging")
+        sess = session or getattr(snapshot, "session", "")
+        signal, decision_meta = build_meta_decision(
+            llm_signal=llm_signal,
+            atie_report=atie_report,
+            snapshot=snapshot,
+            config=config,
+            quant_report=quant_report,
+            news_context=news_context,
+            ml_signal=ml_signal,
+            rl_signal=rl_signal,
+            vision_signal=vision_signal,
+            anomaly_report=anomaly_report,
+            anomaly_pause=anomaly_pause,
+            row=row,
+            df=df,
+            condition=cond,
+            session=sess,
+            mtf_data=mtf_data or getattr(snapshot, "mtf_data", None),
+            llm_model=llm_model,
+        )
+        if config.get("zcte", {}).get("shadow_mode"):
+            try:
+                from src.decision.shadow_mode import run_shadow_comparison
+                leg = fuse_signals(
+                    llm_signal, atie_report or {},
+                    config=config, quant_report=quant_report, news_context=news_context,
+                    ml_signal=ml_signal, rl_signal=rl_signal, vision_signal=vision_signal,
+                )
+                decision_meta["shadow"] = run_shadow_comparison(
+                    llm_signal=llm_signal, atie_report=atie_report, snapshot=snapshot,
+                    config=config, legacy_signal=leg, zcte_signal=signal,
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        if historical_accuracy is not None and historical_accuracy > 0 and signal.get("signal") in ("BUY", "SELL"):
+            boost = 0.96 + historical_accuracy * 0.08
+            signal["confidence"] = round(min(10.0, float(signal.get("confidence", 5)) * boost), 1)
+            signal["adjusted_confidence"] = signal["confidence"]
+        from src.explainable_decision import build_explainable_tree
+        votes = [
+            {"source": v.get("engine_id"), "action": v.get("action"), "weight": v.get("effective_weight", 0)}
+            for v in (signal.get("engine_votes") or [])
+        ]
+        decision_meta["explainable_tree"] = build_explainable_tree(signal, votes, decision_meta, snapshot)
+        return signal, decision_meta
+
     from src.signal_fusion import fuse_signals
 
     if anomaly_pause:
@@ -574,6 +630,11 @@ def finalize_atie_decision(
     vision_signal: Optional[dict] = None,
     anomaly_report: Optional[dict] = None,
     anomaly_pause: bool = False,
+    row: Any = None,
+    df: Any = None,
+    condition: str = "",
+    session: str = "",
+    mtf_data: Optional[dict] = None,
 ) -> tuple[dict, dict[str, Any]]:
     """مسار ATIE فقط — LLM placeholder = HOLD."""
     placeholder = {
@@ -594,6 +655,11 @@ def finalize_atie_decision(
         vision_signal=vision_signal,
         anomaly_report=anomaly_report,
         anomaly_pause=anomaly_pause,
+        row=row or getattr(snapshot, "row", None),
+        df=df or getattr(snapshot, "df", None),
+        condition=condition or getattr(snapshot, "condition", "ranging"),
+        session=session or getattr(snapshot, "session", ""),
+        mtf_data=mtf_data or getattr(snapshot, "mtf_data", None),
     )
 
 
@@ -607,6 +673,34 @@ def should_allow_auto_trade(
     يُرجع (مسموح, سبب الرفض).
     """
     dec = config.get("decision_engine", {})
+    zcte = config.get("zcte", {})
+
+    if signal.get("zcte_enabled") or zcte.get("enabled"):
+        action = signal.get("signal", "HOLD")
+        if action not in ("BUY", "SELL"):
+            if signal.get("pending_direction"):
+                return False, f"انتظار تأكيد {signal.get('pending_direction')}"
+            return False, "إشارة HOLD"
+
+        if signal.get("anomaly_pause"):
+            return False, "شذوذ حرج في البيانات"
+
+        mode = signal.get("execution_mode", "SKIP")
+        if mode in ("SKIP", "WAIT"):
+            return False, f"وضع ZCTE: {mode}"
+
+        min_score = int(zcte.get("min_trade_score", 60))
+        score = int(signal.get("decision_score") or (decision_meta or {}).get("decision_score", 0))
+        if score < min_score:
+            return False, f"Decision Score {score} أقل من العتبة ({min_score})"
+
+        mqs = (decision_meta or {}).get("market_quality") or {}
+        trade_floor = int(zcte.get("mqs_trade_threshold", dec.get("mqs_trade_threshold", 35)))
+        if mqs.get("enabled") and mqs.get("score", 100) < trade_floor:
+            return False, f"MQS {mqs.get('score')} أقل من عتبة التنفيذ ({trade_floor})"
+
+        return True, ""
+
     if not dec.get("auto_trade_gate_enabled", True):
         return True, ""
 

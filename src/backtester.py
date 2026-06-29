@@ -5,7 +5,7 @@ backtester.py — اختبار خلفي محسّن مع مقاييس احترا�
 import json
 import os
 from datetime import datetime, timedelta
-from typing import Optional
+from typing import Any, Optional
 
 import numpy as np
 import pandas as pd
@@ -30,6 +30,7 @@ class LLMBacktester:
         future_bars: int = 10,
         step: int = 5,
         symbol: str = "XAUUSD",
+        timeframe: str = "H1",
         use_few_shot: bool = False,
         output_dir: str = "./data/backtest_results",
         mtf_analyzer=None,
@@ -43,6 +44,7 @@ class LLMBacktester:
         self.future_bars = future_bars
         self.step = step
         self.symbol = symbol
+        self.timeframe = timeframe
         self.use_few_shot = use_few_shot
         self.output_dir = output_dir
         self.mtf_analyzer = mtf_analyzer
@@ -51,6 +53,15 @@ class LLMBacktester:
         self.risk_manager = RiskManager(RiskConfig(min_model_confidence=min_confidence))
         self.mtf_filter = True
         self.mtf_min_confluence = 50.0
+        self.compact_prompt = True
+        self.skip_memory = False
+        self.skip_calendar = False
+        self.technical_prefilter = False
+        self.lightweight_context = False
+        self.max_samples: Optional[int] = None
+        self.fast_mode = False
+        self._backtest_max_tokens: Optional[int] = None
+        self.config: dict = {}
 
     @staticmethod
     def _pseudo_mtf(row, df_slice: pd.DataFrame) -> dict:
@@ -100,78 +111,187 @@ class LLMBacktester:
         pnl = capital * pnl_pct
         return {"pnl": pnl, "result": "win" if pnl > 0 else "loss", "bars": end_idx - entry_idx, "profit": pnl}
 
-    def run(self, df: pd.DataFrame, mtf_data: Optional[dict] = None) -> dict:
+    def apply_run_profile(self, profile: dict) -> None:
+        """تطبيق ملف fast/full على إعدادات التشغيل."""
+        self.step = int(profile.get("step", self.step))
+        self.start_idx = int(profile.get("start_idx", self.start_idx))
+        self.future_bars = int(profile.get("future_bars", self.future_bars))
+        self.max_samples = profile.get("max_samples")
+        self.compact_prompt = bool(profile.get("compact_prompt", self.compact_prompt))
+        self.skip_memory = bool(profile.get("skip_memory", self.skip_memory))
+        self.skip_calendar = bool(profile.get("skip_calendar", self.skip_calendar))
+        self.technical_prefilter = bool(profile.get("technical_prefilter", self.technical_prefilter))
+        self.lightweight_context = bool(profile.get("lightweight_context", self.lightweight_context))
+        self.fast_mode = bool(profile.get("fast_mode", self.fast_mode))
+        self._backtest_max_tokens = profile.get("llm_max_tokens")
+
+    def run(
+        self,
+        df: pd.DataFrame,
+        mtf_data: Optional[dict] = None,
+        on_progress: Optional[Any] = None,
+    ) -> dict:
+        from src.backtest_fast import build_sample_indices, live_preview, technical_prefilter_pass
+
         capital = self.initial_capital
         peak_capital = capital
         max_drawdown = 0.0
         trades = []
         confidences = []
         equity_curve = [capital]
-
         end_idx = len(df) - self.future_bars - 1
-        indices = range(self.start_idx, end_idx, self.step)
+        indices = build_sample_indices(self.start_idx, end_idx, self.step, self.max_samples)
+        total = len(indices)
+        diag = {
+            "bars_total": len(df),
+            "sample_points": total,
+            "llm_calls": 0,
+            "skipped_mtf": 0,
+            "skipped_prefilter": 0,
+            "skipped_signal": 0,
+            "fast_mode": self.fast_mode,
+        }
 
-        logger.info(f"🔄 Backtest على {len(list(indices))} نقطة...")
+        mode_label = "سريع" if self.fast_mode else "كامل"
+        logger.info(f"Backtest {mode_label} على {total} نقطة...")
 
-        memory_ctx = self.trade_memory.format_for_prompt() if self.trade_memory else ""
-        cal_ctx = self.calendar.format_for_prompt() if self.calendar else ""
+        from src.backtest_html_report import build_trade_context
 
-        for i in tqdm(indices, desc="Backtesting"):
-            row = df.iloc[i]
-            slice_df = df.iloc[:i + 1]
-            mtf_data = mtf_data or self._pseudo_mtf(row, slice_df)
+        run_started = datetime.now()
+        memory_ctx = ""
+        cal_ctx = ""
+        if not self.skip_memory and self.trade_memory:
+            memory_ctx = self.trade_memory.format_for_prompt()
+        if not self.skip_calendar and self.calendar:
+            cal_ctx = self.calendar.format_for_prompt()
 
-            if self.mtf_filter:
-                score = float(mtf_data.get("confluence_score", 0))
-                if score < self.mtf_min_confluence:
+        orig_max_tokens = getattr(self.model, "analysis_max_tokens", None)
+        if self._backtest_max_tokens and orig_max_tokens:
+            self.model.analysis_max_tokens = min(orig_max_tokens, self._backtest_max_tokens)
+
+        try:
+            for n, i in enumerate(tqdm(indices, desc="Backtesting")):
+                row = df.iloc[i]
+                slice_df = df.iloc[max(0, i - 120): i + 1] if self.compact_prompt else df.iloc[: i + 1]
+                bar_mtf = mtf_data or self._pseudo_mtf(row, slice_df)
+
+                if self.mtf_filter:
+                    score = float(bar_mtf.get("confluence_score", 0))
+                    if score < self.mtf_min_confluence:
+                        diag["skipped_mtf"] += 1
+                        continue
+
+                if self.technical_prefilter and not technical_prefilter_pass(row):
+                    diag["skipped_prefilter"] += 1
                     continue
 
-            prompt = convert_to_text_prompt(
-                row, slice_df, symbol=self.symbol,
-                use_few_shot=self.use_few_shot, mtf_data=mtf_data,
-                trade_memory_context=memory_ctx, calendar_context=cal_ctx,
-            )
-            signal_data = self.model.analyze_market(prompt, entry_price=float(row["close"]))
-            confidences.append(signal_data.get("confidence", 0))
+                prompt = convert_to_text_prompt(
+                    row, slice_df, symbol=self.symbol,
+                    use_few_shot=self.use_few_shot and not self.fast_mode,
+                    mtf_data=bar_mtf,
+                    trade_memory_context=memory_ctx,
+                    calendar_context=cal_ctx,
+                    compact=self.compact_prompt,
+                )
+                signal_data = self.model.analyze_market(prompt, entry_price=float(row["close"]))
+                diag["llm_calls"] += 1
 
-            ok, _ = self.risk_manager.validate_signal(signal_data)
-            if not ok:
-                continue
+                if self.config.get("zcte", {}).get("enabled"):
+                    try:
+                        from src.indicators import get_market_condition
+                        from src.decision.zcte_backtest import evaluate_bar_decision, zcte_allows_trade
+                        cond = get_market_condition(slice_df)
+                        signal_data = evaluate_bar_decision(
+                            llm_signal=signal_data, atie_report=None, row=row, df=slice_df,
+                            condition=cond, config=self.config, mtf_data=bar_mtf,
+                        )
+                        if not zcte_allows_trade(signal_data, self.config):
+                            diag["skipped_signal"] += 1
+                            continue
+                    except Exception as zcte_err:  # noqa: BLE001
+                        logger.debug(f"ZCTE backtest skip: {zcte_err}")
 
-            if self.mtf_filter and signal_data["signal"] != "HOLD":
-                action = mtf_data.get("recommended_action", "")
-                if action == "BUY" and signal_data["signal"] != "BUY":
+                confidences.append(signal_data.get("confidence", 0))
+
+                if on_progress and (n % 2 == 0 or n == total - 1):
+                    pct = 40 + int(55 * (n + 1) / max(total, 1))
+                    preview = live_preview(trades, equity_curve, n + 1, total, fast_mode=self.fast_mode)
+                    on_progress(
+                        pct,
+                        f"LLM {n + 1}/{total} · {len(trades)} trades · WR {preview['win_rate']:.0f}%",
+                        preview,
+                    )
+
+                ok, _ = self.risk_manager.validate_signal(signal_data)
+                if not ok:
+                    diag["skipped_signal"] += 1
                     continue
-                if action == "SELL" and signal_data["signal"] != "SELL":
-                    continue
 
-            entry_price = row["close"]
-            atr = row["ATR"]
-            sl, tp = self.risk_manager.calculate_sl_tp(
-                signal_data["signal"], entry_price, atr,
-                signal_data.get("stop_loss"), signal_data.get("take_profit"),
-            )
-            trade_result = self._simulate_trade(df, i, signal_data["signal"], entry_price, sl, tp, capital)
-            capital += trade_result["pnl"]
-            peak_capital = max(peak_capital, capital)
-            dd = (peak_capital - capital) / peak_capital * 100 if peak_capital > 0 else 0
-            max_drawdown = max(max_drawdown, dd)
-            equity_curve.append(capital)
+                if self.mtf_filter and signal_data["signal"] != "HOLD":
+                    action = bar_mtf.get("recommended_action", "")
+                    if action == "BUY" and signal_data["signal"] != "BUY":
+                        diag["skipped_signal"] += 1
+                        continue
+                    if action == "SELL" and signal_data["signal"] != "SELL":
+                        diag["skipped_signal"] += 1
+                        continue
 
-            trades.append({
-                "time": str(df.index[i]),
-                "signal": signal_data["signal"],
-                "confidence": signal_data["confidence"],
-                "entry": entry_price, "sl": sl, "tp": tp,
-                "pnl": trade_result["pnl"],
-                "profit": trade_result.get("profit", trade_result["pnl"]),
-                "result": trade_result["result"],
-                "reason": signal_data.get("reason", ""),
-                "bars": trade_result.get("bars", 0),
-            })
+                entry_price = row["close"]
+                atr = row["ATR"]
+                sl, tp = self.risk_manager.calculate_sl_tp(
+                    signal_data["signal"], entry_price, atr,
+                    signal_data.get("stop_loss"), signal_data.get("take_profit"),
+                )
+                trade_result = self._simulate_trade(df, i, signal_data["signal"], entry_price, sl, tp, capital)
+                capital += trade_result["pnl"]
+                peak_capital = max(peak_capital, capital)
+                dd = (peak_capital - capital) / peak_capital * 100 if peak_capital > 0 else 0
+                max_drawdown = max(max_drawdown, dd)
+                equity_curve.append(capital)
+
+                ctx = None
+                if not self.lightweight_context:
+                    ctx = build_trade_context(
+                        df, i, "llm", signal_data=signal_data, mtf_data=bar_mtf,
+                    )
+
+                trades.append({
+                    "time": str(df.index[i]),
+                    "signal": signal_data["signal"],
+                    "confidence": signal_data["confidence"],
+                    "entry": entry_price, "sl": sl, "tp": tp,
+                    "pnl": trade_result["pnl"],
+                    "profit": trade_result.get("profit", trade_result["pnl"]),
+                    "result": trade_result["result"],
+                    "reason": signal_data.get("reason", ""),
+                    "bars": trade_result.get("bars", 0),
+                    "context": ctx,
+                })
+        finally:
+            if self._backtest_max_tokens and orig_max_tokens is not None:
+                self.model.analysis_max_tokens = orig_max_tokens
+
+        diag["trades_taken"] = len(trades)
+        diag["sample_points"] = total
 
         metrics = self.calculate_advanced_metrics(trades, equity_curve)
+        run_finished = datetime.now()
+        from src.backtest_meta import build_run_meta, enrich_report_with_meta
+        run_meta = build_run_meta(
+            run_started=run_started,
+            run_finished=run_finished,
+            df=df,
+            indices=indices,
+            diagnostics=diag,
+            symbol=self.symbol,
+            timeframe=self.timeframe,
+            step=self.step,
+            engine="llm",
+        )
         report = {
+            "backtest_type": "llm",
+            "run_mode": "fast" if self.fast_mode else "full",
+            "diagnostics": diag,
             "إجمالي الصفقات": metrics["total_trades"],
             "صفقات رابحة": metrics.get("wins_count", 0),
             "صفقات خاسرة": metrics.get("losses_count", 0),
@@ -190,8 +310,14 @@ class LLMBacktester:
             "equity_curve": equity_curve,
             "trades": trades,
         }
+        report = enrich_report_with_meta(report, run_meta)
         self._print_report(report)
-        html_path = self.generate_html_report(metrics, trades, equity_curve)
+        from src.backtest_html_report import write_backtest_html
+        html_path = write_backtest_html(
+            self.output_dir, "report", "llm", "LLM Backtest — تقرير موسّع",
+            metrics, trades, equity_curve,
+            report_extra={"run_meta": run_meta, "diagnostics": diag},
+        )
         report["html_report"] = html_path
         self._save_report(report)
         return report
@@ -414,7 +540,23 @@ Plotly.newPlot('equity-chart', [{{x: Array.from({{length:{len(equity_curve)}}}, 
         with open(path, "w", encoding="utf-8") as f:
             f.write(html)
         logger.info(f"📊 تقرير HTML: {path}")
-        return path
+        return os.path.basename(path)
+
+    def generate_walk_forward_html(self, report: dict, title: str = "LLM Walk-Forward") -> str:
+        """تقرير HTML لنتائج Walk-Forward."""
+        from src.backtest_html_report import write_backtest_html
+        segments = report.get("segments") or []
+        pseudo_metrics = {
+            "win_rate": float(str(report.get("نسبة الربح %", "0")).replace("%", "") or 0),
+            "sharpe_ratio": float(str(report.get("Sharpe Ratio", "0")) or 0),
+            "total_trades": sum(s.get("metrics", {}).get("total_trades", 0) for s in segments),
+            "segment_count": report.get("segment_count", len(segments)),
+        }
+        return write_backtest_html(
+            self.output_dir, "report", "llm", title,
+            pseudo_metrics, [], [self.initial_capital],
+            report_extra=report,
+        )
 
     def _print_report(self, report: dict) -> None:
         logger.info("📊 تقرير الأداء")
@@ -428,6 +570,8 @@ Plotly.newPlot('equity-chart', [{{x: Array.from({{length:{len(equity_curve)}}}, 
         path = os.path.join(self.output_dir, f"backtest_{ts}.json")
         save_data = {k: v for k, v in report.items() if k not in ("trades", "equity_curve")}
         save_data["trade_count"] = len(report.get("trades", []))
+        if hr := save_data.get("html_report"):
+            save_data["html_report"] = os.path.basename(str(hr).replace("\\", "/"))
         with open(path, "w", encoding="utf-8") as f:
             json.dump(save_data, f, ensure_ascii=False, indent=2)
         trades_path = os.path.join(self.output_dir, f"trades_{ts}.json")

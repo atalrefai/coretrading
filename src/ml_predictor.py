@@ -212,6 +212,68 @@ class MLPredictorEngine:
             conf = min(1.0, conf * 1.15)
         return best, conf
 
+    def predict_batch(self, df: pd.DataFrame, indices: list[int]) -> dict[int, dict]:
+        """تنبؤات sklearn دفعية لاختبار خلفي سريع."""
+        if not self._loaded:
+            self.load_models()
+        if not self._sklearn_models or not self._feature_names:
+            return {}
+
+        valid: list[int] = []
+        rows: list[np.ndarray] = []
+        for i in indices:
+            row = df.iloc[i]
+            if pd.isna(row.get("ATR")) or float(row.get("ATR") or 0) <= 0:
+                continue
+            try:
+                vec = build_live_feature_vector(row, self._feature_names).flatten()
+                rows.append(vec)
+                valid.append(i)
+            except Exception:
+                continue
+
+        if not rows:
+            return {}
+
+        X = np.vstack(rows)
+        if self._scaler is not None:
+            X = self._scaler.transform(X)
+
+        votes_by_idx: dict[int, list[tuple[str, float, str]]] = {i: [] for i in valid}
+        for name, data in self._sklearn_models.items():
+            model = data.get("model")
+            if model is None:
+                continue
+            try:
+                preds = model.predict(X)
+                probas = model.predict_proba(X) if hasattr(model, "predict_proba") else None
+                classes = list(getattr(model, "classes_", []))
+                for j, idx in enumerate(valid):
+                    pred = int(preds[j])
+                    proba = 0.6
+                    if probas is not None and classes:
+                        pos = classes.index(pred) if pred in classes else 0
+                        proba = float(probas[j][pos])
+                    votes_by_idx[idx].append((label_to_signal(pred), proba, name))
+            except Exception as e:
+                logger.debug(f"batch sklearn {name}: {e}")
+
+        out: dict[int, dict] = {}
+        for idx, votes in votes_by_idx.items():
+            if not votes:
+                out[idx] = {"signal": "HOLD", "confidence": 0, "enabled": True, "votes": []}
+                continue
+            sig, conf = self._aggregate_votes(votes)
+            out[idx] = {
+                "signal": sig,
+                "confidence": round(conf, 3),
+                "enabled": True,
+                "method": self.ensemble_mode,
+                "votes": [{"model": m, "signal": s, "confidence": round(c, 3)} for s, c, m in votes],
+                "models_count": len(votes),
+            }
+        return out
+
     def get_status(self) -> dict:
         meta_path = self.model_dir / "training_meta.json"
         meta = {}

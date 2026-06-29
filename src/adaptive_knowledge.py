@@ -171,20 +171,32 @@ class AdaptiveKnowledgeStore:
             patterns = patterns[: self.max_patterns]
         self._data["discovered_patterns"] = patterns
 
-    def find_similar_patterns(self, features: dict, threshold: float = 0.75) -> list[dict]:
+    def find_similar_patterns(
+        self, features: dict, threshold: float = 0.75, limit: int = 0,
+    ) -> list[dict]:
         """البحث عن أنماط مشابهة بالتشابه الإحصائي."""
+        target = self._features_to_vector(features)
+        if len(target) == 0:
+            return []
         with self._lock:
-            target = self._features_to_vector(features)
-            results = []
-            for p in self._data.get("discovered_patterns", []):
-                pf = p.get("features", {})
-                vec = self._features_to_vector(pf)
-                if len(vec) == 0 or len(target) == 0:
-                    continue
-                sim = self._cosine_similarity(target, vec)
-                if sim >= threshold:
-                    results.append({**p, "similarity": round(sim, 3)})
-            return sorted(results, key=lambda x: x.get("similarity", 0), reverse=True)
+            pool = list(self._data.get("discovered_patterns", []))
+        if limit > 0 and len(pool) > limit * 3:
+            pool = sorted(
+                pool,
+                key=lambda p: (p.get("confidence", 0), p.get("occurrences", 0)),
+                reverse=True,
+            )[: limit * 3]
+        results = []
+        for p in pool:
+            pf = p.get("features", {})
+            vec = self._features_to_vector(pf)
+            if len(vec) == 0:
+                continue
+            sim = self._cosine_similarity(target, vec)
+            if sim >= threshold:
+                results.append({**p, "similarity": round(sim, 3)})
+        results.sort(key=lambda x: x.get("similarity", 0), reverse=True)
+        return results[:limit] if limit > 0 else results
 
     @staticmethod
     def _features_to_vector(features: dict) -> np.ndarray:

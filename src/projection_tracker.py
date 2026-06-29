@@ -500,7 +500,9 @@ class ProjectionTracker:
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
         result: Optional[str] = None,
-        limit: int = 100,
+        status: Optional[str] = None,
+        limit: int = 50,
+        offset: int = 0,
     ) -> dict:
         with self._lock:
             preds = list(self._data.get("predictions", []))
@@ -514,20 +516,33 @@ class ProjectionTracker:
             preds = [p for p in preds if p.get("timeframe") == timeframe]
         if result:
             preds = [p for p in preds if p.get("overall_result") == result]
+        if status:
+            preds = [p for p in preds if p.get("status") == status]
         if date_from:
             preds = [p for p in preds if (p.get("created_at") or "") >= date_from]
         if date_to:
             preds = [p for p in preds if (p.get("created_at") or "") <= date_to]
 
         preds.sort(key=lambda p: p.get("created_at", ""), reverse=True)
-        preds = preds[:limit]
+        total_count = len(preds)
+        limit = max(1, int(limit))
+        offset = max(0, int(offset))
+        page_preds = preds[offset:offset + limit]
+        total_pages = max(1, (total_count + limit - 1) // limit) if total_count else 1
 
         return {
-            "predictions": preds,
+            "predictions": page_preds,
             "improvements": improvements[-50:],
             "performance_timeline": timeline,
             "model_state": model_state,
             "summary": self._build_summary(preds, model_state),
+            "pagination": {
+                "total": total_count,
+                "offset": offset,
+                "limit": limit,
+                "page": (offset // limit) + 1 if total_count else 1,
+                "total_pages": total_pages,
+            },
         }
 
     def _build_summary(self, preds: list, model_state: dict) -> dict:
@@ -547,6 +562,48 @@ class ProjectionTracker:
             "model_wins": model_state.get("wins"),
             "model_losses": model_state.get("losses"),
         }
+
+    def delete_predictions(self, ids: list[str]) -> dict:
+        """حذف توقعات محددة بالمعرّف."""
+        if not ids:
+            return {"deleted": 0, "ids": []}
+        id_set = {i for i in ids if i}
+        with self._lock:
+            before = len(self._data.get("predictions", []))
+            self._data["predictions"] = [
+                p for p in self._data.get("predictions", []) if p.get("id") not in id_set
+            ]
+            deleted = before - len(self._data["predictions"])
+
+            active = self._data.get("active", {})
+            for key, val in list(active.items()):
+                if val.get("id") in id_set:
+                    del active[key]
+
+            self._data["performance_timeline"] = [
+                e for e in self._data.get("performance_timeline", [])
+                if e.get("prediction_id") not in id_set
+            ]
+            self._data["improvements"] = [
+                e for e in self._data.get("improvements", [])
+                if e.get("prediction_id") not in id_set
+            ]
+            self._save()
+        return {"deleted": deleted, "ids": list(id_set)}
+
+    def delete_all_predictions(self) -> dict:
+        """حذف جميع التوقعات."""
+        with self._lock:
+            count = len(self._data.get("predictions", []))
+            self._data["predictions"] = []
+            self._data["active"] = {}
+            self._data["performance_timeline"] = []
+            self._data["improvements"] = [
+                e for e in self._data.get("improvements", [])
+                if not e.get("prediction_id")
+            ]
+            self._save()
+        return {"deleted": count, "all": True}
 
     def get_performance_chart(self, days: int = 30) -> dict:
         with self._lock:

@@ -31,7 +31,7 @@ def add_technical_indicators(df: pd.DataFrame) -> pd.DataFrame:
     Returns:
         DataFrame مع إضافة أعمدة المؤشرات، مع حذف صفوف NaN
     """
-    df = df.copy()
+    df = dedupe_columns(df.copy())
 
     # ─── 1. المتوسطات المتحركة ─────────────────────────────
     df["EMA_9"]   = df["close"].ewm(span=9,   adjust=False).mean()
@@ -191,6 +191,35 @@ def create_training_labels(
     return df
 
 
+def dedupe_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """إزالة أعمدة مكررة — تسبب Series عند الوصول عبر row[col]."""
+    if df is None or not hasattr(df, "columns"):
+        return df
+    if df.columns.duplicated().any():
+        return df.loc[:, ~df.columns.duplicated(keep="last")].copy()
+    return df
+
+
+def row_scalar(row: pd.Series, key: str, default: float = 0.0) -> float:
+    """قيمة عددية واحدة من صف DataFrame (آمن مع أعمدة مكررة)."""
+    try:
+        val = row[key]
+    except (KeyError, TypeError):
+        return default
+    if isinstance(val, pd.Series):
+        val = val.iloc[-1]
+    try:
+        if pd.isna(val):
+            return default
+    except (TypeError, ValueError):
+        return default
+    return float(val)
+
+
+def row_scalar_bool(row: pd.Series, key: str, default: bool = False) -> bool:
+    return bool(row_scalar(row, key, default=1.0 if default else 0.0))
+
+
 def get_market_condition(df: pd.DataFrame, row: pd.Series | None = None) -> str:
     """
     تصنيف الحالة العامة للسوق بناءً على آخر شمعة مغلقة (أو row مُمرَّر).
@@ -198,23 +227,22 @@ def get_market_condition(df: pd.DataFrame, row: pd.Series | None = None) -> str:
     Returns:
         "trending_up" | "trending_down" | "ranging" | "volatile"
     """
+    df = dedupe_columns(df)
     if row is None:
         row = get_closed_candle_row(df)
 
     atr_idx = df.index.get_loc(row.name) if row.name in df.index else len(df) - 2
     atr_slice = df["ATR"].iloc[: atr_idx + 1]
-    atr_ma = atr_slice.rolling(50).mean().iloc[-1]
-    is_volatile = row["ATR"] > atr_ma * 1.5
-
-    if is_volatile:
+    atr_ma = float(atr_slice.rolling(50).mean().iloc[-1])
+    if row_scalar(row, "ATR") > atr_ma * 1.5:
         return "volatile"
 
-    if row["EMA_9"] > row["EMA_21"] > row["EMA_50"]:
+    ema9, ema21, ema50 = row_scalar(row, "EMA_9"), row_scalar(row, "EMA_21"), row_scalar(row, "EMA_50")
+    if ema9 > ema21 > ema50:
         return "trending_up"
-    elif row["EMA_9"] < row["EMA_21"] < row["EMA_50"]:
+    if ema9 < ema21 < ema50:
         return "trending_down"
-    else:
-        return "ranging"
+    return "ranging"
 
 
 # ─── مؤشرات متقدمة (دليل الترقيات) ───────────────────────
@@ -226,21 +254,24 @@ def detect_candle_patterns(df: pd.DataFrame) -> list:
     patterns = []
     c, p = df.iloc[-1], df.iloc[-2]
 
-    if c["close"] > p["open"] and c["open"] < p["close"]:
+    c_close, c_open = row_scalar(c, "close"), row_scalar(c, "open")
+    p_open, p_close = row_scalar(p, "open"), row_scalar(p, "close")
+    if c_close > p_open and c_open < p_close:
         patterns.append("Bullish Engulfing")
-    if c["close"] < p["open"] and c["open"] > p["close"]:
+    if c_close < p_open and c_open > p_close:
         patterns.append("Bearish Engulfing")
 
-    body = abs(c["close"] - c["open"])
-    lower_wick = min(c["open"], c["close"]) - c["low"]
+    c_high, c_low = row_scalar(c, "high"), row_scalar(c, "low")
+    body = abs(c_close - c_open)
+    lower_wick = min(c_open, c_close) - c_low
     if body > 0 and lower_wick > body * 2:
         patterns.append("Hammer/Pin Bar Bullish")
 
-    upper_wick = c["high"] - max(c["open"], c["close"])
+    upper_wick = c_high - max(c_open, c_close)
     if body > 0 and upper_wick > body * 2:
         patterns.append("Shooting Star Bearish")
 
-    rng = c["high"] - c["low"]
+    rng = c_high - c_low
     if rng > 0 and body < rng * 0.1:
         patterns.append("Doji — Indecision")
 

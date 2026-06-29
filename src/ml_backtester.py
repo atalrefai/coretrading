@@ -59,6 +59,22 @@ class MLBacktester:
         self.predictor = MLPredictorEngine.get(config)
         self._metrics = LLMBacktester.__new__(LLMBacktester)
         self._metrics.initial_capital = self.initial_capital
+        self.fast_mode = False
+        self.max_samples: Optional[int] = None
+        self.batch_ml = True
+        self.lightweight_context = False
+
+    def apply_run_profile(self, profile: dict) -> None:
+        self.step = int(profile.get("step", self.step))
+        self.start_idx = int(profile.get("start_idx", self.start_idx))
+        self.future_bars = int(profile.get("future_bars", self.future_bars))
+        self.max_samples = profile.get("max_samples")
+        self.fast_mode = bool(profile.get("fast_mode", self.fast_mode))
+        self.batch_ml = bool(profile.get("batch_ml", self.batch_ml))
+        self.lightweight_context = bool(profile.get("lightweight_context", self.lightweight_context))
+
+    def min_bars_after_indicators(self) -> int:
+        return self.start_idx + self.future_bars + self.step + 5
 
     def _simulate_trade(
         self, df: pd.DataFrame, entry_idx: int, signal: str,
@@ -118,7 +134,15 @@ class MLBacktester:
         if not self.predictor._sklearn_models and not self.predictor._deep_models:
             raise RuntimeError("فشل تدريب النماذج للـ backtest")
 
-    def run(self, df: pd.DataFrame, save: bool = True, skip_train_check: bool = False) -> dict:
+    def run(
+        self,
+        df: pd.DataFrame,
+        save: bool = True,
+        skip_train_check: bool = False,
+        on_progress: Optional[Any] = None,
+    ) -> dict:
+        from src.backtest_fast import build_sample_indices, live_preview
+
         if not skip_train_check:
             self._ensure_models(df)
 
@@ -128,22 +152,72 @@ class MLBacktester:
         trades: list[dict] = []
         equity_curve = [capital]
         end_idx = len(df) - self.future_bars - 1
-        indices = range(self.start_idx, end_idx, self.step)
+        indices = build_sample_indices(self.start_idx, end_idx, self.step, self.max_samples)
+        total = len(indices)
+        diag = {
+            "bars_total": len(df),
+            "sample_points": total,
+            "skipped_hold": 0,
+            "skipped_confidence": 0,
+            "skipped_zcte": 0,
+            "fast_mode": self.fast_mode,
+            "batch_ml": self.batch_ml,
+        }
+        mode_label = "سريع" if self.fast_mode else "كامل"
+        logger.info(f"ML Backtest {mode_label} على {total} نقطة...")
+        from src.backtest_html_report import build_trade_context
+        from datetime import datetime as _dt
+        run_started = _dt.now()
 
-        logger.info(f"ML Backtest على {len(list(indices))} نقطة...")
+        batch_preds: dict[int, dict] = {}
+        if self.batch_ml and self.predictor._sklearn_models:
+            batch_preds = self.predictor.predict_batch(df, indices)
 
-        for i in tqdm(indices, desc="ML Backtesting"):
+        for n, i in enumerate(tqdm(indices, desc="ML Backtesting")):
             row = df.iloc[i]
-            if pd.isna(row.get("ATR")) or float(row["ATR"]) <= 0:
+            if pd.isna(row.get("ATR")) or float(row.get("ATR") or 0) <= 0:
                 continue
 
-            slice_df = df.iloc[max(0, i - 250): i + 1]
-            pred = self.predictor.predict(row, slice_df)
+            if i in batch_preds:
+                pred = batch_preds[i]
+            else:
+                slice_df = df.iloc[max(0, i - 250): i + 1]
+                pred = self.predictor.predict(row, slice_df)
+
             signal = pred.get("signal", "HOLD")
             conf = float(pred.get("confidence", 0))
 
-            if signal == "HOLD" or conf < self.min_confidence:
+            if signal == "HOLD":
+                diag["skipped_hold"] += 1
                 continue
+            if conf < self.min_confidence:
+                diag["skipped_confidence"] += 1
+                continue
+
+            if self.config.get("zcte", {}).get("enabled"):
+                try:
+                    from src.indicators import get_market_condition
+                    from src.decision.zcte_backtest import gate_backtest_bar
+                    slice_df = df.iloc[max(0, i - 250): i + 1]
+                    cond = get_market_condition(slice_df)
+                    llm_stub = {"signal": signal, "confidence": round(conf * 10, 1) if conf <= 1 else conf}
+                    zcte_sig, zcte_skip = gate_backtest_bar(
+                        llm_stub,
+                        atie_report=None,
+                        row=row,
+                        df=slice_df,
+                        condition=cond,
+                        config=self.config,
+                        ml_signal=pred,
+                    )
+                    if zcte_skip:
+                        diag["skipped_zcte"] += 1
+                        continue
+                    signal = zcte_sig.get("signal", signal)
+                    zc = float(zcte_sig.get("confidence", conf) or 0)
+                    conf = zc / 10.0 if zc > 1 else zc
+                except Exception as zcte_err:  # noqa: BLE001
+                    logger.debug(f"ML ZCTE backtest: {zcte_err}")
 
             entry = float(row["close"])
             atr = float(row["ATR"])
@@ -162,6 +236,10 @@ class MLBacktester:
             max_dd = max(max_dd, dd)
             equity_curve.append(capital)
 
+            ctx = None
+            if not self.lightweight_context:
+                ctx = build_trade_context(df, i, "ml", ml_pred=pred)
+
             trades.append({
                 "time": str(df.index[i]),
                 "signal": signal,
@@ -174,13 +252,44 @@ class MLBacktester:
                 "profit": trade_result.get("profit", trade_result["pnl"]),
                 "result": trade_result["result"],
                 "bars": trade_result.get("bars", 0),
+                "context": ctx,
             })
 
+            if on_progress and (n % 5 == 0 or n == total - 1):
+                pct = 40 + int(55 * (n + 1) / max(total, 1))
+                preview = live_preview(trades, equity_curve, n + 1, total, fast_mode=self.fast_mode)
+                on_progress(
+                    pct,
+                    f"ML {n + 1}/{total} · {len(trades)} trades · WR {preview['win_rate']:.0f}%",
+                    preview,
+                )
+
+        diag["trades_taken"] = len(trades)
         metrics = self._metrics.calculate_advanced_metrics(trades, equity_curve)
         final_capital = equity_curve[-1] if equity_curve else self.initial_capital
         report = self._format_report(metrics, trades, equity_curve, max_dd, final_capital)
+        report["run_mode"] = "fast" if self.fast_mode else "full"
+        report["diagnostics"] = diag
+        from src.backtest_meta import build_run_meta, enrich_report_with_meta
+        run_meta = build_run_meta(
+            run_started=run_started,
+            run_finished=_dt.now(),
+            df=df,
+            indices=indices,
+            diagnostics=diag,
+            symbol=self.symbol,
+            timeframe=self.timeframe,
+            step=self.step,
+            engine="ml",
+        )
+        report = enrich_report_with_meta(report, run_meta)
         if save:
-            html_path = self._generate_html(metrics, trades, equity_curve)
+            from src.backtest_html_report import write_backtest_html
+            html_path = write_backtest_html(
+                self.output_dir, "ml_report", "ml", "ML Backtest — تقرير موسّع",
+                metrics, trades, equity_curve,
+                report_extra={"run_meta": run_meta, "diagnostics": diag},
+            )
             report["html_report"] = html_path
             self._save_report(report, trades)
         report["trades"] = trades
@@ -255,7 +364,12 @@ class MLBacktester:
         report["walk_forward"] = True
         report["segments"] = segments
         report["segment_count"] = len(segments)
-        html_path = self._generate_html(aggregate, all_trades, equity_curve, title="ML Walk-Forward")
+        from src.backtest_html_report import write_backtest_html
+        html_path = write_backtest_html(
+            self.output_dir, "ml_report", "ml", "ML Walk-Forward — تقرير موسّع",
+            aggregate, all_trades, equity_curve,
+            report_extra={"segments": segments, "walk_forward": True},
+        )
         report["html_report"] = html_path
         self._save_report(report, all_trades, prefix="ml_wf_backtest")
         report["trades"] = all_trades
@@ -291,6 +405,8 @@ class MLBacktester:
         path = os.path.join(self.output_dir, f"{prefix}_{ts}.json")
         save_data = {k: v for k, v in report.items() if k not in ("trades", "equity_curve")}
         save_data["trade_count"] = len(trades)
+        if hr := save_data.get("html_report"):
+            save_data["html_report"] = os.path.basename(str(hr).replace("\\", "/"))
         with open(path, "w", encoding="utf-8") as f:
             json.dump(save_data, f, ensure_ascii=False, indent=2, default=str)
         trades_path = os.path.join(self.output_dir, f"{prefix.replace('backtest', 'trades')}_{ts}.json")
@@ -332,11 +448,11 @@ Plotly.newPlot('equity-chart', [{{x: Array.from({{length:{len(equity_curve)}}}, 
 </script></body></html>"""
         with open(path, "w", encoding="utf-8") as f:
             f.write(html)
-        return path
+        return os.path.basename(path)
 
 
 class MLBacktestJob:
-    """تشغيل ML backtest في الخلفية."""
+    """تشغيل ML Backtest في خيط خلفي (متوازي)."""
 
     def __init__(self) -> None:
         self._thread: Optional[threading.Thread] = None
@@ -349,6 +465,7 @@ class MLBacktestJob:
             "started_at": None,
             "finished_at": None,
             "job_type": "ml_backtest",
+            "engine": "ml",
         }
 
     def get_status(self) -> dict:
@@ -362,10 +479,27 @@ class MLBacktestJob:
         config: dict,
         bars: Optional[int] = None,
         walk_forward: bool = False,
+        fast: bool = False,
+        config_path: str = "config.yaml",
     ) -> tuple[bool, str]:
         if self.state["running"]:
             return False, "ML Backtest قيد التشغيل"
 
+        self._thread = threading.Thread(
+            target=self._run,
+            args=(config, bars, walk_forward, fast),
+            daemon=True,
+            name="MLBacktestJob",
+        )
+        self._thread.start()
+        label = "سريع" if fast else "كامل"
+        return True, f"بدأ ML Backtest ({label})"
+
+    def _run(self, config: dict, bars: Optional[int], walk_forward: bool, fast: bool = False) -> None:
+        from src.thread_job import DictJobState
+        from src.worker_runner import run_ml_backtest
+
+        store = DictJobState(self.state)
         self.state.update({
             "running": True,
             "progress": 0,
@@ -376,85 +510,10 @@ class MLBacktestJob:
             "finished_at": None,
             "walk_forward": walk_forward,
         })
-        self._thread = threading.Thread(
-            target=self._run,
-            args=(config, bars, walk_forward),
-            daemon=True,
-            name="MLBacktestJob",
-        )
-        self._thread.start()
-        return True, "بدأ ML Backtest"
-
-    def _run(self, config: dict, bars: Optional[int], walk_forward: bool) -> None:
-        from src.data_fetcher import (
-            fetch_historical_data,
-            initialize_mt5,
-            shutdown_mt5,
-            validate_data_quality,
-        )
-        from src.indicators import add_technical_indicators, enrich_advanced_indicators
-        from src.credentials import get_mt5_password
-
-        trading = config.get("trading", {})
-        bt_cfg = config.get("backtesting", {})
-        ml_bt = config.get("ml_engine", {}).get("backtest", {})
-        mt5_cfg = config.get("mt5", {})
-        symbol = trading.get("symbol", "XAUUSD")
-        tf = trading.get("timeframe", "H1")
-        bars = bars or ml_bt.get("bars_history", bt_cfg.get("bars_history", 5000))
-
         try:
-            password = get_mt5_password(
-                mt5_cfg.get("password", ""),
-                use_keyring=config.get("security", {}).get("use_keyring", False),
-            )
-            if not initialize_mt5(
-                login=mt5_cfg.get("login", 0),
-                password=password,
-                server=mt5_cfg.get("server", ""),
-            ):
-                raise RuntimeError("فشل الاتصال بـ MT5")
+            run_ml_backtest(config, store, {"bars": bars, "walk_forward": walk_forward, "fast": fast})
+        except Exception as exc:  # noqa: BLE001
+            if self.state.get("running"):
+                store.finish(error=str(exc), message=f"فشل: {exc}")
 
-            self.state["message"] = "جلب البيانات..."
-            self.state["progress"] = 15
-            df = fetch_historical_data(symbol, tf, bars=bars)
-            if not validate_data_quality(df, min_bars=300):
-                raise RuntimeError("جودة البيانات غير كافية")
 
-            df = add_technical_indicators(df)
-            df = enrich_advanced_indicators(df)
-
-            from src.ml_features import apply_ml_feature_pipeline
-            from src.external_data import ExternalDataFetcher
-            ext = ExternalDataFetcher(config)
-            dxy = ext.fetch_dxy_series(len(df))
-            spot = float(df["close"].iloc[-1]) if len(df) else 0.0
-            gc_spread = ext.fetch_gc_spot_spread(spot) if spot > 0 else None
-            gc_series = ext.fetch_gc_spread_series(len(df), df["close"])
-            df = apply_ml_feature_pipeline(
-                df, config=config, dxy_series=dxy, gc_spread=gc_spread,
-                gc_spread_series=gc_series, symbol=symbol, timeframe=tf,
-            )
-
-            backtester = MLBacktester(config)
-            self.state["message"] = "ML Walk-Forward..." if walk_forward else "ML Backtest..."
-            self.state["progress"] = 40
-
-            if walk_forward:
-                report = backtester.run_with_walk_forward(df)
-            else:
-                report = backtester.run(df)
-
-            self.state["progress"] = 100
-            self.state["message"] = "اكتمل"
-            self.state["result"] = {
-                k: v for k, v in report.items() if k not in ("trades", "equity_curve")
-            }
-        except Exception as e:
-            logger.exception(f"ML Backtest فشل: {e}")
-            self.state["error"] = str(e)
-            self.state["message"] = f"فشل: {e}"
-        finally:
-            shutdown_mt5()
-            self.state["running"] = False
-            self.state["finished_at"] = datetime.now().isoformat()

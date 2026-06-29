@@ -174,6 +174,7 @@ class TradingBot:
                     max_tokens=model_cfg.get("max_tokens", 500),
                     analysis_max_tokens=model_cfg.get("analysis_max_tokens"),
                     explain_max_tokens=model_cfg.get("explain_max_tokens", 100),
+                    analysis_temperature=model_cfg.get("analysis_temperature"),
                     use_few_shot=model_cfg.get("use_few_shot", False),
                 )
 
@@ -282,6 +283,7 @@ class TradingBot:
 
                     llm_signal = dict(signal)
                     vision_signal = None
+                    ml_signal = None
                     if config.get("chart_vision_engine", {}).get("enabled", True):
                         try:
                             from src.chart_vision_engine import ChartVisionEngine
@@ -297,7 +299,38 @@ class TradingBot:
                         except Exception as ve:  # noqa: BLE001
                             logger.debug(f"Bot vision: {ve}")
 
-                    if atie_report.get("enabled"):
+                    if config.get("zcte", {}).get("enabled"):
+                        from types import SimpleNamespace
+                        from src.decision_engine import finalize_decision, should_allow_auto_trade
+                        try:
+                            from src.ml_predictor import MLPredictorEngine
+                            ml_signal = MLPredictorEngine.get(config).predict(df, row)
+                        except Exception:  # noqa: BLE001
+                            ml_signal = None
+                        snap_obj = SimpleNamespace(
+                            df=df, row=row, condition=condition, session=session,
+                            symbol=symbol, timeframe=tf, tick={}, quality_ok=True,
+                            bar_time=str(df.index[-2]) if len(df) > 1 else "",
+                        )
+                        signal, decision_meta = finalize_decision(
+                            llm_signal=llm_signal,
+                            atie_report=atie_report,
+                            snapshot=snap_obj,
+                            config=config,
+                            ml_signal=ml_signal,
+                            vision_signal=vision_signal,
+                            row=row,
+                            df=df,
+                            condition=condition,
+                            session=session,
+                            mtf_data=mtf_data,
+                        )
+                        from src.analysis_pipeline import _enrich_signal_from_atie
+                        if atie_report.get("enabled"):
+                            signal = _enrich_signal_from_atie(signal, atie_report)
+                            signal["_atie_report"] = atie_report
+                        self.state["decision_meta"] = decision_meta
+                    elif atie_report.get("enabled"):
                         from src.signal_fusion import fuse_signals
                         signal = fuse_signals(
                             llm_signal, atie_report,
@@ -322,6 +355,16 @@ class TradingBot:
                     executor.manage_open_positions(float(row["ATR"]))
 
                     if signal["signal"] != "HOLD":
+                        if config.get("zcte", {}).get("enabled"):
+                            from src.decision_engine import should_allow_auto_trade
+                            allowed, block_reason = should_allow_auto_trade(
+                                signal, self.state.get("decision_meta"), config,
+                            )
+                            if not allowed:
+                                self.state["last_trade_result"] = {
+                                    "success": False, "reason": block_reason, "signal": signal,
+                                }
+                                continue
                         snap = {c: float(row[c]) for c in row.index if isinstance(row[c], (int, float))}
                         trade_result = executor.execute_signal(
                             signal, risk_percent=risk_pct,
@@ -358,7 +401,7 @@ class TradingBot:
 
 
 class BacktestJob:
-    """تشغيل backtest في الخلفية."""
+    """تشغيل LLM Backtest في خيط خلفي (متوازي مع ML/ATIE)."""
 
     def __init__(self) -> None:
         self._thread: Optional[threading.Thread] = None
@@ -366,6 +409,7 @@ class BacktestJob:
             "running": False, "progress": 0, "message": "",
             "result": None, "error": None,
             "started_at": None, "finished_at": None,
+            "job_type": "llm_backtest", "engine": "llm",
         }
 
     def get_status(self) -> dict:
@@ -374,117 +418,58 @@ class BacktestJob:
     def is_running(self) -> bool:
         return bool(self.state["running"])
 
-    def start(self, config: dict, bars: Optional[int] = None,
-              capital: Optional[float] = None, walk_forward: bool = False) -> tuple[bool, str]:
+    def start(
+        self,
+        config: dict,
+        bars: Optional[int] = None,
+        capital: Optional[float] = None,
+        walk_forward: bool = False,
+        fast: bool = False,
+        config_path: str = "config.yaml",
+    ) -> tuple[bool, str]:
         if self.state["running"]:
-            return False, "Backtest قيد التشغيل"
+            return False, "Backtest LLM قيد التشغيل"
 
-        self.state.update({
-            "running": True, "progress": 0, "message": "جاري التحضير...",
-            "result": None, "error": None,
-            "started_at": datetime.now().isoformat(), "finished_at": None,
-        })
         self._thread = threading.Thread(
             target=self._run,
-            args=(config, bars, capital, walk_forward),
-            daemon=True, name="BacktestJob",
+            args=(config, bars, capital, walk_forward, fast),
+            daemon=True,
+            name="BacktestJob",
         )
         self._thread.start()
-        return True, "بدأ الاختبار الخلفي"
+        label = "سريع" if fast else "كامل"
+        return True, f"بدأ الاختبار الخلفي LLM ({label})"
 
-    def _run(self, config: dict, bars: Optional[int], capital: Optional[float], walk_forward: bool) -> None:
-        from src.backtester import LLMBacktester
-        from src.data_fetcher import fetch_historical_data, initialize_mt5, shutdown_mt5, validate_data_quality
-        from src.indicators import add_technical_indicators, enrich_advanced_indicators
-        from src.trading_llm import TradingLLM
-        from src.trade_memory import TradeMemoryEngine
-        from src.economic_calendar import EconomicCalendar
-        from src.credentials import get_mt5_password
+    def _run(
+        self,
+        config: dict,
+        bars: Optional[int],
+        capital: Optional[float],
+        walk_forward: bool,
+        fast: bool = False,
+    ) -> None:
+        from src.thread_job import DictJobState
+        from src.worker_runner import run_llm_backtest
 
-        trading = config.get("trading", {})
-        bt_cfg = config.get("backtesting", {})
-        mt5_cfg = config.get("mt5", {})
-        symbol = trading.get("symbol", "XAUUSD")
-        tf = trading.get("timeframe", "H1")
-        bars = bars or bt_cfg.get("bars_history", 5000)
-        capital = capital or bt_cfg.get("initial_capital", 1000.0)
-
+        store = DictJobState(self.state)
+        self.state.update({
+            "running": True,
+            "progress": 0,
+            "message": "جاري التحضير...",
+            "result": None,
+            "error": None,
+            "started_at": datetime.now().isoformat(),
+            "finished_at": None,
+        })
         try:
-            password = get_mt5_password(
-                mt5_cfg.get("password", ""),
-                use_keyring=config.get("security", {}).get("use_keyring", True),
-            )
-            if not initialize_mt5(login=mt5_cfg.get("login", 0), password=password, server=mt5_cfg.get("server", "")):
-                raise RuntimeError("فشل الاتصال بـ MT5")
+            run_llm_backtest(config, store, {
+                "bars": bars,
+                "capital": capital,
+                "walk_forward": walk_forward,
+                "fast": fast,
+            })
+        except Exception as exc:  # noqa: BLE001
+            if self.state.get("running"):
+                store.finish(error=str(exc), message=f"فشل: {exc}")
 
-            self.state["message"] = "جلب البيانات..."
-            self.state["progress"] = 10
-            df = fetch_historical_data(symbol, tf, bars=bars)
-            if not validate_data_quality(df):
-                raise RuntimeError("جودة البيانات غير كافية")
 
-            df = add_technical_indicators(df)
-            df = enrich_advanced_indicators(df)
-
-            model_cfg = config.get("model", {})
-            model = TradingLLM(
-                model_path=model_cfg.get("path", "./models/model.gguf"),
-                n_gpu_layers=model_cfg.get("n_gpu_layers", 0),
-                n_ctx=model_cfg.get("n_ctx", 4096),
-                n_threads=model_cfg.get("n_threads", 8),
-                n_batch=model_cfg.get("n_batch", 512),
-                temperature=model_cfg.get("temperature", 0.1),
-                max_tokens=model_cfg.get("max_tokens", 500),
-                analysis_max_tokens=model_cfg.get("analysis_max_tokens"),
-                explain_max_tokens=model_cfg.get("explain_max_tokens", 100),
-            )
-
-            backtester = LLMBacktester(
-                model=model, initial_capital=capital,
-                risk_per_trade=trading.get("risk_percent", 1.0),
-                min_confidence=trading.get("min_confidence", 7),
-                start_idx=bt_cfg.get("start_idx", 50),
-                future_bars=bt_cfg.get("future_bars", 10),
-                step=bt_cfg.get("step", 5),
-                symbol=symbol,
-                trade_memory=TradeMemoryEngine(),
-                calendar=EconomicCalendar(),
-            )
-
-            self.state["message"] = "تشغيل Backtest..."
-            self.state["progress"] = 40
-
-            from src.ml_backtester import _bars_per_day
-
-            if walk_forward:
-                wf = backtester.run_with_walk_forward(
-                    df,
-                    window_days=bt_cfg.get("window_days", 30),
-                    test_days=bt_cfg.get("test_days", 7),
-                    bars_per_day=_bars_per_day(tf),
-                )
-                report = {
-                    "backtest_type": "llm_walk_forward",
-                    "walk_forward": True,
-                    "segment_count": wf.get("segment_count", 0),
-                    "segments": wf.get("segments", []),
-                }
-                if wf.get("segments"):
-                    avg_wr = np.mean([s.get("metrics", {}).get("win_rate", 0) for s in wf["segments"]])
-                    avg_sharpe = np.mean([s.get("metrics", {}).get("sharpe_ratio", 0) for s in wf["segments"]])
-                    report["نسبة الربح %"] = f"{avg_wr:.1f}%"
-                    report["Sharpe Ratio"] = f"{avg_sharpe:.2f}"
-                backtester._save_report(report)
-            else:
-                report = backtester.run(df)
-
-            self.state["progress"] = 100
-            self.state["message"] = "اكتمل"
-            self.state["result"] = {k: v for k, v in report.items() if k not in ("trades", "equity_curve")}
-        except Exception as e:
-            self.state["error"] = str(e)
-            self.state["message"] = f"فشل: {e}"
-        finally:
-            shutdown_mt5()
-            self.state["running"] = False
-            self.state["finished_at"] = datetime.now().isoformat()

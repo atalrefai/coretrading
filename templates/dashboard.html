@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>منظومة التداول الذكي — لوحة التحكم</title>
   <link rel="icon" type="image/png" href="/static/img/organization-logo.png">
-  <link rel="stylesheet" href="/static/css/dashboard.css?v=20260628nav1">
+  <link rel="stylesheet" href="/static/css/dashboard.css?v=20260628nav4">
   <script src="https://cdn.plot.ly/plotly-2.27.0.min.js"></script>
 </head>
 <body>
@@ -37,25 +37,6 @@
     <button class="tab-btn" data-tab="projection-history">سجل التوقعات</button>
     <button class="tab-btn" data-tab="logs">السجلات</button>
   </nav>
-
-  <div class="topnav-actions">
-    <button class="btn btn-toggle btn-toggle-off" id="btn-toggle-auto-trade" data-running="false" title="تفعيل/تعطيل التداول الآلي (Demo)">
-      تفعيل التداول الآلي
-    </button>
-    <button class="btn btn-secondary btn-sm" id="btn-navbar-ml-train" data-training="false" title="بدء تدريب نماذج ML">تدريب الآن</button>
-    <button class="btn btn-secondary btn-sm" id="btn-news-panel" data-visible="true" title="إخفاء/إظهار لوحة الأخبار">إخفاء الأخبار</button>
-    <button type="button" id="badge-news-run" class="badge badge-click err" title="تحليل الأخبار متوقف — انقر للتشغيل الدوري">News: off</button>
-    <button class="btn btn-secondary btn-sm" id="btn-logout" title="تسجيل الخروج">خروج</button>
-    <button class="btn btn-primary btn-sm" id="btn-auto-analysis" title="تحليل تلقائي فوري">تحليل تلقائي</button>
-    <button class="btn-icon" id="btn-mt5-settings" title="إعدادات MT5">
-      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/><circle cx="12" cy="10" r="3"/></svg>
-    </button>
-    <button type="button" id="badge-analyze-run" class="badge badge-click info" title="تشغيل مستمر — تحليل السوق (Analyze). انقر للتشغيل أو إعادة المحاولة">Analyze: off</button>
-    <button type="button" id="badge-atie-run" class="badge badge-click info" title="ATIE — انقر للتحقق والتشغيل المستمر">ATIE: off</button>
-    <span id="badge-mt5" class="badge warn">MT5</span>
-    <span id="badge-model" class="badge warn">Model</span>
-    <span id="badge-bot" class="badge info">Bot: متوقف</span>
-  </div>
 </header>
 
 <div class="app-shell" id="app-shell">
@@ -101,6 +82,61 @@
         <div class="monitor-logs scroll-themed" id="mon-logs">جاري التحميل...</div>
       </div>
     </div>
+  </aside>
+
+  <!-- ═══ Navbar Actions — شريط أيقونات (يمين Model Live Monitor) ═══ -->
+  <aside class="nav-actions-rail" id="nav-actions-rail" aria-label="إجراءات سريعة">
+    <button type="button" class="nav-rail-btn" id="btn-toggle-auto-trade" data-running="false" aria-label="تفعيل التداول الآلي (Demo)">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polygon points="8,5 19,12 8,19"/></svg>
+      <span class="nav-rail-tip" role="tooltip">تفعيل التداول الآلي (Demo)</span>
+    </button>
+    <button type="button" class="nav-rail-btn" id="btn-navbar-ml-train" data-training="false" aria-label="بدء تدريب نماذج ML">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M9 9h6v6H9z"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M1 9h3M1 15h3M20 9h3M20 15h3"/></svg>
+      <span class="nav-rail-tip" role="tooltip">بدء تدريب نماذج ML</span>
+    </button>
+    <button type="button" class="nav-rail-btn" id="btn-news-panel" data-visible="true" aria-label="إخفاء لوحة الأخبار">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
+      <span class="nav-rail-tip" role="tooltip">إخفاء لوحة الأخبار</span>
+    </button>
+    <button type="button" class="nav-rail-btn state-err" id="badge-news-run" aria-label="تحليل الأخبار متوقف">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 4h16v12H4z"/><path d="M8 20h8M12 16v4"/></svg>
+      <span class="nav-rail-tip" role="tooltip">تحليل الأخبار متوقف — انقر للتشغيل الدوري</span>
+    </button>
+    <span class="nav-rail-divider" aria-hidden="true"></span>
+    <button type="button" class="nav-rail-btn nav-rail-btn-primary" id="btn-auto-analysis" aria-label="تحليل تلقائي فوري">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>
+      <span class="nav-rail-tip" role="tooltip">تحليل تلقائي فوري</span>
+    </button>
+    <button type="button" class="nav-rail-btn state-info" id="badge-analyze-run" aria-label="Analyze متوقف">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 14l4-4 4 4 5-6"/></svg>
+      <span class="nav-rail-tip" role="tooltip">Analyze متوقف — انقر للتشغيل المستمر</span>
+    </button>
+    <button type="button" class="nav-rail-btn state-info" id="badge-atie-run" aria-label="ATIE متوقف">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 2l2.4 7.4H22l-6.2 4.5 2.4 7.4L12 17l-6.2 4.3 2.4-7.4L2 9.4h7.6z"/></svg>
+      <span class="nav-rail-tip" role="tooltip">ATIE متوقف — انقر للتحقق والتشغيل</span>
+    </button>
+    <span class="nav-rail-divider" aria-hidden="true"></span>
+    <button type="button" class="nav-rail-btn" id="btn-mt5-settings" aria-label="إعدادات MT5">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/><circle cx="12" cy="10" r="3"/></svg>
+      <span class="nav-rail-tip" role="tooltip">إعدادات MT5</span>
+    </button>
+    <span class="nav-rail-status state-warn" id="badge-mt5" aria-label="MT5">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M10 13a5 5 0 0 1 7 0"/><path d="M12 17v4"/><path d="M8 21h8"/><rect x="2" y="3" width="20" height="14" rx="2"/></svg>
+      <span class="nav-rail-tip" role="tooltip">MT5</span>
+    </span>
+    <span class="nav-rail-status state-warn" id="badge-model" aria-label="Model">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M9 9h6v6H9z"/></svg>
+      <span class="nav-rail-tip" role="tooltip">Model</span>
+    </span>
+    <span class="nav-rail-status state-info" id="badge-bot" aria-label="Bot متوقف">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="5" y="8" width="14" height="12" rx="2"/><path d="M12 8V5"/><circle cx="9" cy="13" r="1"/><circle cx="15" cy="13" r="1"/><path d="M9 17h6"/></svg>
+      <span class="nav-rail-tip" role="tooltip">Bot: متوقف</span>
+    </span>
+    <span class="nav-rail-divider" aria-hidden="true"></span>
+    <button type="button" class="nav-rail-btn" id="btn-logout" aria-label="تسجيل الخروج">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="M16 17l5-5-5-5"/><path d="M21 12H9"/></svg>
+      <span class="nav-rail-tip" role="tooltip">تسجيل الخروج</span>
+    </button>
   </aside>
 
   <div class="app-main-col">
@@ -296,6 +332,13 @@
             <div id="overview-analyze-summary" class="analyze-summary empty">
               <p class="muted">اضغط <strong>تحليل فوري</strong> لتشغيل التحليل الكامل (LLM + ATIE)</p>
             </div>
+            <div id="zcte-decision-panel-overview" class="zcte-decision-panel" hidden>
+              <div class="panel-title zcte-panel-title">ZCTE — قرار موحّد</div>
+              <div id="zcte-decision-summary-overview" class="zcte-summary"></div>
+              <div id="zcte-decision-axes-overview" class="zcte-axes"></div>
+              <div id="zcte-decision-engines-overview" class="zcte-engines"></div>
+              <div id="zcte-decision-rationale-overview" class="zcte-rationale"></div>
+            </div>
             <div id="overview-decisions" class="decision-comparison grid grid-2" style="margin-top:1rem;display:none">
               <div class="decision-card">
                 <div class="decision-card-header">
@@ -353,6 +396,24 @@
             <div id="overview-future-empty" class="overview-insights-empty muted">
               <p class="xs">شغّل <strong>تحليل فوري</strong> لعرض توقعات ML والشذوذ والتحليل المستقبلي</p>
             </div>
+          </div>
+        </div>
+
+        <div class="glass-panel overview-row-full" id="overview-engines-summary-panel">
+          <div class="panel-title">أهم الاستنتاجات والقيم
+            <span class="muted xs">تحليل السوق · ATIE · ML</span>
+          </div>
+          <div class="overview-engines-grid" id="overview-engines-summary">
+            <p class="muted xs overview-engines-empty">شغّل <strong>تحليل فوري</strong> لعرض أهم القيم من المحاور الثلاثة</p>
+          </div>
+        </div>
+
+        <div class="glass-panel overview-row-full" id="overview-vision-summary-panel">
+          <div class="panel-title">ملخص الرؤية الحاسوبية
+            <span class="muted xs">Chart Vision · MT5 مباشر</span>
+          </div>
+          <div id="overview-vision-summary" class="overview-vision-summary">
+            <p class="muted xs overview-engines-empty">شغّل <strong>تحليل فوري</strong> أو <strong>تحديث من MT5</strong> في تبويب الرؤية الحاسوبية</p>
           </div>
         </div>
 
@@ -430,6 +491,14 @@
               </details>
               <div id="analysis-signal-cards" class="signal-cards-grid"></div>
               <div id="analysis-trade-result" class="trade-result-box" style="display:none;margin-top:1rem"></div>
+              <div id="zcte-decision-panel" class="zcte-decision-panel" hidden>
+                <div class="panel-title zcte-panel-title">أساس اتخاذ القرار — ZCTE</div>
+                <p class="muted xs zcte-panel-sub">يظهر عند تفعيل التداول الآلي — تفاصيل على أي أساس اتُخذ القرار</p>
+                <div id="zcte-decision-summary" class="zcte-summary"></div>
+                <div id="zcte-decision-axes" class="zcte-axes"></div>
+                <div id="zcte-decision-engines" class="zcte-engines"></div>
+                <div id="zcte-decision-rationale" class="zcte-rationale"></div>
+              </div>
               <details class="analysis-raw-details" style="margin-top:1rem">
                 <summary class="muted xs">تفاصيل تقنية (JSON)</summary>
                 <pre id="analysis-raw" class="prompt-preview xs"></pre>
@@ -483,6 +552,18 @@
         <div id="atie-decision-votes" style="margin-top:.75rem"></div>
       </div>
       <div class="grid grid-3" id="intelligence-stats"></div>
+
+      <div class="glass-panel zcte-reliability-panel" id="zcte-reliability-panel" style="margin-top:1rem" hidden>
+        <div class="panel-header">
+          <div class="panel-title">ZCTE — الموثوقية والظل</div>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-zcte">تحديث</button>
+        </div>
+        <div id="zcte-wait-banner" class="zcte-wait-banner muted xs" hidden></div>
+        <div id="zcte-shadow-stats" class="zcte-shadow-grid"></div>
+        <div id="zcte-reliability-table" class="zcte-engines"></div>
+        <div id="zcte-experts-list" class="zcte-axes" style="margin-top:.5rem"></div>
+        <div id="zcte-walk-forward" class="muted xs" style="margin-top:.5rem"></div>
+      </div>
 
       <div class="glass-panel" id="atie-workflow-panel" style="margin-top:1rem">
         <div class="panel-title">مسار التحليل <span class="muted xs" id="atie-progress-label">—</span></div>
@@ -778,6 +859,12 @@
             <div><span class="muted xs">آخر إشارة</span><br><strong id="bot-last-signal">—</strong></div>
           </div>
           <p class="form-status" id="bot-trade-result" style="display:none;margin-top:1rem"></p>
+          <div id="zcte-decision-panel-trading" class="zcte-decision-panel" hidden style="margin-top:1rem">
+            <div class="panel-title zcte-panel-title">أساس اتخاذ القرار — ZCTE</div>
+            <div id="zcte-decision-summary-trading" class="zcte-summary"></div>
+            <div id="zcte-decision-engines-trading" class="zcte-engines"></div>
+            <div id="zcte-decision-rationale-trading" class="zcte-rationale"></div>
+          </div>
           <p class="form-status err show" id="bot-error" style="display:none;margin-top:1rem"></p>
         </div>
         <div class="glass-panel">
@@ -900,21 +987,23 @@
     <section id="tab-backtests" class="tab-panel">
       <div class="panel-header">
         <h2>الاختبار الخلفي</h2>
-        <p class="muted xs panel-subtitle">LLM (بطيء) · ML (سريع) · ATIE (طبقات) · Walk-Forward</p>
+        <p class="muted xs panel-subtitle">LLM (بطيء) · ML (سريع) · ATIE · ⚡ وضع سريع للمعاينة · Walk-Forward</p>
       </div>
 
       <div class="grid grid-3" style="margin-bottom:1rem">
         <div class="glass-panel">
           <div class="panel-title">Backtest LLM <span class="muted xs">(GGUF)</span></div>
-          <div class="actions" style="margin-top:.5rem">
+          <div class="actions" style="margin-top:.5rem;flex-wrap:wrap;gap:.4rem">
             <button class="btn btn-primary" id="btn-run-backtest">تشغيل LLM</button>
+            <button class="btn btn-accent" id="btn-run-backtest-fast" title="عيّنة أصغر + prompt مختصر">⚡ LLM سريع</button>
             <button class="btn btn-secondary" id="btn-run-walkforward">Walk-Forward LLM</button>
           </div>
         </div>
         <div class="glass-panel">
           <div class="panel-title">Backtest ML <span class="muted xs">(sklearn / LSTM / CNN)</span></div>
-          <div class="actions" style="margin-top:.5rem">
+          <div class="actions" style="margin-top:.5rem;flex-wrap:wrap;gap:.4rem">
             <button class="btn btn-primary" id="btn-run-ml-backtest">تشغيل ML</button>
+            <button class="btn btn-accent" id="btn-run-ml-backtest-fast" title="تنبؤ دفعي + عيّنة أصغر">⚡ ML سريع</button>
             <button class="btn btn-secondary" id="btn-run-ml-walkforward">Walk-Forward ML</button>
           </div>
         </div>
@@ -929,11 +1018,26 @@
 
       <div class="actions" style="margin-bottom:1rem">
         <button class="btn btn-secondary" onclick="loadBacktests()">تحديث النتائج</button>
+        <button class="btn btn-secondary" id="btn-delete-all-backtests" type="button">حذف كل النتائج</button>
       </div>
       <div class="glass-panel" id="backtest-progress-panel" style="display:none;margin-bottom:1rem">
         <div class="panel-title">تقدم Backtest</div>
-        <div class="progress-bar"><div class="progress-fill" id="backtest-progress-fill" style="width:0%"></div></div>
-        <p class="muted" id="backtest-progress-msg">—</p>
+        <div id="backtest-live-preview" class="backtest-live-preview" style="display:none;margin-bottom:.75rem"></div>
+        <div class="backtest-engine-progress" id="backtest-progress-llm" style="display:none;margin-bottom:.75rem">
+          <div class="xs muted" style="margin-bottom:.25rem">LLM</div>
+          <div class="progress-bar"><div class="progress-fill" id="backtest-progress-fill-llm" style="width:0%"></div></div>
+          <p class="muted xs" id="backtest-progress-msg-llm">—</p>
+        </div>
+        <div class="backtest-engine-progress" id="backtest-progress-ml" style="display:none;margin-bottom:.75rem">
+          <div class="xs muted" style="margin-bottom:.25rem">ML</div>
+          <div class="progress-bar"><div class="progress-fill" id="backtest-progress-fill-ml" style="width:0%"></div></div>
+          <p class="muted xs" id="backtest-progress-msg-ml">—</p>
+        </div>
+        <div class="backtest-engine-progress" id="backtest-progress-atie" style="display:none">
+          <div class="xs muted" style="margin-bottom:.25rem">ATIE</div>
+          <div class="progress-bar"><div class="progress-fill" id="backtest-progress-fill-atie" style="width:0%"></div></div>
+          <p class="muted xs" id="backtest-progress-msg-atie">—</p>
+        </div>
       </div>
       <div id="backtests-list"></div>
       <div class="glass-panel" style="margin-top:1rem;display:none" id="backtest-wf-card">
@@ -972,9 +1076,25 @@
           <button class="btn btn-secondary" onclick="loadConfig()">إعادة تحميل</button>
         </div>
       </div>
-      <div class="glass-panel">
-        <textarea class="config-editor" id="config-editor" spellcheck="false"></textarea>
-        <p class="form-status" id="config-save-status"></p>
+      <div class="settings-layout">
+        <nav class="settings-nav scroll-themed" id="settings-nav" aria-label="أقسام الإعدادات"></nav>
+        <div class="settings-main">
+          <div class="settings-toolbar">
+            <div class="settings-toolbar-main">
+              <input type="search" id="settings-search" class="settings-search" placeholder="بحث في الإعدادات..." aria-label="بحث في الإعدادات">
+            </div>
+            <label class="settings-advanced-toggle">
+              <input type="checkbox" id="settings-advanced-toggle">
+              <span>محرر JSON متقدم</span>
+            </label>
+          </div>
+          <div id="settings-forms" class="settings-forms"></div>
+          <div id="settings-json-wrap" class="settings-json-wrap glass-panel" hidden>
+            <p class="muted xs settings-json-hint">للمستخدمين المتقدمين — تحرير JSON مباشرة. تأكد من صحة الصيغة قبل الحفظ.</p>
+            <textarea class="config-editor" id="config-editor" spellcheck="false"></textarea>
+          </div>
+          <p class="form-status" id="config-save-status"></p>
+        </div>
       </div>
     </section>
 
@@ -1035,18 +1155,9 @@
           <div id="memory-rules"></div>
         </div>
       </div>
-      <div class="grid grid-2" style="margin-top:1rem">
-        <div class="glass-panel">
-          <div class="panel-title">صفقات مفتوحة في الذاكرة</div>
-          <div class="table-wrap" id="memory-open-trades"></div>
-        </div>
-        <div class="glass-panel">
-          <div class="panel-title">إعدادات Telegram</div>
-          <div class="form-group"><label>مفعّل</label><input type="checkbox" id="tg-enabled"></div>
-          <div class="form-group"><label>Token</label><input type="text" id="tg-token" placeholder="Bot Token"></div>
-          <div class="form-group"><label>Chat ID</label><input type="text" id="tg-chat" placeholder="Chat ID"></div>
-          <button class="btn btn-primary btn-sm" onclick="saveTelegram()">حفظ</button>
-        </div>
+      <div class="glass-panel" style="margin-top:1rem">
+        <div class="panel-title">صفقات مفتوحة في الذاكرة</div>
+        <div class="table-wrap" id="memory-open-trades"></div>
       </div>
       <div class="glass-panel" style="margin-top:1rem">
         <div class="panel-title">سجل الصفقات المغلقة</div>
@@ -1107,9 +1218,14 @@
         <div class="glass-panel">
           <div class="panel-title">الإشعارات (Telegram)</div>
           <div id="monitor-notify-panel" class="monitor-detail-panel"><p class="muted">—</p></div>
-          <div class="actions" style="margin-top:.75rem">
-            <button type="button" class="btn btn-primary btn-xs" id="monitor-telegram-test">اختبار Telegram</button>
-            <button class="btn btn-secondary btn-xs" onclick="switchToTab('memory')">إعداد Telegram</button>
+          <div class="telegram-settings-form" style="margin-top:.75rem">
+            <div class="form-group"><label>مفعّل</label><input type="checkbox" id="tg-enabled"></div>
+            <div class="form-group"><label>Token</label><input type="text" id="tg-token" placeholder="Bot Token" autocomplete="off"></div>
+            <div class="form-group"><label>Chat ID</label><input type="text" id="tg-chat" placeholder="Chat ID" autocomplete="off"></div>
+            <div class="actions">
+              <button type="button" class="btn btn-primary btn-sm" onclick="saveTelegram()">حفظ</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="monitor-telegram-test">اختبار Telegram</button>
+            </div>
           </div>
         </div>
       </div>
@@ -1353,10 +1469,11 @@
           <label>النتيجة
             <select id="filter-result">
               <option value="">الكل</option>
-              <option value="win">رابح</option>
-              <option value="loss">خاسر</option>
-              <option value="partial">جزئي</option>
               <option value="pending">معلّق</option>
+              <option value="partial">جزئي</option>
+              <option value="win">كامل (رابح)</option>
+              <option value="loss">خاسر</option>
+              <option value="evaluated">مُقيَّم</option>
             </select>
           </label>
           <button type="button" class="btn btn-primary btn-xs" id="btn-apply-filters">تطبيق</button>
@@ -1376,11 +1493,26 @@
       </section>
 
       <section class="glass-panel ph-table-panel">
-        <div class="panel-title">سجل التوقعات التفصيلي</div>
+        <div class="ph-table-header">
+          <div class="panel-title">سجل التوقعات التفصيلي</div>
+          <div class="ph-table-actions">
+            <button type="button" class="btn btn-xs btn-secondary" id="ph-btn-delete-selected" disabled title="حذف العناصر المحدّدة">حذف المحدّد</button>
+            <button type="button" class="btn btn-xs btn-danger" id="ph-btn-delete-all" title="حذف جميع التوقعات">حذف الكل</button>
+          </div>
+        </div>
+        <div class="ph-table-filters" id="ph-table-filters" role="group" aria-label="فلترة النتائج">
+          <button type="button" class="ph-filter-chip active" data-filter="" data-filter-type="">الكل</button>
+          <button type="button" class="ph-filter-chip" data-filter="pending" data-filter-type="result">معلّق</button>
+          <button type="button" class="ph-filter-chip" data-filter="partial" data-filter-type="result">جزئي</button>
+          <button type="button" class="ph-filter-chip" data-filter="win" data-filter-type="result">كامل</button>
+          <button type="button" class="ph-filter-chip" data-filter="loss" data-filter-type="result">خاسر</button>
+          <button type="button" class="ph-filter-chip" data-filter="evaluated" data-filter-type="status">مُقيَّم</button>
+        </div>
         <div class="ph-table-wrap">
           <table class="ph-table" id="ph-predictions-table">
             <thead>
               <tr>
+                <th class="ph-col-check"><input type="checkbox" id="ph-select-all" title="تحديد الكل" aria-label="تحديد الكل"></th>
                 <th>التاريخ</th>
                 <th>الأصل</th>
                 <th>الإطار</th>
@@ -1393,9 +1525,19 @@
               </tr>
             </thead>
             <tbody id="ph-predictions-body">
-              <tr><td colspan="9" class="muted">جاري التحميل...</td></tr>
+              <tr><td colspan="10" class="muted">جاري التحميل...</td></tr>
             </tbody>
           </table>
+        </div>
+        <div class="ph-pagination" id="ph-pagination">
+          <span class="ph-page-info muted xs" id="ph-page-info">—</span>
+          <div class="ph-page-btns">
+            <button type="button" class="btn btn-xs btn-secondary" id="ph-page-first" disabled title="الصفحة الأولى">«</button>
+            <button type="button" class="btn btn-xs btn-secondary" id="ph-page-prev" disabled>السابق</button>
+            <span class="ph-page-num" id="ph-page-num">1 / 1</span>
+            <button type="button" class="btn btn-xs btn-secondary" id="ph-page-next" disabled>التالي</button>
+            <button type="button" class="btn btn-xs btn-secondary" id="ph-page-last" disabled title="الصفحة الأخيرة">»</button>
+          </div>
         </div>
       </section>
 
@@ -1413,6 +1555,18 @@
           <div id="ph-detail-content"></div>
         </div>
       </div>
+
+      <div class="ph-modal" id="ph-confirm-modal" hidden>
+        <div class="ph-modal-backdrop" data-ph-confirm-cancel></div>
+        <div class="ph-modal-card ph-confirm-card glass-panel">
+          <h3 id="ph-confirm-title">تأكيد الحذف</h3>
+          <p id="ph-confirm-message" class="ph-confirm-message"></p>
+          <div class="ph-confirm-actions">
+            <button type="button" class="btn btn-secondary" data-ph-confirm-cancel>إلغاء</button>
+            <button type="button" class="btn btn-danger" id="ph-confirm-ok">حذف</button>
+          </div>
+        </div>
+      </div>
     </section>
 
     <!-- ═══ Logs ═══ -->
@@ -1427,9 +1581,224 @@
       <div class="log-viewer scroll-themed" id="log-viewer">اختر نوع السجل...</div>
     </section>
 
+    <!-- ═══ CLI Mode Pages (via Modes Rail) ═══ -->
+    <section id="tab-mode-analyze" class="tab-panel mode-page-panel">
+      <div class="mode-page-header">
+        <div class="mode-page-title-wrap">
+          <h2>تحليل السوق — Analyze</h2>
+          <code class="mode-cmd-badge">python main.py -m analyze</code>
+          <p class="muted xs mode-page-desc">تحليل فوري واحد للسوق (LLM + ATIE + ML) بدون حلقة تداول — نفس مخرجات سطر الأوامر.</p>
+        </div>
+        <div class="actions">
+          <button class="btn btn-primary" id="btn-mode-analyze-run">تحليل فوري</button>
+          <button class="btn btn-secondary" id="btn-mode-analyze-continuous" data-active="false">تحليل مستمر</button>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="switchToTab('analysis')">التبويب الكامل ←</button>
+        </div>
+      </div>
+      <div class="glass-panel mode-status-card">
+        <span class="mode-status-dot idle" id="mode-analyze-dot"></span>
+        <div>
+          <div class="mode-status-label" id="mode-analyze-status-label">في انتظار التشغيل</div>
+          <p class="muted xs" id="mode-analyze-status-meta">—</p>
+        </div>
+      </div>
+      <div class="mode-page-grid">
+        <div class="glass-panel">
+          <div class="panel-title">إشارة التحليل</div>
+          <div id="mode-analyze-signal" class="signal-box hold">
+            <div class="signal-label"><span class="sig-ar">—</span><span class="sig-en">—</span></div>
+            <div class="confidence-bar"><div class="confidence-fill" style="width:0%"></div></div>
+            <p class="muted xs" id="mode-analyze-conf">الثقة: —</p>
+          </div>
+        </div>
+        <div class="glass-panel">
+          <div class="panel-title">ملخص سريع</div>
+          <div id="mode-analyze-summary" class="mode-info-list muted xs"><p>اضغط «تحليل فوري» لبدء التحليل</p></div>
+        </div>
+      </div>
+      <div class="glass-panel" style="margin-top:1rem">
+        <div class="panel-title">مخرجات التحليل</div>
+        <div id="mode-analyze-output" class="mode-output-box empty">ستظهر النتائج هنا بعد اكتمال التحليل...</div>
+      </div>
+    </section>
+
+    <section id="tab-mode-backtest" class="tab-panel mode-page-panel">
+      <div class="mode-page-header">
+        <div class="mode-page-title-wrap">
+          <h2>الاختبار الخلفي — Backtest</h2>
+          <code class="mode-cmd-badge">python main.py -m backtest</code>
+          <p class="muted xs mode-page-desc">محاكاة تاريخية على بيانات OHLCV باستخدام نموذج GGUF — يعادل وضع backtest في CLI.</p>
+        </div>
+        <div class="actions">
+          <button class="btn btn-primary" id="btn-mode-backtest-run">تشغيل LLM Backtest</button>
+          <button class="btn btn-secondary" id="btn-mode-backtest-wf">Walk-Forward</button>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="switchToTab('backtests')">كل النتائج ←</button>
+        </div>
+      </div>
+      <div class="glass-panel" id="mode-backtest-progress" style="display:none;margin-bottom:1rem">
+        <div class="panel-title">تقدم Backtest</div>
+        <div class="progress-bar"><div class="progress-fill" id="mode-backtest-fill" style="width:0%"></div></div>
+        <p class="muted xs" id="mode-backtest-msg">—</p>
+      </div>
+      <div class="glass-panel">
+        <div class="panel-title">آخر النتائج</div>
+        <div id="mode-backtest-results"><p class="muted xs">لا نتائج بعد — شغّل Backtest</p></div>
+      </div>
+    </section>
+
+    <section id="tab-mode-demo" class="tab-panel mode-page-panel">
+      <div class="mode-page-header">
+        <div class="mode-page-title-wrap">
+          <h2>التداول التجريبي — Demo</h2>
+          <code class="mode-cmd-badge">python main.py -m demo</code>
+          <p class="muted xs mode-page-desc">حلقة تداول آلية تجريبية (dry-run) — تحليل دوري بدون تنفيذ أوامر حقيقية على MT5.</p>
+        </div>
+        <div class="actions">
+          <button class="btn btn-primary" id="btn-mode-demo-start">تشغيل Demo</button>
+          <button class="btn btn-danger" id="btn-mode-demo-stop">إيقاف</button>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="switchToTab('trading')">تبويب التداول ←</button>
+        </div>
+      </div>
+      <div class="glass-panel mode-status-card">
+        <span class="mode-status-dot stopped" id="mode-demo-dot"></span>
+        <div>
+          <div class="mode-status-label" id="mode-demo-status-label">متوقف</div>
+          <p class="muted xs" id="mode-demo-status-meta">—</p>
+        </div>
+      </div>
+      <div class="grid grid-2" style="margin-top:1rem">
+        <div class="glass-panel">
+          <div class="panel-title">إحصائيات البوت</div>
+          <div id="mode-demo-stats" class="mode-info-list"></div>
+        </div>
+        <div class="glass-panel">
+          <div class="panel-title">آخر إشارة / تنفيذ</div>
+          <div id="mode-demo-last" class="mode-info-list muted xs"><p>—</p></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-mode-live" class="tab-panel mode-page-panel">
+      <div class="mode-page-header">
+        <div class="mode-page-title-wrap">
+          <h2>التداول الحقيقي — Live</h2>
+          <code class="mode-cmd-badge">python main.py -m live</code>
+          <p class="muted xs mode-page-desc">تنفيذ أوامر حقيقية على MT5 — يتطلب تأكيداً صريحاً كما في CLI.</p>
+        </div>
+        <div class="actions">
+          <button class="btn btn-danger" id="btn-mode-live-start">تشغيل Live ⚠️</button>
+          <button class="btn btn-secondary" id="btn-mode-live-stop">إيقاف</button>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="switchToTab('trading')">تبويب التداول ←</button>
+        </div>
+      </div>
+      <div class="mode-warn-banner">⚠️ التداول الحقيقي ينفّذ أوامر فعلية على حسابك. تأكد من إعدادات المخاطر واتصال MT5 قبل التشغيل.</div>
+      <div class="glass-panel mode-status-card">
+        <span class="mode-status-dot stopped" id="mode-live-dot"></span>
+        <div>
+          <div class="mode-status-label" id="mode-live-status-label">متوقف</div>
+          <p class="muted xs" id="mode-live-status-meta">—</p>
+        </div>
+      </div>
+      <div class="grid grid-2" style="margin-top:1rem">
+        <div class="glass-panel">
+          <div class="panel-title">إحصائيات البوت</div>
+          <div id="mode-live-stats" class="mode-info-list"></div>
+        </div>
+        <div class="glass-panel">
+          <div class="panel-title">آخر إشارة / تنفيذ</div>
+          <div id="mode-live-last" class="mode-info-list muted xs"><p>—</p></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-mode-train-ml" class="tab-panel mode-page-panel">
+      <div class="mode-page-header">
+        <div class="mode-page-title-wrap">
+          <h2>تدريب ML — Train ML</h2>
+          <code class="mode-cmd-badge">python main.py -m train-ml</code>
+          <p class="muted xs mode-page-desc">تدريب نماذج sklearn / LSTM / CNN / Ensemble على بيانات تاريخية — يُشغَّل في الخلفية من اللوحة.</p>
+        </div>
+        <div class="actions">
+          <button class="btn btn-primary" id="btn-mode-train-ml">بدء التدريب</button>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="switchToTab('ml-engine')">محرك ML ←</button>
+        </div>
+      </div>
+      <div class="glass-panel" id="mode-ml-train-progress" style="display:none;margin-bottom:1rem">
+        <div class="panel-title">تقدم التدريب</div>
+        <div class="progress-bar"><div class="progress-fill" id="mode-ml-train-fill" style="width:0%"></div></div>
+        <p class="muted xs" id="mode-ml-train-msg">—</p>
+      </div>
+      <div class="grid grid-2">
+        <div class="glass-panel">
+          <div class="panel-title">حالة التدريب</div>
+          <div id="mode-ml-train-status" class="mode-info-list muted xs"><p>لم يُدرَّب بعد</p></div>
+        </div>
+        <div class="glass-panel">
+          <div class="panel-title">نتائج آخر تدريب</div>
+          <div id="mode-ml-train-results"><p class="muted xs">—</p></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-mode-train-vision-cnn" class="tab-panel mode-page-panel">
+      <div class="mode-page-header">
+        <div class="mode-page-title-wrap">
+          <h2>تدريب Vision CNN</h2>
+          <code class="mode-cmd-badge">python main.py -m train-vision-cnn</code>
+          <p class="muted xs mode-page-desc">تدريب شبكة CNN للرؤية الحاسوبية على مصفوفات الشموع — يعادل وضع train-vision-cnn في CLI.</p>
+        </div>
+        <div class="actions">
+          <button class="btn btn-primary" id="btn-mode-train-vision-cnn">تدريب CNN الآن</button>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="switchToTab('chart-vision')">الرؤية الحاسوبية ←</button>
+        </div>
+      </div>
+      <div class="glass-panel mode-status-card">
+        <span class="mode-status-dot idle" id="mode-vision-cnn-dot"></span>
+        <div>
+          <div class="mode-status-label" id="mode-vision-cnn-status-label">—</div>
+          <p class="muted xs" id="mode-vision-cnn-status-meta">PyTorch + أوزان CNN</p>
+        </div>
+      </div>
+      <div class="grid grid-2" style="margin-top:1rem">
+        <div class="glass-panel">
+          <div class="panel-title">حالة النموذج</div>
+          <div id="mode-vision-cnn-info" class="mode-info-list muted xs"><p>جاري التحميل...</p></div>
+        </div>
+        <div class="glass-panel">
+          <div class="panel-title">مخرجات التدريب</div>
+          <div id="mode-vision-cnn-output" class="mode-output-box empty">اضغط «تدريب CNN الآن» لبدء التدريب...</div>
+        </div>
+      </div>
+    </section>
+
   </div>
 </main>
   </div>
+
+  <!-- ═══ Modes Rail — أوضاع CLI (يمين الشاشة قبل الأخبار) ═══ -->
+  <aside class="modes-rail" id="modes-rail" aria-label="أوضاع التشغيل">
+    <span class="modes-rail-label">Modes</span>
+    <button type="button" class="modes-rail-btn" data-mode="analyze" title="Analyze — تحليل السوق">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 14l4-4 4 4 5-6"/></svg>
+    </button>
+    <button type="button" class="modes-rail-btn" data-mode="backtest" title="Backtest — اختبار خلفي">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+    </button>
+    <span class="modes-rail-divider" aria-hidden="true"></span>
+    <button type="button" class="modes-rail-btn mode-demo" data-mode="demo" title="Demo — تداول تجريبي">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polygon points="8,5 19,12 8,19"/></svg>
+    </button>
+    <button type="button" class="modes-rail-btn mode-live" data-mode="live" title="Live — تداول حقيقي">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>
+    </button>
+    <span class="modes-rail-divider" aria-hidden="true"></span>
+    <button type="button" class="modes-rail-btn" data-mode="train-ml" title="Train ML — تدريب نماذج ML">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M9 9h6v6H9z"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M1 9h3M1 15h3M20 9h3M20 15h3"/></svg>
+    </button>
+    <button type="button" class="modes-rail-btn" data-mode="train-vision-cnn" title="Train Vision CNN — تدريب CNN">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/></svg>
+    </button>
+  </aside>
 
   <!-- ═══ News Intelligence Sidebar (دائمة — يمين الشاشة) ═══ -->
   <aside class="news-sidebar scroll-themed" id="news-intel-panel" aria-label="تحليل الأخبار">
@@ -1616,7 +1985,8 @@
 <!-- Toast -->
 <div class="toast-container" id="toast-container"></div>
 
-<script src="/static/js/projection_history.js?v=20260625embed"></script>
-<script src="/static/js/dashboard.js?v=20260628final"></script>
+<script src="/static/js/projection_history.js?v=20260629ph"></script>
+<script src="/static/js/settings-ui.js?v=20260628cfg1"></script>
+<script src="/static/js/dashboard.js?v=20260628thread1"></script>
 </body>
 </html>

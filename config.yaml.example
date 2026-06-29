@@ -14,7 +14,8 @@ model:
   n_batch: 512
   temperature: 0.1
   max_tokens: 500
-  analysis_max_tokens: 240
+  analysis_max_tokens: 200
+  analysis_temperature: 0.15
   explain_max_tokens: 100
   compact_prompt: true
   use_few_shot: false
@@ -80,9 +81,23 @@ backtesting:
   profit_threshold: 0.002
   step: 5
   start_idx: 50
+  skip_calendar: true
   walk_forward: true
   window_days: 30
   test_days: 7
+  fast:
+    default_fast: false
+    bars_history: 1200
+    step: 20
+    max_llm_calls: 60
+    max_ml_bars: 400
+    compact_prompt: true
+    skip_memory: true
+    skip_calendar: true
+    technical_prefilter: true
+    llm_max_tokens: 150
+    lightweight_context: true
+    batch_ml: true
 logging:
   level: INFO
   trading_log: ./logs/trading.log
@@ -92,6 +107,9 @@ web:
   port: 8080
   threaded: true
   chart_default_timeframe: M5
+workers:
+  separate_terminals: true
+  parallel_threads: true
 performance:
   threading_enabled: true
   max_workers: 4
@@ -131,6 +149,12 @@ intelligence_engine:
   auto_trade: false
   min_confidence: 0.55
   prediction_horizon_hours: 4
+  patterns:
+    fast_mode: true
+    backtest_lookback: 320
+    horizon_bars: 2
+    min_samples: 8
+    similar_search_limit: 40
   self_learning_threshold_pct: 0.05
   pause_on_poor_performance: true
   min_win_rate: 0.35
@@ -151,7 +175,10 @@ intelligence_engine:
     start_idx: 200
     future_bars: 12
     step: 10
-    min_confidence: 0.55
+    min_confidence: 0.35
+    use_composite_confidence: true
+    skip_session_gate: true
+    max_analysis_samples: 150
     lookback_bars: 280
     walk_forward: false
     window_days: 30
@@ -172,6 +199,7 @@ decision_engine:
   calibration_min_trades: 8
   calibration_lookback: 50
   snapshot_cache: true
+  defer_mtf: true
   dynamic_levels_enabled: true
   weights:
     atie: 0.30
@@ -188,6 +216,65 @@ decision_engine:
     rl: 0.06
     vision: 0.08
     news: 0.08
+zcte:
+  enabled: true
+  min_trade_score: 60
+  min_direction_prob: 0.42
+  mqs_skip_threshold: 25
+  mqs_trade_threshold: 35
+  conflict_penalty_alpha: 0.35
+  online_learning: true
+  base_weights:
+    analyze: 0.20
+    atie: 0.25
+    ml: 0.15
+    vision: 0.12
+    indicators: 0.13
+    quant: 0.08
+    news: 0.07
+  experts:
+    analyze:
+      enabled: true
+    atie:
+      enabled: true
+    ml:
+      enabled: true
+    vision:
+      enabled: true
+    indicators:
+      enabled: true
+    quant:
+      enabled: true
+    news:
+      enabled: true
+  execution_modes:
+    FULL:
+      lot_mult: 1.0
+    NORMAL:
+      lot_mult: 0.85
+    REDUCED:
+      lot_mult: 0.60
+    PROBE:
+      lot_mult: 0.25
+  shadow_mode: false
+  wait_reanalysis_enabled: true
+  staged_entry_enabled: true
+  monte_carlo_enabled: true
+  calibration_mode: auto
+  isotonic_min_samples: 30
+  meta_ai_llm_enabled: false
+  meta_ai_max_tokens: 120
+  mtf_tiebreaker_conflict: 0.45
+  dynamic_base_weights: true
+  show_decision_panel: true
+  plugins: []
+  # مثال plugin:
+  # plugins:
+  #   - id: session_bias
+  #     module: src.decision.plugins.session_bias_expert
+  #     function: session_bias_expert
+  #     enabled: false
+  #     label: Session Bias
 chart_vision_engine:
   enabled: true
   timeframe: M5
