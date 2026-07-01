@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>منظومة التداول الذكي — لوحة التحكم</title>
   <link rel="icon" type="image/png" href="/static/img/organization-logo.png">
-  <link rel="stylesheet" href="/static/css/dashboard.css?v=20260628nav4">
+  <link rel="stylesheet" href="/static/css/dashboard.css?v=20260701ssb1">
   <script src="https://cdn.plot.ly/plotly-2.27.0.min.js"></script>
 </head>
 <body>
@@ -34,6 +34,7 @@
     <button class="tab-btn" data-tab="system">حالة النظام</button>
     <button class="tab-btn" data-tab="monitoring">المتابعة</button>
     <button class="tab-btn" data-tab="chart-vision">الرؤية الحاسوبية</button>
+    <button class="tab-btn" data-tab="cnn">CNN</button>
     <button class="tab-btn" data-tab="projection-history">سجل التوقعات</button>
     <button class="tab-btn" data-tab="logs">السجلات</button>
   </nav>
@@ -276,6 +277,7 @@
         <div class="actions">
           <button class="btn btn-primary" id="btn-analyze-overview">تحليل فوري</button>
           <button class="btn btn-primary" id="btn-connect">اتصال MT5</button>
+          <button class="btn btn-secondary" id="btn-disconnect-mt5">قطع MT5</button>
           <button class="btn btn-secondary" id="btn-refresh-all">تحديث الكل</button>
         </div>
       </div>
@@ -283,26 +285,31 @@
         <!-- الصف الأول: مخطط السعر | مخطط السعر المستقبلي -->
         <div class="overview-grid-row overview-charts-row">
           <div class="glass-panel chart-panel-wide overview-col overview-col-chart">
-            <div class="chart-panel-header">
-              <div class="chart-panel-header-start">
+            <div class="chart-panel-header chart-panel-header-stacked">
+              <div class="chart-panel-header-title">
                 <span class="chart-panel-heading">مخطط السعر</span>
-                <span class="chart-meta-chip accent" id="chart-symbol">—</span>
-                <span class="chart-meta-chip price" id="chart-price">—</span>
-                <span class="chart-meta-chip spread muted xs" id="chart-spread"></span>
-                <span class="chart-meta-chip" id="chart-session">—</span>
-                <span class="chart-meta-chip condition" id="chart-condition">—</span>
               </div>
-              <div class="chart-tf-group" id="chart-tf-group" role="group" aria-label="الإطار الزمني">
-                <button type="button" class="chart-tf-btn" data-tf="M1">1m</button>
-                <button type="button" class="chart-tf-btn active" data-tf="M5">5m</button>
-                <button type="button" class="chart-tf-btn" data-tf="M15">15m</button>
-                <button type="button" class="chart-tf-btn" data-tf="M30">30m</button>
-                <button type="button" class="chart-tf-btn" data-tf="H1">1h</button>
-                <button type="button" class="chart-tf-btn" data-tf="H4">4h</button>
-                <button type="button" class="chart-tf-btn" data-tf="D1">1D</button>
-                <button type="button" class="chart-tf-btn" data-tf="W1">1W</button>
+              <div class="chart-panel-header-row">
+                <div class="chart-panel-header-start">
+                  <span class="chart-meta-chip accent" id="chart-symbol">—</span>
+                  <span class="chart-meta-chip price" id="chart-price">—</span>
+                  <span class="chart-meta-chip spread muted xs" id="chart-spread"></span>
+                  <span class="chart-meta-chip" id="chart-session">—</span>
+                  <span class="chart-meta-chip condition" id="chart-condition">—</span>
+                </div>
+                <div class="chart-tf-group" id="chart-tf-group" role="group" aria-label="الإطار الزمني">
+                  <button type="button" class="chart-tf-btn" data-tf="M1">1m</button>
+                  <button type="button" class="chart-tf-btn active" data-tf="M5">5m</button>
+                  <button type="button" class="chart-tf-btn" data-tf="M15">15m</button>
+                  <button type="button" class="chart-tf-btn" data-tf="M30">30m</button>
+                  <button type="button" class="chart-tf-btn" data-tf="H1">1h</button>
+                  <button type="button" class="chart-tf-btn" data-tf="H4">4h</button>
+                  <button type="button" class="chart-tf-btn" data-tf="D1">1D</button>
+                  <button type="button" class="chart-tf-btn" data-tf="W1">1W</button>
+                </div>
+                <span class="chart-refresh-countdown" id="price-chart-countdown" title="التحديث التلقائي كل دقيقة">—</span>
+                <button type="button" class="btn btn-xs" id="btn-chart-refresh">تحديث</button>
               </div>
-              <button type="button" class="btn btn-xs" id="btn-chart-refresh">تحديث</button>
             </div>
             <div id="price-chart" class="overview-chart-pane"></div>
           </div>
@@ -314,6 +321,7 @@
                 <span class="muted xs">Future Price Projection</span>
               </div>
               <div class="chart-panel-header-actions projection-header-actions">
+                <span class="chart-refresh-countdown" id="projection-chart-countdown" title="التحديث التلقائي كل دقيقة">—</span>
                 <button type="button" class="btn btn-xs" id="btn-projection-refresh" title="إعادة حساب التوقعات">تحديث</button>
                 <button type="button" class="btn btn-xs btn-projection-details" id="btn-projection-history" title="سجل التوقعات والأداء">التفاصيل</button>
               </div>
@@ -484,6 +492,12 @@
                 <div class="panel-title xs">توزيع الثقة</div>
                 <div id="conf-bars" class="conf-bars"></div>
               </div>
+              <div id="decision-sources-panel" class="decision-sources-panel" hidden>
+                <div class="panel-title xs">مصادر القرار — LLM · ML · ATIE · ZCTE</div>
+                <p class="muted xs">يوضح كيف تُستخدم نماذج التدريب والمحركات في القرار النهائي</p>
+                <div id="decision-sources-grid" class="decision-sources-grid"></div>
+                <div id="decision-ml-meta" class="muted xs" style="margin-top:.5rem"></div>
+              </div>
               <div id="analysis-delta" class="analysis-delta muted xs" hidden></div>
               <details class="explain-tree-details" id="analysis-explain-tree-wrap" hidden style="margin-top:.75rem">
                 <summary class="muted xs">شجرة تفسير القرار (Explainable AI)</summary>
@@ -493,7 +507,7 @@
               <div id="analysis-trade-result" class="trade-result-box" style="display:none;margin-top:1rem"></div>
               <div id="zcte-decision-panel" class="zcte-decision-panel" hidden>
                 <div class="panel-title zcte-panel-title">أساس اتخاذ القرار — ZCTE</div>
-                <p class="muted xs zcte-panel-sub">يظهر عند تفعيل التداول الآلي — تفاصيل على أي أساس اتُخذ القرار</p>
+                <p class="muted xs zcte-panel-sub">تفاصيل أوزان المحركات وقرار التنفيذ</p>
                 <div id="zcte-decision-summary" class="zcte-summary"></div>
                 <div id="zcte-decision-axes" class="zcte-axes"></div>
                 <div id="zcte-decision-engines" class="zcte-engines"></div>
@@ -641,6 +655,9 @@
       <div class="glass-panel" style="margin-top:1rem">
         <div class="panel-title">قواعد متعلّمة</div>
         <div id="intelligence-rules"></div>
+        <div class="actions" style="margin-top:.5rem">
+          <button type="button" class="btn btn-secondary btn-xs" id="btn-knowledge-learn">تعلم يدوي من الصفقات</button>
+        </div>
       </div>
     </section>
 
@@ -779,6 +796,18 @@
         <div class="panel-title">دمج ML في القرار النهائي</div>
         <div id="ml-fusion-info" class="info-list muted"><p>يظهر بعد تشغيل تحليل السوق</p></div>
       </div>
+
+      <div class="grid grid-2" style="margin-top:1rem">
+        <div class="glass-panel">
+          <div class="panel-title">شرح النموذج (SHAP)</div>
+          <div id="ml-explain-box" class="info-list"><p class="muted xs">يظهر بعد التدريب</p></div>
+        </div>
+        <div class="glass-panel">
+          <div class="panel-title">تقييم النموذج و MLflow</div>
+          <div id="ml-evaluation-box" class="info-list"><p class="muted xs">Deploy gate · Monte Carlo</p></div>
+          <div id="ml-tracking-box" class="info-list muted xs" style="margin-top:.5rem">—</div>
+        </div>
+      </div>
     </section>
 
     <!-- ═══ Historical Analysis ═══ -->
@@ -847,12 +876,20 @@
               <div class="muted xs" id="bot-status-mode">—</div>
             </div>
           </div>
-          <div class="actions" style="margin-top:1rem">
+          <div class="actions" style="margin-top:1rem;align-items:center;gap:10px;">
+            <label class="muted xs" style="display:flex;align-items:center;gap:6px;">
+              وضع التنفيذ
+              <select id="auto-trade-mode" class="vision-tf-select" title="Demo = محاكاة بلا أوامر حقيقية · Live = أوامر MT5 فعلية">
+                <option value="demo" selected>Demo (محاكاة)</option>
+                <option value="live">Live (حقيقي ⚠️)</option>
+              </select>
+            </label>
             <button class="btn btn-toggle btn-toggle-off" id="btn-toggle-auto-trade-tab" data-running="false">
               تفعيل التداول الآلي
             </button>
             <button class="btn btn-secondary btn-sm" id="btn-start-live" title="تشغيل حقيقي — يتطلب تأكيد">Live ⚠️</button>
           </div>
+          <p class="muted xs" style="margin-top:6px;">Demo: محاكاة كاملة بلا إرسال أوامر للوسيط · Live: إرسال أوامر MT5 فعلية (يتطلب تأكيداً).</p>
           <div class="info-grid" style="margin-top:1.2rem">
             <div><span class="muted xs">الدورات</span><br><strong id="bot-cycles">0</strong></div>
             <div><span class="muted xs">آخر دورة</span><br><strong id="bot-last-cycle">—</strong></div>
@@ -1073,6 +1110,7 @@
         <h2>الإعدادات</h2>
         <div class="actions">
           <button class="btn btn-primary" id="btn-save-config">حفظ</button>
+          <button class="btn btn-secondary" id="btn-run-backup">نسخ احتياطي الآن</button>
           <button class="btn btn-secondary" onclick="loadConfig()">إعادة تحميل</button>
         </div>
       </div>
@@ -1100,32 +1138,90 @@
 
     <!-- ═══ Performance ═══ -->
     <section id="tab-performance" class="tab-panel">
-      <div class="panel-header">
-        <h2>الأداء والإحصائيات</h2>
-        <button class="btn btn-primary" onclick="loadPerformance()">تحديث</button>
-      </div>
-      <div class="grid grid-4 stats-row" id="perf-stats-row"></div>
-      <div class="glass-panel" style="margin-top:1rem">
-        <div class="panel-title">Equity Curve</div>
-        <div id="equity-chart" style="height:320px"></div>
-      </div>
-      <div class="grid grid-2" style="margin-top:1rem">
-        <div class="glass-panel">
-          <div class="panel-title">توزيع الأرباح/الخسائر</div>
-          <div id="profit-histogram" style="height:260px"></div>
+      <div class="panel-header perf-header">
+        <div>
+          <h2>الأداء والإحصائيات</h2>
+          <p class="muted xs" id="perf-period-note">تحليل شامل للصفقات المغلقة والتوقعات</p>
         </div>
-        <div class="glass-panel">
-          <div class="panel-title">Win Rate حسب الجلسة</div>
-          <div id="session-win-chart" style="height:260px"></div>
+        <div class="perf-toolbar">
+          <div class="perf-period-btns" id="perf-period-btns">
+            <button type="button" class="btn btn-xs perf-period-btn" data-days="7">7 أيام</button>
+            <button type="button" class="btn btn-xs perf-period-btn active" data-days="30">30 يوم</button>
+            <button type="button" class="btn btn-xs perf-period-btn" data-days="90">90 يوم</button>
+            <button type="button" class="btn btn-xs perf-period-btn" data-days="all">الكل</button>
+          </div>
+          <button class="btn btn-primary" id="btn-perf-refresh">تحديث</button>
         </div>
       </div>
-      <div class="glass-panel" style="margin-top:1rem">
-        <div class="panel-title">Win Rate حسب الساعة (UTC)</div>
-        <div id="hour-win-chart" style="height:240px"></div>
+
+      <div id="perf-alerts" class="perf-alerts"></div>
+
+      <div class="grid grid-4 perf-kpi-grid" id="perf-stats-row"></div>
+      <div class="grid grid-4 perf-kpi-grid secondary" id="perf-stats-row-2"></div>
+
+      <div class="glass-panel perf-equity-panel">
+        <div class="panel-title-row">
+          <div class="panel-title">منحنى الأرباح التراكمي والانسحاب</div>
+          <span class="muted xs" id="perf-equity-note"></span>
+        </div>
+        <div id="equity-chart" class="perf-chart-lg"></div>
       </div>
-      <div class="glass-panel" style="margin-top:1rem">
-        <div class="panel-title">آخر الصفقات</div>
-        <div class="table-wrap" id="perf-trades-table"></div>
+
+      <div class="grid grid-3 perf-charts-row">
+        <div class="glass-panel">
+          <div class="panel-title">توزيع الأرباح/الخسائر ($)</div>
+          <div id="profit-histogram" class="perf-chart-md"></div>
+        </div>
+        <div class="glass-panel">
+          <div class="panel-title">معدل الفوز حسب الجلسة</div>
+          <div id="session-win-chart" class="perf-chart-md"></div>
+        </div>
+        <div class="glass-panel">
+          <div class="panel-title">معدل الفوز حسب اليوم</div>
+          <div id="day-win-chart" class="perf-chart-md"></div>
+        </div>
+      </div>
+
+      <div class="grid grid-2 perf-charts-row">
+        <div class="glass-panel">
+          <div class="panel-title">معدل الفوز حسب الساعة (UTC)</div>
+          <div id="hour-win-chart" class="perf-chart-md"></div>
+        </div>
+        <div class="glass-panel">
+          <div class="panel-title">الأداء حسب نوع الإشارة</div>
+          <div id="signal-breakdown" class="perf-signal-grid"></div>
+        </div>
+      </div>
+
+      <div class="grid grid-2 perf-charts-row">
+        <div class="glass-panel">
+          <div class="panel-title">الأداء حسب مستوى الثقة</div>
+          <div class="table-wrap" id="perf-confidence-table"></div>
+        </div>
+        <div class="glass-panel">
+          <div class="panel-title">الأداء الشهري</div>
+          <div class="table-wrap" id="perf-monthly-table"></div>
+        </div>
+      </div>
+
+      <div class="grid grid-2 perf-charts-row">
+        <div class="glass-panel">
+          <div class="panel-title">دقة توقعات السعر</div>
+          <div id="perf-projection-chart" class="perf-chart-md"></div>
+          <div id="perf-projection-summary" class="perf-projection-summary"></div>
+        </div>
+        <div class="glass-panel">
+          <div class="panel-title">دروس مستخلصة من الصفقات</div>
+          <div id="perf-lessons" class="perf-lessons"></div>
+        </div>
+      </div>
+
+      <div class="glass-panel">
+        <div class="panel-title-row">
+          <div class="panel-title">سجل الصفقات</div>
+          <span class="muted xs" id="perf-trades-count"></span>
+        </div>
+        <div class="table-wrap perf-trades-wrap" id="perf-trades-table"></div>
       </div>
     </section>
 
@@ -1193,6 +1289,11 @@
       </div>
       <div id="monitoring-summary" class="system-health-summary"></div>
 
+      <div class="glass-panel" style="margin-top:1rem">
+        <div class="panel-title">صحة النظام التفصيلية</div>
+        <div id="monitor-health-detailed" class="monitor-detail-panel"><p class="muted">—</p></div>
+      </div>
+
       <div class="monitor-section-title">مصادر البيانات الخارجية</div>
       <div class="grid grid-3" id="monitor-external-grid"></div>
 
@@ -1243,6 +1344,34 @@
     </section>
 
     <!-- ═══ Chart Vision ═══ -->
+    <section id="tab-cnn" class="tab-panel">
+      <div class="panel-header">
+        <div class="panel-header-start">
+          <h2>شبكات CNN العصبية — رؤية موحَّدة</h2>
+          <p class="muted xs panel-subtitle">شبكتان مستقلّتان: Chart-Vision CNN (صور شموع 2D) و ML Deep CNN (Conv1d على تسلسل المؤشرات) · تحديث حي</p>
+        </div>
+        <div class="actions">
+          <button class="btn btn-primary" onclick="loadCnnStatus()">تحديث</button>
+          <label class="muted xs" style="display:flex;align-items:center;gap:6px;">
+            <input type="checkbox" id="cnn-autorefresh" checked> تحديث تلقائي
+          </label>
+        </div>
+      </div>
+      <div id="cnn-summary" class="glass-panel" style="margin-bottom:14px;padding:14px;">
+        <p class="muted xs">اضغط «تحديث» لتحميل حالة الشبكات...</p>
+      </div>
+      <div class="grid grid-2" id="cnn-cards-grid">
+        <div class="glass-panel" id="cnn-vision-card" style="padding:16px;">
+          <div class="panel-title">Chart-Vision CNN <span class="muted xs">(image · Conv2d)</span></div>
+          <div id="cnn-vision-body"><p class="muted xs">—</p></div>
+        </div>
+        <div class="glass-panel" id="cnn-ml-card" style="padding:16px;">
+          <div class="panel-title">ML Deep CNN <span class="muted xs">(sequence · Conv1d)</span></div>
+          <div id="cnn-ml-body"><p class="muted xs">—</p></div>
+        </div>
+      </div>
+    </section>
+
     <section id="tab-chart-vision" class="tab-panel">
       <div class="panel-header">
         <div class="panel-header-start">
@@ -1362,17 +1491,26 @@
         <div class="glass-panel">
           <div class="panel-title">CNN — حالة التدريب</div>
           <div id="vision-cnn-train-box" class="info-list"><p class="muted">PyTorch غير مفعّل أو لا أوزان</p></div>
+          <div id="vision-cnn-epoch-chart" class="vision-cnn-chart-wrap" style="margin-top:.6rem"></div>
+        </div>
+        <div class="glass-panel">
+          <div class="panel-title">سجل تدريبات CNN</div>
+          <div id="vision-cnn-experiments-box" class="info-list"><p class="muted xs">يظهر بعد أول تدريب</p></div>
         </div>
         <div class="glass-panel">
           <div class="panel-title">Feedback — توصيات الضبط</div>
           <div id="vision-feedback-box" class="info-list"><p class="muted">—</p></div>
           <div class="actions vision-actions-inline" style="margin-top:.5rem">
             <button type="button" class="btn btn-secondary btn-xs" id="btn-vision-apply-feedback">تطبيق التوصيات</button>
+            <button type="button" class="btn btn-secondary btn-xs" id="btn-vision-feedback-refresh">تحديث Feedback</button>
           </div>
         </div>
         <div class="glass-panel">
           <div class="panel-title">RL &amp; جدولة Backtest</div>
           <div id="vision-rl-scheduler-box" class="info-list"><p class="muted">—</p></div>
+          <div class="actions vision-actions-inline" style="margin-top:.5rem">
+            <button type="button" class="btn btn-secondary btn-xs" id="btn-vision-scheduler-run">تشغيل الجدولة الآن</button>
+          </div>
         </div>
         <div class="glass-panel">
           <div class="panel-title">الاتجاه البصري</div>
@@ -1766,8 +1904,22 @@
         </div>
         <div class="glass-panel">
           <div class="panel-title">مخرجات التدريب</div>
-          <div id="mode-vision-cnn-output" class="mode-output-box empty">اضغط «تدريب CNN الآن» لبدء التدريب...</div>
+          <div id="mode-vision-cnn-output" class="mode-output-box empty vision-cnn-output-html">اضغط «تدريب CNN الآن» لبدء التدريب...</div>
         </div>
+      </div>
+      <div class="grid grid-2" style="margin-top:1rem">
+        <div class="glass-panel">
+          <div class="panel-title">منحنى التدريب (Epochs)</div>
+          <div id="mode-vision-cnn-epoch-chart" class="vision-cnn-chart-wrap muted xs">—</div>
+        </div>
+        <div class="glass-panel">
+          <div class="panel-title">توزيع التسميات · مصفوفة الالتباس</div>
+          <div id="mode-vision-cnn-dist" class="info-list muted xs">—</div>
+        </div>
+      </div>
+      <div class="glass-panel" style="margin-top:1rem">
+        <div class="panel-title">معاملات التدريب</div>
+        <div id="mode-vision-cnn-hyper" class="mode-info-list muted xs">—</div>
       </div>
     </section>
 
@@ -1802,7 +1954,7 @@
 
   <!-- ═══ News Intelligence Sidebar (دائمة — يمين الشاشة) ═══ -->
   <aside class="news-sidebar scroll-themed" id="news-intel-panel" aria-label="تحليل الأخبار">
-    <div class="sidebar-header news-sidebar-header">
+    <div class="sidebar-header news-sidebar-header" id="news-sidebar-header">
       <h3>📰 تأثير الأخبار على الذهب</h3>
       <button class="btn-icon news-sidebar-hide" id="news-panel-hide" title="إخفاء اللوحة" aria-label="إخفاء اللوحة">‹</button>
     </div>
@@ -1812,6 +1964,8 @@
         <button class="btn btn-secondary btn-sm" id="btn-news-scheduler-toggle" data-active="false">تشغيل دوري (10 د)</button>
         <span class="news-scheduler-badge muted xs" id="news-scheduler-status">المجدول: متوقف</span>
       </div>
+
+      <div class="news-calendar-alerts" id="news-calendar-alerts" hidden></div>
 
       <div class="news-prediction-card" id="news-prediction-card">
         <div class="news-prediction-direction" id="news-direction">—</div>
@@ -1938,6 +2092,16 @@
   <div class="drawer-body" id="pattern-drawer-body"></div>
 </aside>
 
+<!-- ═══ Footer Stack: شريط الحالة + Monitoring Console ═══ -->
+<div class="footer-stack" id="footer-stack">
+  <div class="system-status-bar" id="system-status-bar" aria-label="شريط حالة النظام">
+    <div class="ssb-summary" id="ssb-summary" title="ملخص حالة الخدمات">
+      <span class="ssb-pulse" id="ssb-pulse"></span>
+      <span class="ssb-summary-text" id="ssb-summary-text">جاري فحص النظام...</span>
+    </div>
+    <div class="ssb-track scroll-themed" id="ssb-track" role="list" aria-label="حالة الخدمات"></div>
+  </div>
+
 <!-- ═══ Footer Monitoring Console ═══ -->
 <footer class="ops-console" id="ops-console" aria-label="Footer Monitoring Console">
   <header class="ops-console-header">
@@ -1981,12 +2145,13 @@
     <div class="ops-history-content scroll-themed" id="ops-history-content"></div>
   </div>
 </footer>
+</div>
 
 <!-- Toast -->
 <div class="toast-container" id="toast-container"></div>
 
-<script src="/static/js/projection_history.js?v=20260629ph"></script>
+<script src="/static/js/projection_history.js?v=20260629ph2"></script>
 <script src="/static/js/settings-ui.js?v=20260628cfg1"></script>
-<script src="/static/js/dashboard.js?v=20260628thread1"></script>
+<script src="/static/js/dashboard.js?v=20260701ssb2"></script>
 </body>
 </html>

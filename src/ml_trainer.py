@@ -346,6 +346,9 @@ class MLTrainer:
                 "trading_metrics": results.get("trading_metrics"),
             })
             results["quality"]["experiment_logged"] = True
+        except Exception as e:
+            logger.debug(f"experiment log: {e}")
+        try:
             track = log_training_run(
                 self.config,
                 metrics={

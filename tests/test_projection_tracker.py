@@ -90,7 +90,7 @@ def test_version_increment_on_refresh():
             },
         }
         r1 = tracker.record_prediction("EURUSD", "H1", base)
-        r2 = tracker.record_prediction("EURUSD", "H1", base, prediction_type="refresh")
+        r2 = tracker.record_prediction("EURUSD", "H1", base, prediction_type="refresh", force=True)
         assert r1["version"] == 1
         assert r2["version"] == 2
 
@@ -152,6 +152,64 @@ def test_get_history_pagination():
 
         evaluated = tracker.get_history(status="evaluated")
         assert evaluated["pagination"]["total"] == 0
+
+
+def test_evaluate_all_pending_not_only_active():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "proj.json"
+        tracker = ProjectionTracker(path=path)
+        base = {
+            "enabled": True,
+            "current_price": 2000.0,
+            "confidence_score": 70,
+            "candles": [],
+            "chart_data": {
+                "timeframe": "H1",
+                "separator_label": "2026-01-01 10:00:00",
+                "historical": [
+                    {"datetime": "2026-01-01 10:00:00", "open": 1997, "high": 2002, "low": 1996, "close": 2000},
+                ],
+                "projected": [
+                    {"datetime": "2026-01-01 11:00:00", "open": 2000, "high": 2005, "low": 1998, "close": 2003, "confidence": 70},
+                ],
+            },
+        }
+        r1 = tracker.record_prediction("XAUUSD", "H1", base)
+        tracker.record_prediction("XAUUSD", "H1", base, prediction_type="refresh", force=True)
+
+        df = pd.DataFrame(
+            [{"open": 2000.1, "high": 2005.2, "low": 1998.1, "close": 2003.0, "ATR": 2.0}],
+            index=pd.to_datetime(["2026-01-01 11:00:00"]),
+        )
+        evaluated = tracker.evaluate_pending("XAUUSD", "H1", df)
+        assert len(evaluated) == 1
+
+        history = tracker.get_history(symbol="XAUUSD")
+        statuses = {p["id"]: p["status"] for p in history["predictions"]}
+        assert statuses[r1["id"]] in ("superseded", "evaluated", "partial")
+        assert statuses[r1["id"]] != "pending"
+
+
+def test_min_record_interval_blocks_rapid_refresh():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "proj.json"
+        tracker = ProjectionTracker(path=path, config={"projection_tracker": {"settings": {"min_record_interval_sec": 3600}}})
+        base = {
+            "enabled": True,
+            "current_price": 100,
+            "confidence_score": 50,
+            "candles": [],
+            "chart_data": {
+                "timeframe": "H1",
+                "historical": [{"datetime": "t1", "open": 1, "high": 2, "low": 0.5, "close": 1.5}],
+                "projected": [{"datetime": "t2", "open": 1.5, "high": 2, "low": 1.4, "close": 1.8}],
+            },
+        }
+        r1 = tracker.record_prediction("EURUSD", "H1", base, prediction_type="refresh")
+        r2 = tracker.record_prediction("EURUSD", "H1", base, prediction_type="refresh")
+        assert r1.get("id")
+        assert r2.get("skipped") is True
+        assert r2.get("reason") == "min_interval"
 
 
 def test_delete_all_predictions():

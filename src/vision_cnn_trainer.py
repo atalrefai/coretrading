@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
@@ -146,28 +147,83 @@ class VisionCNNTrainer:
         criterion = nn.CrossEntropyLoss()
 
         best_acc = 0.0
+        best_epoch = 0
+        epoch_history: list[dict] = []
+        t0 = time.time()
+
         for epoch in range(self.epochs):
             model.train()
+            train_loss_sum = train_correct = train_total = 0.0
             for xb, yb in train_loader:
                 opt.zero_grad()
-                loss = criterion(model(xb), yb)
+                out = model(xb)
+                loss = criterion(out, yb)
                 loss.backward()
                 opt.step()
+                bs = len(yb)
+                train_loss_sum += loss.item() * bs
+                pred = out.argmax(dim=1)
+                train_correct += (pred == yb).sum().item()
+                train_total += bs
 
             model.eval()
-            correct = total = 0
+            val_loss_sum = val_correct = val_total = 0.0
             with torch.no_grad():
                 for xb, yb in val_loader:
-                    pred = model(xb).argmax(dim=1)
-                    correct += (pred == yb).sum().item()
-                    total += len(yb)
-            acc = correct / total if total else 0
-            best_acc = max(best_acc, acc)
+                    out = model(xb)
+                    loss = criterion(out, yb)
+                    bs = len(yb)
+                    val_loss_sum += loss.item() * bs
+                    pred = out.argmax(dim=1)
+                    val_correct += (pred == yb).sum().item()
+                    val_total += bs
+
+            train_loss = train_loss_sum / train_total if train_total else 0.0
+            val_loss = val_loss_sum / val_total if val_total else 0.0
+            train_acc = train_correct / train_total if train_total else 0.0
+            val_acc = val_correct / val_total if val_total else 0.0
+            if val_acc > best_acc:
+                best_acc = val_acc
+                best_epoch = epoch + 1
+
+            epoch_history.append({
+                "epoch": epoch + 1,
+                "train_loss": round(train_loss, 4),
+                "val_loss": round(val_loss, 4),
+                "train_acc": round(train_acc, 4),
+                "val_acc": round(val_acc, 4),
+            })
+
+        duration_sec = round(time.time() - t0, 1)
+
+        model.eval()
+        all_preds: list[int] = []
+        all_true: list[int] = []
+        with torch.no_grad():
+            for xb, yb in val_loader:
+                pred = model(xb).argmax(dim=1)
+                all_preds.extend(pred.tolist())
+                all_true.extend(yb.tolist())
+
+        per_class_acc: dict[str, float] = {}
+        for cls_idx, name in CLASS_TO_SIGNAL.items():
+            mask = [t == cls_idx for t in all_true]
+            n_cls = sum(mask)
+            if n_cls:
+                correct = sum(1 for p, t, m in zip(all_preds, all_true, mask) if m and p == t)
+                per_class_acc[name] = round(correct / n_cls, 4)
+
+        confusion = [[0, 0, 0] for _ in range(NUM_CLASSES)]
+        for p, t in zip(all_preds, all_true):
+            confusion[t][p] += 1
+
+        final_train_acc = epoch_history[-1]["train_acc"] if epoch_history else 0.0
 
         self.model_dir.mkdir(parents=True, exist_ok=True)
         weights_path = self.model_dir / "chart_cnn.pt"
         meta_path = self.model_dir / "chart_cnn.json"
         torch.save(model.state_dict(), weights_path)
+        weights_size_kb = round(weights_path.stat().st_size / 1024, 1)
 
         label_counts = {"SELL": 0, "HOLD": 0, "BUY": 0}
         for lbl in labels:
@@ -177,20 +233,94 @@ class VisionCNNTrainer:
             "trained_at": datetime.now().isoformat(),
             "symbol": self.symbol,
             "timeframe": self.timeframe,
+            "data_bars": len(df),
             "samples": len(images),
             "train_samples": n_train,
             "val_samples": n_val,
             "val_accuracy": round(best_acc, 4),
+            "train_accuracy": final_train_acc,
+            "best_epoch": best_epoch,
             "epochs": self.epochs,
+            "epoch_history": epoch_history,
+            "per_class_accuracy": per_class_acc,
+            "confusion_matrix": confusion,
             "label_distribution": label_counts,
             "future_bars": self.future_bars,
             "profit_threshold": self.profit_threshold,
+            "duration_sec": duration_sec,
+            "hyperparams": {
+                "batch_size": self.batch_size,
+                "learning_rate": self.lr,
+                "val_split": self.val_split,
+                "render_bars": self.render_bars,
+                "step": self.step,
+                "warmup_bars": self.warmup,
+                "max_samples": self.max_samples,
+            },
+            "pytorch_available": True,
         }
         with open(meta_path, "w", encoding="utf-8") as f:
             json.dump(meta, f, ensure_ascii=False, indent=2)
 
-        return {"enabled": True, **meta, "weights_path": str(weights_path)}
+        try:
+            from src.vision_cnn_experiment_log import log_cnn_experiment
+            log_cnn_experiment(self.model_dir, {
+                "type": "full_train",
+                "val_accuracy": meta["val_accuracy"],
+                "train_accuracy": meta["train_accuracy"],
+                "samples": meta["samples"],
+                "epochs": meta["epochs"],
+                "best_epoch": meta["best_epoch"],
+                "duration_sec": meta["duration_sec"],
+                "weights_path": str(weights_path),
+            })
+            meta["experiment_logged"] = True
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"CNN experiment log: {exc}")
+            meta["experiment_logged"] = False
+            with open(meta_path, "w", encoding="utf-8") as f:
+                json.dump(meta, f, ensure_ascii=False, indent=2)
+
+        return {"enabled": True, **meta, "weights_path": str(weights_path), "weights_size_kb": weights_size_kb}
 
     @staticmethod
     def get_last() -> Optional[dict]:
         return _last_train
+
+    @staticmethod
+    def get_meta(config: Optional[dict] = None) -> Optional[dict]:
+        """آخر نتيجة تدريب في الذاكرة أو من chart_cnn.json."""
+        if _last_train:
+            return _last_train
+        cfg = config or {}
+        vc = cfg.get("chart_vision_engine", {})
+        model_dir = Path(vc.get("model_dir", ROOT / "data" / "vision_models"))
+        meta_path = model_dir / "chart_cnn.json"
+        if not meta_path.is_file():
+            return None
+        try:
+            with open(meta_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            data.setdefault("enabled", True)
+            data.setdefault("pytorch_available", TORCH_AVAILABLE)
+            weights = meta_path.parent / "chart_cnn.pt"
+            if weights.is_file():
+                data["weights_path"] = str(weights)
+                data["weights_size_kb"] = round(weights.stat().st_size / 1024, 1)
+            try:
+                from src.vision_cnn_experiment_log import list_cnn_experiments
+                data["experiments"] = list_cnn_experiments(model_dir, limit=10)
+                data["experiments_count"] = len(list_cnn_experiments(model_dir, limit=500))
+            except Exception:  # noqa: BLE001
+                pass
+            return data
+        except (json.JSONDecodeError, OSError):
+            return None
+
+    @staticmethod
+    def list_experiments(config: Optional[dict] = None, limit: int = 20) -> list[dict]:
+        cfg = config or {}
+        vc = cfg.get("chart_vision_engine", {})
+        model_dir = Path(vc.get("model_dir", ROOT / "data" / "vision_models"))
+        from src.vision_cnn_experiment_log import list_cnn_experiments
+        return list_cnn_experiments(model_dir, limit=limit)

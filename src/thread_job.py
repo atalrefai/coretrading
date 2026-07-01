@@ -37,10 +37,13 @@ class DictJobState:
         return self._state
 
     def clear_stop(self) -> None:
-        pass
+        self._state.pop("_stop_requested", None)
+
+    def request_stop(self) -> None:
+        self._state["_stop_requested"] = True
 
     def stop_requested(self) -> bool:
-        return False
+        return bool(self._state.get("_stop_requested"))
 
 
 def run_in_thread(

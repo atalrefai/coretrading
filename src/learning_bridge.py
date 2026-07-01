@@ -71,6 +71,8 @@ def learn_from_closed_trade(
             "profit": trade.get("profit", trade.get("profit_money", 0)),
             "confidence": trade.get("confidence", ctx.get("confidence", 5)),
             "market_condition": condition,
+            "entry_price": trade.get("entry_price", ctx.get("entry_price")),
+            "close_price": trade.get("close_price"),
             "patterns_used": atie_ctx.get("patterns_used", []),
             "layer_scores": atie_ctx.get("layer_scores", {}),
         }, prediction_id=atie_ctx.get("atie_prediction_id"))

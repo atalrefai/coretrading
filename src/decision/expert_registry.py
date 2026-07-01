@@ -71,6 +71,7 @@ def collect_expert_evidence(ctx: DecisionContext) -> list[ExpertEvidence]:
 def _register_builtins() -> None:
     from src.decision.adapters.analyze_adapter import analyze_expert
     from src.decision.adapters.atie_adapter import atie_expert
+    from src.decision.adapters.cnn_adapter import cnn_expert
     from src.decision.adapters.indicators_adapter import indicators_expert
     from src.decision.adapters.ml_adapter import ml_expert
     from src.decision.adapters.rl_adapter import rl_expert
@@ -81,6 +82,7 @@ def _register_builtins() -> None:
     register_expert("analyze", analyze_expert, label="Analyze (LLM)", version="1.0")
     register_expert("atie", atie_expert, label="ATIE", version="1.0")
     register_expert("ml", ml_expert, label="Machine Learning", version="1.0")
+    register_expert("cnn", cnn_expert, label="CNN (Deep + Vision)", version="1.0")
     register_expert("rl", rl_expert, label="Reinforcement Learning", version="1.0")
     register_expert("vision", vision_expert, label="Chart Vision", version="1.0")
     register_expert("indicators", indicators_expert, label="Indicators Panel", version="1.0")

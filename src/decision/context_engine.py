@@ -31,15 +31,17 @@ def build_context_snapshot(
     adx = vol_ratio = volume_ratio = 1.0
     if row is not None:
         try:
-            adx = float(row.get("ADX", 0) or 0)
-            volume_ratio = float(row.get("Volume_Ratio", 1) or 1)
+            from src.indicators import row_scalar
+            adx = row_scalar(row, "ADX")
+            volume_ratio = row_scalar(row, "Volume_Ratio", 1.0)
         except (TypeError, ValueError):
             pass
     if row is not None and hasattr(snapshot, "df"):
         try:
+            from src.indicators import row_scalar
             df = snapshot.df if hasattr(snapshot, "df") else None
             if df is not None and "ATR" in df.columns and len(df) > 50:
-                atr = float(row.get("ATR", 0) or 0)
+                atr = row_scalar(row, "ATR")
                 atr_ma = float(df["ATR"].rolling(50).mean().iloc[-1])
                 vol_ratio = atr / atr_ma if atr_ma > 0 else 1.0
         except Exception:  # noqa: BLE001

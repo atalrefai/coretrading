@@ -40,14 +40,22 @@ def resolve_execution_mode(
     if ctx.mqs_score < mqs_min:
         return "SKIP", 0.0, "HOLD"
 
-    if decision_score >= 90 and conflict_index <= 0.45:
+    full_min = int(thresholds["FULL"].get("min_score", 90))
+    normal_min = int(thresholds["NORMAL"].get("min_score", 80))
+    reduced_min = int(thresholds["REDUCED"].get("min_score", 70))
+    probe_min = int(thresholds["PROBE"].get("min_score", 60))
+
+    if decision_score >= full_min and conflict_index <= 0.45:
         mode, mult = "FULL", float(thresholds["FULL"].get("lot_mult", 1.0))
-    elif decision_score >= 80:
+    elif decision_score >= normal_min:
         mode, mult = "NORMAL", float(thresholds["NORMAL"].get("lot_mult", 0.85))
-    elif decision_score >= 70:
+    elif decision_score >= reduced_min:
         mode, mult = "REDUCED", float(thresholds["REDUCED"].get("lot_mult", 0.60))
-    elif decision_score >= 60:
+    elif decision_score >= probe_min:
         if conflict_index > 0.55:
+            mode, mult = "PROBE", float(thresholds["PROBE"].get("lot_mult", 0.25))
+        elif zcte.get("execute_wait_band", False):
+            # نطاق 60-69 منخفض التعارض: نفّذ probe صغير بدل الانتظار اللانهائي
             mode, mult = "PROBE", float(thresholds["PROBE"].get("lot_mult", 0.25))
         else:
             mode, mult = "WAIT", 0.0

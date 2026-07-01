@@ -59,6 +59,8 @@ function scrollWorkflowStageIntoView(stagesEl, currentEl) {
 }
 let marketLiveInterval = null;
 let monitorInterval = null;
+let dashboardIntervals = [];
+let dashboardShuttingDown = false;
 let profitLiveInterval = null;
 let chartLiveInterval = null;
 let chartOverlays = [];
@@ -70,6 +72,96 @@ let overviewChartSymbol = null;
 const CHART_BARS_PER_DAY = {
   M1: 1440, M5: 288, M15: 96, M30: 48, H1: 24, H4: 6, D1: 1, W1: 1,
 };
+
+/** ألوان وعناوين دعم/مقاومة — حسب المصدر */
+const SR_OVERLAY_STYLES = {
+  market: {
+    name: 'سوق',
+    support: { color: '#14b8a6' },
+    resistance: { color: '#e879f9' },
+  },
+  vision: {
+    name: 'رؤية',
+    support: { color: '#22c55e' },
+    resistance: { color: '#ef4444' },
+  },
+  analysis: {
+    name: 'تحليل',
+    support: { color: '#3b82f6' },
+    resistance: { color: '#f97316' },
+  },
+};
+
+function chartOverlaysFromApi(data) {
+  if (data?.overlays?.length) return data.overlays;
+  return [...(data?.market_levels || []), ...(chartOverlays || [])];
+}
+
+function syncChartOverlaysFromApi(data) {
+  const all = chartOverlaysFromApi(data);
+  chartOverlays = all.filter(o => o.source !== 'market');
+  return all;
+}
+
+function srOverlayLabel(side, sourceName, touches = null) {
+  const word = side === 'resistance' ? 'مقاومة' : 'دعم';
+  let label = `${word} ${sourceName}`;
+  if (touches != null) label += ` (${touches})`;
+  return label;
+}
+
+const SR_SOURCE_PRICE_SHIFT = { market: 0, analysis: 1, vision: 2 };
+const SR_SOURCE_PRICE_SHIFT_PCT = 0.00012;
+
+function adjustSrOverlayPrice(ov) {
+  if (ov.type !== 'support' && ov.type !== 'resistance') return ov;
+  const shift = SR_SOURCE_PRICE_SHIFT[ov.source] ?? 0;
+  if (!shift) return ov;
+  const price = +ov.price;
+  if (!Number.isFinite(price)) return ov;
+  const delta = price * SR_SOURCE_PRICE_SHIFT_PCT * shift;
+  const adjusted = ov.type === 'support' ? price - delta : price + delta;
+  return { ...ov, price: adjusted };
+}
+
+function _srOverlaySide(ov) {
+  if (ov.type === 'resistance') return 'resistance';
+  if (ov.type === 'support') return 'support';
+  const lbl = String(ov.label || '');
+  if (/مقاومة|مقاوم/i.test(lbl)) return 'resistance';
+  if (/دعم/i.test(lbl)) return 'support';
+  const low = lbl.toLowerCase();
+  if (low.includes('resist')) return 'resistance';
+  if (low.includes('support')) return 'support';
+  return 'support';
+}
+
+function normalizeChartOverlays(overlays = []) {
+  const out = [];
+  for (const ov of overlays || []) {
+    const side = _srOverlaySide(ov);
+    if (!['support', 'resistance'].includes(ov.type) && ov.type !== 'level') {
+      out.push(ov);
+      continue;
+    }
+    const source = ov.source || (ov.type === 'level' ? 'market' : 'analysis');
+    const srcSty = SR_OVERLAY_STYLES[source] || SR_OVERLAY_STYLES.market;
+    const sty = srcSty[side] || srcSty.support;
+    const sourceName = ov.source_label || srcSty.name || source;
+    const touchMatch = String(ov.label || '').match(/\((\d+)\)/);
+    const touches = touchMatch ? +touchMatch[1] : null;
+    const label = srOverlayLabel(side, sourceName, touches);
+    out.push(adjustSrOverlayPrice({
+      ...ov,
+      type: side,
+      source,
+      color: sty.color,
+      label,
+      source_label: sourceName,
+    }));
+  }
+  return out;
+}
 
 function chartBarsForOneDay(tf) {
   const bpd = CHART_BARS_PER_DAY[String(tf || '').toUpperCase()] ?? 24;
@@ -85,6 +177,160 @@ let opsLastTs = '';
 let opsPauseScroll = false;
 let opsPollInterval = null;
 let opsHistoryOpen = false;
+
+// ─── System Status Bar (فوق Footer Monitoring Console) ───
+const SSB_RETRY_COOLDOWN_MS = 30000;
+const SSB_POLL_MS = 10000;
+let ssbRetryCounts = {};
+let ssbRestarting = {};
+let ssbLastAttempt = {};
+let ssbPollInterval = null;
+
+function _ssbChipClass(svc) {
+  if (ssbRestarting[svc.id]) return 'restarting';
+  if (!svc.expected) return 'off';
+  if (svc.running) return 'ok';
+  return 'err';
+}
+
+function renderSystemStatusBar(data) {
+  const track = document.getElementById('ssb-track');
+  const summaryText = document.getElementById('ssb-summary-text');
+  const pulse = document.getElementById('ssb-pulse');
+  if (!track || !summaryText) return;
+
+  const services = data?.services || [];
+  const stopped = services.filter(s => s.expected && !s.running);
+
+  if (!services.length) {
+    summaryText.textContent = 'جاري فحص النظام...';
+    if (pulse) pulse.className = 'ssb-pulse';
+    track.innerHTML = '';
+    return;
+  }
+
+  if (stopped.length === 0) {
+    summaryText.textContent = 'النظام سليم — جميع الخدمات تعمل';
+    if (pulse) pulse.className = 'ssb-pulse ok';
+  } else {
+    summaryText.textContent = `${stopped.length} خدمة متوقفة — إعادة تشغيل تلقائي`;
+    if (pulse) pulse.className = 'ssb-pulse err';
+  }
+
+  track.innerHTML = services.map(svc => {
+    const cls = _ssbChipClass(svc);
+    const retries = ssbRetryCounts[svc.id] || 0;
+    let retryHtml = '';
+    if (svc.expected && !svc.running && retries > 0) {
+      retryHtml = `<span class="ssb-retry" title="محاولات إعادة التشغيل">↻${retries}</span>`;
+    } else if (ssbRestarting[svc.id]) {
+      retryHtml = `<span class="ssb-retry">↻…</span>`;
+    }
+    const title = `${svc.detail || ''}${retries ? ` | محاولات: ${retries}` : ''}`;
+    return `<span class="ssb-chip ${cls}" role="listitem" title="${title.replace(/"/g, '&quot;')}">
+      <span class="ssb-dot"></span>
+      <span class="ssb-label">${svc.label}</span>
+      ${retryHtml}
+    </span>`;
+  }).join('');
+}
+
+async function autoRestartStoppedServices(services) {
+  const now = Date.now();
+  for (const svc of services) {
+    if (!svc.expected || svc.running || !svc.restartable) continue;
+    if (ssbRestarting[svc.id]) continue;
+    const last = ssbLastAttempt[svc.id] || 0;
+    if (now - last < SSB_RETRY_COOLDOWN_MS) continue;
+
+    ssbRestarting[svc.id] = true;
+    ssbLastAttempt[svc.id] = now;
+    const attempt = (ssbRetryCounts[svc.id] || 0) + 1;
+    ssbRetryCounts[svc.id] = attempt;
+    renderSystemStatusBar({ services });
+
+    try {
+      const res = await apiRaw('/api/system/services/restart', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ service: svc.id }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (body.success) {
+        opsLogClient(
+          `إعادة تشغيل تلقائي: ${svc.label} — نجح (محاولة ${attempt})`,
+          'system',
+          'status-bar',
+          body.message || '',
+        );
+        if (body.services) renderSystemStatusBar({ services: body.services });
+      } else {
+        opsLogClient(
+          `إعادة تشغيل تلقائي: ${svc.label} — فشل (محاولة ${attempt})`,
+          'warning',
+          'status-bar',
+          body.message || '',
+        );
+      }
+    } catch (e) {
+      opsLogClient(
+        `إعادة تشغيل تلقائي: ${svc.label} — خطأ (محاولة ${attempt})`,
+        'error',
+        'status-bar',
+        e.message || '',
+      );
+    } finally {
+      delete ssbRestarting[svc.id];
+    }
+  }
+}
+
+async function fetchRuntimeServices() {
+  const res = await fetch('/api/system/services', { credentials: 'same-origin' });
+  if (res.ok) return res.json();
+  if (res.status === 404) {
+    const st = await api('/api/status');
+    if (st?.runtime_services?.services?.length) return st.runtime_services;
+  }
+  let data = {};
+  try { data = await res.json(); } catch (_) {}
+  throw new Error(data.error || data.message || res.statusText || `HTTP ${res.status}`);
+}
+
+async function pollSystemStatusBar() {
+  const summaryText = document.getElementById('ssb-summary-text');
+  const pulse = document.getElementById('ssb-pulse');
+  try {
+    const data = await fetchRuntimeServices();
+    const services = data.services || [];
+    services.forEach(svc => {
+      if (svc.running && ssbRetryCounts[svc.id]) {
+        delete ssbRetryCounts[svc.id];
+        delete ssbLastAttempt[svc.id];
+      }
+    });
+    renderSystemStatusBar(data);
+    await autoRestartStoppedServices(services);
+  } catch (e) {
+    if (summaryText) {
+      summaryText.textContent = e?.message?.includes('404')
+        ? 'الخادم يحتاج إعادة تشغيل — المسار غير متاح'
+        : 'تعذّر جلب حالة الخدمات';
+    }
+    if (pulse) pulse.className = 'ssb-pulse warn';
+    const track = document.getElementById('ssb-track');
+    if (track && !track.children.length) {
+      track.innerHTML = '<span class="ssb-chip warn"><span class="ssb-dot"></span><span class="ssb-label">أعد تشغيل اللوحة</span></span>';
+    }
+  }
+}
+
+function initSystemStatusBar() {
+  const bar = document.getElementById('system-status-bar');
+  if (!bar) return;
+  pollSystemStatusBar();
+  ssbPollInterval = setInterval(pollSystemStatusBar, SSB_POLL_MS);
+}
 function markChartUpdating(promise) {
   chartUpdating = true;
   const done = () => { setTimeout(() => { chartUpdating = false; }, 0); };
@@ -108,8 +354,12 @@ function switchToTab(tabId) {
   if (tabId === 'overview') {
     setTimeout(resizeChart, 100);
     scheduleOverviewInsightsRefresh(lastAnalyzeStatus);
+    startOverviewChartAutoRefresh();
+  } else {
+    stopOverviewChartAutoRefresh();
   }
   if (tabId === 'chart-vision') loadChartVision();
+  if (tabId === 'cnn') loadCnnStatus();
   if (tabId === 'projection-history' && typeof window.initProjectionHistoryTab === 'function') {
     window.initProjectionHistoryTab();
   }
@@ -347,27 +597,178 @@ async function loadModeTrainMlPage() {
   }
 }
 
+function _visionCnnAccBadge(acc, label) {
+  if (acc == null) return `<span class="vision-cnn-acc-badge mid">${label}: —</span>`;
+  const pct = (acc * 100).toFixed(1) + '%';
+  const cls = acc >= 0.55 ? 'good' : acc >= 0.4 ? 'mid' : 'low';
+  return `<span class="vision-cnn-acc-badge ${cls}">${label}: ${pct}</span>`;
+}
+
+function _visionCnnLabelBars(dist) {
+  if (!dist || typeof dist !== 'object') return '';
+  const keys = ['SELL', 'HOLD', 'BUY'];
+  const vals = keys.map(k => dist[k] || 0);
+  const max = Math.max(...vals, 1);
+  const cls = { SELL: 'sell', HOLD: 'hold', BUY: 'buy' };
+  return `<div class="vision-cnn-label-bars">${keys.map((k, i) =>
+    `<div class="vision-cnn-label-bar-wrap">
+      <div class="vision-cnn-label-bar ${cls[k]}" style="height:${Math.max(6, (vals[i] / max) * 100)}%"></div>
+      <div>${k}</div><div class="muted">${vals[i]}</div>
+    </div>`
+  ).join('')}</div>`;
+}
+
+function _visionCnnConfusionTable(cm) {
+  if (!cm?.length) return '';
+  const labels = ['SELL', 'HOLD', 'BUY'];
+  const rowMax = cm.map(row => Math.max(...row));
+  let h = '<table class="vision-cnn-cm-table"><thead><tr><th>فعلي \\ متوقع</th>';
+  labels.forEach(l => { h += `<th>${l}</th>`; });
+  h += '</tr></thead><tbody>';
+  cm.forEach((row, ri) => {
+    h += `<tr><th>${labels[ri]}</th>`;
+    row.forEach((v, ci) => {
+      const cellCls = ri === ci ? 'cm-high' : v === 0 ? 'cm-low' : '';
+      h += `<td class="${cellCls}">${v}</td>`;
+    });
+    h += '</tr>';
+  });
+  h += '</tbody></table>';
+  return h;
+}
+
+function _visionCnnHyperRows(tr) {
+  const hp = tr?.hyperparams || {};
+  const rows = [
+    ['الرمز', tr?.symbol],
+    ['الإطار', tr?.timeframe],
+    ['شموع البيانات', tr?.data_bars],
+    ['عيّنات تدريب', tr?.train_samples],
+    ['عيّنات تحقق', tr?.val_samples],
+    ['شموع مستقبلية', tr?.future_bars ?? hp.future_bars],
+    ['عتبة الربح', tr?.profit_threshold != null ? (tr.profit_threshold * 100).toFixed(2) + '%' : null],
+    ['Batch', hp.batch_size],
+    ['Learning Rate', hp.learning_rate],
+    ['Val Split', hp.val_split != null ? (hp.val_split * 100).toFixed(0) + '%' : null],
+    ['Render Bars', hp.render_bars],
+    ['Step', hp.step],
+    ['Warmup', hp.warmup_bars],
+    ['Max Samples', hp.max_samples],
+    ['حجم الأوزان', tr?.weights_size_kb != null ? tr.weights_size_kb + ' KB' : null],
+    ['مدة التدريب', tr?.duration_sec != null ? tr.duration_sec + ' ث' : null],
+  ];
+  return rows.filter(([, v]) => v != null && v !== '—')
+    .map(([k, v]) => _modeInfoRow(k, v)).join('');
+}
+
+function buildVisionCnnTrainHtml(tr, cnnLoaded) {
+  if (!tr) return '<p class="muted xs">لا سجل تدريب — اضغط «تدريب CNN»</p>';
+  if (tr.error) return `<p class="negative xs">${tr.error}</p>`;
+  if (!tr.enabled && !tr.trained_at && tr.val_accuracy == null) {
+    return `<p class="muted xs">${cnnLoaded ? 'CNN محمّل ✓ — لا سجل تدريب حديث' : 'اضغط «تدريب CNN» (يتطلب PyTorch)'}</p>`;
+  }
+  const pca = tr.per_class_accuracy || {};
+  let h = '<div class="vision-cnn-summary">';
+  h += _visionCnnAccBadge(tr.val_accuracy, 'Val Acc');
+  h += _visionCnnAccBadge(tr.train_accuracy, 'Train Acc');
+  if (tr.best_epoch) h += `<span class="vision-cnn-acc-badge mid">Best Epoch: ${tr.best_epoch}/${tr.epochs || '—'}</span>`;
+  h += '</div>';
+  h += [
+    _modeInfoRow('الحالة', cnnLoaded ? 'محمّل ✓' : 'غير محمّل'),
+    _modeInfoRow('PyTorch', tr.pytorch_available ? 'متاح ✓' : '—'),
+    _modeInfoRow('عيّنات', `${tr.samples ?? '—'} (تدريب ${tr.train_samples ?? '—'} · تحقق ${tr.val_samples ?? '—'})`),
+    _modeInfoRow('دقة الفئات', ['SELL', 'HOLD', 'BUY'].map(k =>
+      pca[k] != null ? `${k} ${(pca[k] * 100).toFixed(0)}%` : null).filter(Boolean).join(' · ') || '—'),
+    _modeInfoRow('آخر تدريب', tr.trained_at ? new Date(tr.trained_at).toLocaleString('ar') : '—'),
+  ].join('');
+  if (tr.epoch_history?.length) {
+    const last = tr.epoch_history[tr.epoch_history.length - 1];
+    h += _modeInfoRow('آخر Epoch', `loss ${last.train_loss?.toFixed(3) ?? '—'} / val ${last.val_loss?.toFixed(3) ?? '—'}`);
+  }
+  return h;
+}
+
+function renderVisionCnnEpochChart(tr, elId) {
+  const el = document.getElementById(elId);
+  if (!el) return;
+  const hist = tr?.epoch_history || [];
+  if (!hist.length || !window.Plotly) {
+    el.innerHTML = hist.length ? '<p class="muted xs">Plotly غير متاح</p>' : '<p class="muted xs">يظهر بعد التدريب</p>';
+    return;
+  }
+  el.innerHTML = '';
+  const xs = hist.map(e => `E${e.epoch}`);
+  Plotly.newPlot(el, [
+    {
+      type: 'scatter', mode: 'lines+markers', name: 'Val Acc', x: xs,
+      y: hist.map(e => e.val_acc),
+      line: { color: '#22c55e', width: 2 }, marker: { size: 6 },
+    },
+    {
+      type: 'scatter', mode: 'lines+markers', name: 'Train Acc', x: xs,
+      y: hist.map(e => e.train_acc),
+      line: { color: '#6366f1', width: 2, dash: 'dot' }, marker: { size: 5 },
+    },
+    {
+      type: 'scatter', mode: 'lines', name: 'Val Loss', x: xs,
+      y: hist.map(e => e.val_loss),
+      yaxis: 'y2', line: { color: '#f59e0b', width: 1.5 },
+    },
+  ], {
+    paper_bgcolor: 'transparent', plot_bgcolor: 'transparent',
+    font: { color: '#a8b8cc', size: 10 },
+    margin: { t: 24, r: 48, b: 36, l: 44 },
+    legend: { orientation: 'h', y: 1.12, font: { size: 9 } },
+    xaxis: { gridcolor: '#3a4555' },
+    yaxis: { title: 'Accuracy', gridcolor: '#3a4555', range: [0, 1], tickformat: '.0%' },
+    yaxis2: { title: 'Loss', overlaying: 'y', side: 'right', gridcolor: 'transparent', showgrid: false },
+  }, { responsive: true, displayModeBar: false });
+}
+
+function renderVisionCnnDistPanel(tr, elId) {
+  const el = document.getElementById(elId);
+  if (!el) return;
+  const dist = tr?.label_distribution;
+  const cm = tr?.confusion_matrix;
+  if (!dist && !cm) {
+    el.innerHTML = '<p class="muted xs">يظهر بعد التدريب</p>';
+    return;
+  }
+  let h = '';
+  if (dist) {
+    h += '<div class="xs muted" style="margin-bottom:.25rem">توزيع التسميات (كل العيّنات)</div>';
+    h += _visionCnnLabelBars(dist);
+  }
+  if (cm) {
+    h += '<div class="xs muted" style="margin-top:.65rem">مصفوفة الالتباس (مجموعة التحقق)</div>';
+    h += _visionCnnConfusionTable(cm);
+  }
+  el.innerHTML = h;
+}
+
 async function loadModeVisionCnnPage() {
   const infoEl = document.getElementById('mode-vision-cnn-info');
   const dot = document.getElementById('mode-vision-cnn-dot');
   const label = document.getElementById('mode-vision-cnn-status-label');
+  const metaEl = document.getElementById('mode-vision-cnn-status-meta');
+  const hyperEl = document.getElementById('mode-vision-cnn-hyper');
   try {
-    const status = await api('/api/vision/status');
-    const tr = status.cnn_train || {};
+    const [status, trainMeta] = await Promise.all([
+      api('/api/vision/status'),
+      api('/api/vision/train-cnn').catch(() => ({})),
+    ]);
+    const tr = { ...(trainMeta || {}), ...(status.cnn_train || {}) };
     const loaded = !!status.cnn_loaded;
     if (dot) dot.className = 'mode-status-dot ' + (loaded ? 'running' : 'idle');
     if (label) label.textContent = loaded ? 'CNN محمّل' : 'CNN غير محمّل';
-    if (infoEl) {
-      const errLine = tr.error ? _modeInfoRow('خطأ', tr.error) : '';
-      infoEl.innerHTML = [
-        _modeInfoRow('PyTorch', tr.pytorch_available ?? status.pytorch_available ? 'متاح ✓' : '—'),
-        _modeInfoRow('Val Accuracy', tr.val_accuracy != null ? (tr.val_accuracy * 100).toFixed(1) + '%' : '—'),
-        _modeInfoRow('عيّنات', tr.samples ?? '—'),
-        _modeInfoRow('Epochs', tr.epochs ?? '—'),
-        _modeInfoRow('آخر تدريب', tr.trained_at ? new Date(tr.trained_at).toLocaleString('ar') : '—'),
-        errLine,
-      ].filter(Boolean).join('');
+    if (metaEl) {
+      const acc = tr.val_accuracy != null ? `Val ${(tr.val_accuracy * 100).toFixed(1)}%` : 'لا تدريب';
+      metaEl.textContent = `${tr.symbol || status.config?.symbol || '—'} · ${tr.timeframe || '—'} · ${acc}`;
     }
+    if (infoEl) infoEl.innerHTML = buildVisionCnnTrainHtml(tr, loaded);
+    if (hyperEl) hyperEl.innerHTML = _visionCnnHyperRows(tr) || '<p class="muted xs">—</p>';
+    renderVisionCnnEpochChart(tr, 'mode-vision-cnn-epoch-chart');
+    renderVisionCnnDistPanel(tr, 'mode-vision-cnn-dist');
   } catch (e) {
     if (infoEl) infoEl.innerHTML = '<p class="negative xs">' + e.message + '</p>';
   }
@@ -420,23 +821,31 @@ async function runModeVisionTrainCnn() {
   if (btn) btn.disabled = true;
   if (output) {
     output.classList.remove('empty');
-    output.textContent = 'جاري تدريب Vision CNN...';
+    output.innerHTML = '<p class="muted xs">جاري تدريب Vision CNN — جلب البيانات، رسم الشارتات، تدريب الشبكة...</p>';
   }
   try {
     const result = await api('/api/vision/train-cnn', { method: 'POST' });
-    const acc = result.val_accuracy != null ? `${(result.val_accuracy * 100).toFixed(1)}%` : '—';
     if (result.enabled) {
-      const text = `اكتمل التدريب\nVal Accuracy: ${acc}\nعيّنات: ${result.samples || 0}\nEpochs: ${result.epochs ?? '—'}`;
-      if (output) output.textContent = text;
-      toast(`CNN: val_acc ${acc}`, 'ok');
+      const acc = result.val_accuracy != null ? `${(result.val_accuracy * 100).toFixed(1)}%` : '—';
+      if (output) {
+        output.classList.remove('empty');
+        output.innerHTML = buildVisionCnnTrainHtml(result, true);
+      }
+      toast(`CNN: val_acc ${acc} · ${result.duration_sec ?? '?'}ث · epoch ${result.best_epoch}/${result.epochs}`, 'ok');
     } else {
       const err = result.error || result.message || 'فشل التدريب';
-      if (output) output.textContent = 'خطأ: ' + err;
+      if (output) {
+        output.classList.remove('empty');
+        output.innerHTML = `<p class="negative xs">${err}</p>`;
+      }
       toast(`CNN: ${err}`, 'err');
     }
     loadModeVisionCnnPage();
   } catch (e) {
-    if (output) output.textContent = 'خطأ: ' + e.message;
+    if (output) {
+      output.classList.remove('empty');
+      output.innerHTML = '<p class="negative xs">' + e.message + '</p>';
+    }
     toast('CNN: ' + e.message, 'err');
   } finally {
     if (btn) btn.disabled = false;
@@ -494,7 +903,16 @@ async function api(url, opts = {}) {
     if (body == null) body = '{}';
   }
 
-  const res = await fetch(url, { ...opts, method, headers, body, credentials: 'same-origin' });
+  let res;
+  try {
+    res = await fetch(url, { ...opts, method, headers, body, credentials: 'same-origin' });
+  } catch (e) {
+    throw new Error(
+      isTransientFetchError(e)
+        ? 'تعذّر الاتصال بالخادم — تحقق من تشغيل لوحة التحكم'
+        : (e.message || 'خطأ شبكة'),
+    );
+  }
   const contentType = res.headers.get('content-type') || '';
 
   if (res.status === 401) {
@@ -553,6 +971,42 @@ function toast(msg, type = 'info') {
   opsLogClient(msg, OPS_CAT_MAP[type] || 'information', 'toast');
 }
 
+const _toastCooldown = {};
+function toastOnce(msg, type = 'info', key = msg, cooldownMs = 30000) {
+  const now = Date.now();
+  if (_toastCooldown[key] && now - _toastCooldown[key] < cooldownMs) return;
+  _toastCooldown[key] = now;
+  toast(msg, type);
+}
+
+function isTransientFetchError(e) {
+  const msg = String(e?.message || e || '').toLowerCase();
+  return msg === 'failed to fetch'
+    || msg.includes('networkerror')
+    || msg.includes('network request failed')
+    || msg.includes('load failed')
+    || msg.includes('تعذّر الاتصال بالخادم');
+}
+
+function reportPanelLoadError(prefix, e, { silent = false, toastKey = '' } = {}) {
+  if (silent) {
+    console.warn(prefix, e);
+    return;
+  }
+  const msg = String(e?.message || e || 'خطأ غير معروف');
+  if (isTransientFetchError(e)) {
+    toastOnce(
+      `${prefix}: تعذّر الاتصال بالخادم — أعد المحاولة بعد لحظات`,
+      'err',
+      toastKey || `${prefix}-transient`,
+      60000,
+    );
+  } else {
+    toastOnce(`${prefix}: ${msg}`, 'err', toastKey || `${prefix}-${msg}`, 15000);
+  }
+  console.warn(prefix, e);
+}
+
 function opsLogClient(message, category = 'information', source = 'dashboard', detail = null) {
   const entry = {
     id: 'c' + Date.now(),
@@ -565,6 +1019,7 @@ function opsLogClient(message, category = 'information', source = 'dashboard', d
   opsMessages.push(entry);
   if (opsMessages.length > 2000) opsMessages = opsMessages.slice(-2000);
   renderOpsConsoleLine(entry);
+  if (dashboardShuttingDown) return;
   apiRaw('/api/ops/log', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -948,9 +1403,121 @@ function setChartTfActive(tf) {
 }
 
 let projectionRefreshInFlight = false;
-let projectionAutoRefreshTimer = null;
 
-async function refreshProjectionChart({ silent = false } = {}) {
+const OVERVIEW_AUTO_REFRESH_MS = 60000;
+
+function fmtChartRefreshCountdown(secs) {
+  if (secs <= 0) return '↻ الآن';
+  const m = Math.floor(secs / 60);
+  const s = secs % 60;
+  return m > 0 ? `↻ ${m}:${String(s).padStart(2, '0')}` : `↻ ${s}ث`;
+}
+
+function isOverviewTabActive() {
+  return document.getElementById('tab-overview')?.classList.contains('active');
+}
+
+function makeOverviewAutoRefresher({ countdownElId, doRefresh }) {
+  let refreshTimer = null;
+  let countdownTimer = null;
+  let nextAt = 0;
+  let refreshing = false;
+
+  function shouldRun() {
+    return isOverviewTabActive() && !document.hidden;
+  }
+
+  function updateCountdownEl() {
+    const el = document.getElementById(countdownElId);
+    if (!el) return;
+    if (refreshing) {
+      el.textContent = '↻ جاري…';
+      el.classList.add('refreshing');
+      return;
+    }
+    el.classList.remove('refreshing');
+    const remain = Math.max(0, Math.ceil((nextAt - Date.now()) / 1000));
+    el.textContent = fmtChartRefreshCountdown(remain);
+  }
+
+  async function tickRefresh() {
+    if (!shouldRun()) return;
+    refreshing = true;
+    updateCountdownEl();
+    try {
+      await doRefresh();
+    } catch (_) { /* ignore */ }
+    finally {
+      refreshing = false;
+      if (shouldRun()) arm();
+      else updateCountdownEl();
+    }
+  }
+
+  function arm() {
+    nextAt = Date.now() + OVERVIEW_AUTO_REFRESH_MS;
+    updateCountdownEl();
+    if (refreshTimer) clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(tickRefresh, OVERVIEW_AUTO_REFRESH_MS);
+  }
+
+  function start() {
+    stop();
+    if (!shouldRun()) return;
+    arm();
+    countdownTimer = setInterval(updateCountdownEl, 1000);
+  }
+
+  function stop() {
+    if (refreshTimer) clearTimeout(refreshTimer);
+    refreshTimer = null;
+    if (countdownTimer) clearInterval(countdownTimer);
+    countdownTimer = null;
+    refreshing = false;
+    const el = document.getElementById(countdownElId);
+    if (el) {
+      el.textContent = '—';
+      el.classList.remove('refreshing');
+    }
+  }
+
+  function reset() {
+    if (!shouldRun()) return;
+    arm();
+  }
+
+  return { start, stop, reset };
+}
+
+const overviewPriceChartRefresher = makeOverviewAutoRefresher({
+  countdownElId: 'price-chart-countdown',
+  doRefresh: () => loadMarket(true),
+});
+
+const overviewProjectionChartRefresher = makeOverviewAutoRefresher({
+  countdownElId: 'projection-chart-countdown',
+  doRefresh: () => refreshProjectionChart({ silent: true, record: false }),
+});
+
+function startOverviewChartAutoRefresh() {
+  overviewPriceChartRefresher.start();
+  overviewProjectionChartRefresher.start();
+}
+
+function stopOverviewChartAutoRefresh() {
+  overviewPriceChartRefresher.stop();
+  overviewProjectionChartRefresher.stop();
+}
+
+function projectionQueryParams(record = false) {
+  const sym = configRaw?.trading?.symbol || 'XAUUSD@';
+  const tf = getOverviewChartTf() || configRaw?.trading?.timeframe || 'M5';
+  const qs = new URLSearchParams({ symbol: sym, timeframe: tf });
+  if (!record) qs.set('record', '0');
+  return qs.toString();
+}
+
+async function refreshProjectionChart({ silent = false, record = false } = {}) {
   if (projectionRefreshInFlight) return null;
   const wrap = document.getElementById('overview-projection-chart');
   const summaryEl = document.getElementById('overview-projection-summary');
@@ -963,7 +1530,7 @@ async function refreshProjectionChart({ silent = false } = {}) {
     }
   }
   try {
-    const resp = await api('/api/projection/refresh', { method: 'POST' });
+    const resp = await api(`/api/projection/refresh?${projectionQueryParams(record)}`, { method: 'POST' });
     const proj = resp.projection;
     if (proj?.enabled) {
       if (lastAnalyzeStatus) lastAnalyzeStatus.price_projection = proj;
@@ -983,13 +1550,11 @@ async function refreshProjectionChart({ silent = false } = {}) {
   return null;
 }
 
-function scheduleProjectionAutoRefresh() {
-  if (projectionAutoRefreshTimer) clearTimeout(projectionAutoRefreshTimer);
-  projectionAutoRefreshTimer = setTimeout(() => refreshProjectionChart({ silent: true }), 400);
-}
-
 function initProjectionControls() {
-  bindClick('btn-projection-refresh', () => refreshProjectionChart({ silent: false }));
+  bindClick('btn-projection-refresh', () => {
+    overviewProjectionChartRefresher.reset();
+    refreshProjectionChart({ silent: false, record: true });
+  });
 }
 
 function initChartTimeframeSelector() {
@@ -1003,9 +1568,14 @@ function initChartTimeframeSelector() {
     overviewChartTf = tf;
     chartViewport = null;
     setChartTfActive(tf);
+    overviewPriceChartRefresher.reset();
+    overviewProjectionChartRefresher.reset();
     loadMarket(true);
   });
-  bindClick('btn-chart-refresh', () => loadMarket(true));
+  bindClick('btn-chart-refresh', () => {
+    overviewPriceChartRefresher.reset();
+    loadMarket(true);
+  });
 }
 
 function clearOverviewLayoutStorage() {
@@ -1169,7 +1739,8 @@ async function loadMarket(includeChart = true) {
     } catch (_) {}
     if (includeChart) {
       chartViewport = null;
-      renderChart(data.candles, [...(data.market_levels || []), ...chartOverlays]);
+      const allOverlays = syncChartOverlaysFromApi(data);
+      renderChart(data.candles, normalizeChartOverlays(allOverlays));
     }
     renderMarketSummary(data);
     loadOverviewEquity();
@@ -1371,22 +1942,36 @@ function renderChart(candles, overlays = [], { preserveViewport = false } = {}) 
         ax: 0, ay: ov.signal === 'BUY' ? 50 : -50,
       });
     } else if (ov.price) {
+      const isSr = ov.type === 'support' || ov.type === 'resistance';
       shapes.push({
         type: 'line', xref: 'paper', x0: 0, x1: 1,
         yref: 'y', y0: ov.price, y1: ov.price,
         line: { color: ov.color, width: 1.5, dash: 'dash' },
       });
-      annotations.push({
-        xref: 'paper', x: 1, y: ov.price, text: ov.label,
-        showarrow: false, font: { color: ov.color, size: 12 }, xanchor: 'left',
-      });
+      if (isSr) {
+        const srcSty = SR_OVERLAY_STYLES[ov.source] || SR_OVERLAY_STYLES.market;
+        const sourceLabel = ov.source_label || srcSty.name || ov.source || '';
+        annotations.push({
+          xref: 'paper', x: 0, y: ov.price, text: sourceLabel,
+          showarrow: false, font: { color: ov.color, size: 11 }, xanchor: 'right',
+        });
+        annotations.push({
+          xref: 'paper', x: 1, y: ov.price, text: ov.label,
+          showarrow: false, font: { color: ov.color, size: 12 }, xanchor: 'left',
+        });
+      } else {
+        annotations.push({
+          xref: 'paper', x: 1, y: ov.price, text: ov.label,
+          showarrow: false, font: { color: ov.color, size: 12 }, xanchor: 'left',
+        });
+      }
     }
   });
 
   Plotly.newPlot(el, traces, {
     paper_bgcolor: 'transparent', plot_bgcolor: 'rgba(15,20,28,.35)',
     font: { color: '#a8b8cc', family: 'Segoe UI', size: 13 },
-    margin: { t: 36, r: 72, b: 56, l: 68 },
+    margin: { t: 36, r: 88, b: 56, l: 72 },
     xaxis: {
       gridcolor: '#3a4555', gridwidth: 1,
       rangeslider: { visible: false }, type: 'category',
@@ -1591,7 +2176,7 @@ async function refreshAnalysisView() {
       const marketTab = document.getElementById('tab-market');
       const overviewTab = document.getElementById('tab-overview');
       if (marketTab?.classList.contains('active') || overviewTab?.classList.contains('active')) {
-        loadMarket(false);
+        loadMarket(true);
       }
     }
     if (st.atie_report?.enabled) renderAtieReport(st.atie_report, false, st);
@@ -1795,6 +2380,8 @@ function finishAnalysisCycle(st) {
     }
     return;
   }
+
+  if (st.chart_overlays?.length) chartOverlays = st.chart_overlays;
 
   const atieComplete = st.mode === 'atie' && st.atie_report?.enabled;
   if (atieComplete) {
@@ -2313,7 +2900,8 @@ function formatDecisionShort(decision, scale) {
   const conf = scale === 1
     ? `${(Number(decision.confidence) * 100).toFixed(0)}%`
     : `${normalizeConfidence10(decision.confidence).toFixed(1)}/10`;
-  return `${bi.ar} (${conf})`;
+  const confLabel = scale === 1 ? 'ثقة' : 'ثقة تحليل';
+  return `${bi.ar} · ${confLabel} ${conf}`;
 }
 
 function getLlmTradeLevels(st) {
@@ -2382,6 +2970,15 @@ function renderOverviewHeaderStatus(st) {
   setTextIfChanged(document.getElementById('ov-atie-decision'), formatDecisionShort(atie, 1));
   applyMetricTone(document.getElementById('ov-llm-decision-wrap'), llm?.signal ? signalTone(llm.signal) : 'neutral');
   applyMetricTone(document.getElementById('ov-atie-decision-wrap'), atie?.signal ? signalTone(atie.signal) : 'neutral');
+
+  const finalSig = st?.signal;
+  if (finalSig?.anomaly_pause) {
+    const pauseNote = ' · إيقاف شذوذ';
+    const llmEl = document.getElementById('ov-llm-decision');
+    if (llmEl && llm && !llmEl.textContent.includes('إيقاف شذوذ')) {
+      setTextIfChanged(llmEl, formatDecisionShort(llm, 10) + pauseNote);
+    }
+  }
 
   const sig = st?.signal;
   const infEl = document.getElementById('ov-inference-time');
@@ -2524,9 +3121,10 @@ function renderLiveDecisionsBar(st) {
 
     if (confEl) {
       const confRaw = Number(decision.confidence);
-      confEl.textContent = scale === 1
-        ? `${(confRaw * 100).toFixed(0)}%`
-        : `${normalizeConfidence10(confRaw).toFixed(1)}/10`;
+      const confText = scale === 1
+        ? `ثقة ${(confRaw * 100).toFixed(0)}%`
+        : `ثقة تحليل ${normalizeConfidence10(confRaw).toFixed(1)}/10`;
+      confEl.textContent = confText;
     }
   };
 
@@ -2721,8 +3319,8 @@ function _overviewVisionSrSummary(v) {
   const sup = v?.support_zones?.[0]?.price;
   const res = v?.resistance_zones?.[0]?.price;
   const parts = [];
-  if (sup != null) parts.push(`دعم ${sup}`);
-  if (res != null) parts.push(`مقا ${res}`);
+  if (sup != null) parts.push(`دعم رؤية ${sup}`);
+  if (res != null) parts.push(`مقاومة رؤية ${res}`);
   return parts.length ? parts.join(' · ') : '—';
 }
 
@@ -2857,7 +3455,7 @@ function renderOverviewEnginesSummary(st) {
       <div class="overview-engine-card analyze">
         <div class="overview-engine-head">
           <span class="overview-engine-title">تحليل السوق — Analyze</span>
-          <span class="overview-engine-signal ${sigAction}">${SIGNAL_BILINGUAL[llm?.signal]?.ar || llm?.signal || '—'} · ${conf10}/10</span>
+          <span class="overview-engine-signal ${sigAction}">${SIGNAL_BILINGUAL[llm?.signal]?.ar || llm?.signal || '—'} · ثقة تحليل ${conf10}/10</span>
         </div>
         <div class="overview-engine-metrics">
           ${overviewMetricHtml('حالة السوق', condition)}
@@ -3234,7 +3832,7 @@ function renderPriceProjection(st, { skipAutoRefresh = false } = {}) {
   }
 
   renderProjectionChart(proj);
-  if (!skipAutoRefresh) scheduleProjectionAutoRefresh();
+  if (!skipAutoRefresh && isOverviewTabActive()) overviewProjectionChartRefresher.reset();
 
   const candlesEl = document.getElementById('overview-projection-candles');
   if (candlesEl && proj.candles?.length) {
@@ -3578,6 +4176,7 @@ function renderAnalysisResult(st) {
   renderAnalyzeSummary(st);
   renderLiveDecisionsBar(st);
   renderAnalysisMLInline(st);
+  renderDecisionSources(st);
   renderZcteDecisionPanel(st);
   renderZcteDecisionPanel(st, '-overview');
 }
@@ -3585,12 +4184,124 @@ function renderAnalysisResult(st) {
 function isZctePanelVisible(st) {
   const zcteOn = configRaw?.zcte?.enabled || st?.signal?.zcte_enabled;
   if (!zcteOn) return false;
+  if (configRaw?.zcte?.show_decision_panel) return true;
   return !!(
-    configRaw?.zcte?.show_decision_panel
-    || configRaw?.intelligence_engine?.auto_trade
+    configRaw?.intelligence_engine?.auto_trade
     || st?.zcte_decision_brief
     || st?.signal?.zcte_decision_brief
+    || (st?.signal?.engine_votes || []).length
   );
+}
+
+function _weightFromBreakdown(breakdown, source) {
+  const row = (breakdown || []).find(s => String(s.source).toLowerCase() === source);
+  return row ? `${row.weight_pct}% → ${row.action}` : '';
+}
+
+function renderDecisionSources(st) {
+  const panel = document.getElementById('decision-sources-panel');
+  const grid = document.getElementById('decision-sources-grid');
+  const metaEl = document.getElementById('decision-ml-meta');
+  if (!panel || !grid) return;
+
+  const sig = st?.signal || {};
+  const llm = st?.llm_signal || {};
+  const ml = st?.ml_signal || {};
+  const rl = st?.rl_signal || {};
+  const vision = st?.vision_signal || {};
+  const atie = st?.atie_report || {};
+  const breakdown = st?.confidence_breakdown?.sources || [];
+  const engineVotes = sig.engine_votes || st?.decision_meta?.votes || [];
+
+  const cards = [];
+  const llmSig = llm.signal || sig._llm_signal;
+  if (llm.signal || st?.llm_signal) {
+    const conf = llm.confidence > 10 ? llm.confidence / 10 : (llm.confidence || sig.confidence);
+    cards.push({
+      cls: 'src-llm', name: 'LLM (Mistral)', signal: llm.signal || '—',
+      detail: conf ? `${Number(conf).toFixed(1)}/10` : '—',
+      weight: _weightFromBreakdown(breakdown, 'llm'),
+    });
+  }
+  if (atie?.enabled) {
+    const act = atie['12_trading_decision']?.action || 'HOLD';
+    const conf = atie['10_confidence_score']?.overall;
+    cards.push({
+      cls: 'src-atie', name: 'ATIE', signal: act,
+      detail: conf != null ? `${Math.round(conf * 100)}%` : '—',
+      weight: _weightFromBreakdown(breakdown, 'atie'),
+    });
+  }
+  if (ml?.enabled !== false) {
+    const mconf = Math.round((ml.confidence || 0) * 100);
+    cards.push({
+      cls: 'src-ml', name: 'ML (مدرب)', signal: ml.signal || 'HOLD',
+      detail: ml.models_count ? `${mconf}% · ${ml.models_count} نموذج` : `${mconf}%`,
+      weight: _weightFromBreakdown(breakdown, 'ml'),
+    });
+  }
+  if (rl?.enabled) {
+    cards.push({
+      cls: 'src-ml', name: 'RL', signal: rl.signal || 'HOLD',
+      detail: `${Math.round((rl.confidence || 0) * 100)}%`,
+      weight: _weightFromBreakdown(breakdown, 'rl'),
+    });
+  }
+  if (vision?.enabled) {
+    cards.push({
+      cls: 'src-atie', name: 'Vision', signal: vision.signal || 'HOLD',
+      detail: `${Math.round((vision.calibrated_confidence || vision.confidence || 0) * 100)}%`,
+      weight: _weightFromBreakdown(breakdown, 'vision'),
+    });
+  }
+  if (sig.signal && !cards.length) {
+    cards.push({ cls: '', name: 'القرار النهائي', signal: sig.signal, detail: String(sig.confidence ?? '—'), weight: '' });
+  }
+
+  const show = cards.length > 0 || engineVotes.length > 0;
+  panel.hidden = !show;
+  if (!show) return;
+
+  let html = cards.map(c => `
+    <div class="decision-source-card ${c.cls}">
+      <div class="src-name">${escHtml(c.name)}</div>
+      <div class="src-signal signal-${(c.signal || 'hold').toLowerCase()}">${escHtml(c.signal)}</div>
+      <div class="src-weight">${escHtml(c.detail)}${c.weight ? ' · ' + escHtml(c.weight) : ''}</div>
+    </div>`).join('');
+
+  if (engineVotes.length) {
+    html += engineVotes.slice(0, 8).map(v => `
+      <div class="decision-source-card">
+        <div class="src-name">ZCTE · ${escHtml(v.engine_id || v.source || '—')}</div>
+        <div class="src-signal">${escHtml(v.action || '—')}</div>
+        <div class="src-weight">وزن ${Math.round((v.effective_weight || v.weight || 0) * 100)}%</div>
+      </div>`).join('');
+  }
+  grid.innerHTML = html;
+
+  if (metaEl) {
+    const meta = ml.meta_filter || {};
+    const votes = (ml.votes || []).map(v => `${v.model}:${v.signal}`).join(', ');
+    const parts = [];
+    if (votes) parts.push(`تصويت ML: ${votes}`);
+    if (meta.enabled) {
+      parts.push(`Meta-model: ${meta.take_trade ? 'يسمح بالتداول' : 'يرفض'} (${Math.round((meta.probability || 0) * 100)}%)`);
+    } else if (ml.enabled && ml.signal && ml.signal !== 'HOLD') {
+      parts.push('Meta-model: غير محمّل — شغّل تدريب ML من تبويب ML');
+    }
+    if (st?.signal?.anomaly_pause) {
+      parts.push('⚠ إيقاف مؤقت بسبب شذوذ حرج — القرار النهائي HOLD');
+    } else if (st?.anomaly_report?.anomalies?.length) {
+      const spreadAnom = st.anomaly_report.anomalies.find(a => a.type === 'spread_anomaly');
+      if (spreadAnom) {
+        parts.push(`سبريد: ${spreadAnom.spread_pips} نقطة (حد ${spreadAnom.spread_threshold || '—'})`);
+      }
+    }
+    if (st?.trade_memory_reconciled) {
+      parts.push(`مزامنة صفقات: ${st.trade_memory_reconciled}`);
+    }
+    metaEl.textContent = parts.join(' · ') || 'النماذج المدربة تُحمَّل من data/ml_models/ وتُدمج في كل تحليل';
+  }
 }
 
 function isAutoTradeEnabled() {
@@ -3606,10 +4317,29 @@ function renderZcteDecisionPanel(st, suffix = '') {
   if (!panel) return;
 
   const brief = st?.zcte_decision_brief || st?.signal?.zcte_decision_brief || st?.decision_meta?.zcte_decision_brief;
-  const show = isZctePanelVisible(st) && brief && Object.keys(brief).length > 0;
+  const engineVotes = st?.signal?.engine_votes || [];
+  const show = isZctePanelVisible(st) && (
+    (brief && Object.keys(brief).length > 0) || engineVotes.length > 0
+  );
 
   panel.hidden = !show;
   if (!show) return;
+
+  if (!brief || !Object.keys(brief).length) {
+    if (summaryEl) summaryEl.innerHTML = '<p class="muted xs">ملخص ZCTE — راجع بطاقات المصادر أعلاه</p>';
+    if (enginesEl && engineVotes.length) {
+      enginesEl.innerHTML = `
+        <div class="zcte-engine-row header"><span>المحرك</span><span>إشارة</span><span>ثقة</span><span>الوزن</span><span>—</span></div>
+        ${engineVotes.map(v => `<div class="zcte-engine-row">
+          <span>${escHtml(v.engine_id || v.source || '—')}</span>
+          <span>${escHtml(v.action || '—')}</span>
+          <span>${Math.round((v.confidence || 0) * 100)}%</span>
+          <span>${Math.round((v.effective_weight || v.weight || 0) * 100)}%</span>
+          <span>—</span>
+        </div>`).join('')}`;
+    }
+    return;
+  }
 
   const score = brief.decision_score ?? 0;
   const scoreCls = score >= 80 ? 'score-high' : score >= 60 ? 'score-mid' : 'score-low';
@@ -3664,10 +4394,14 @@ async function pollZcteStatus() {
     return;
   }
   try {
-    const [data, experts] = await Promise.all([
+    const [data, experts, reliability] = await Promise.all([
       api('/api/zcte/status'),
       api('/api/zcte/experts').catch(() => ({ experts: [] })),
+      api('/api/zcte/reliability').catch(() => null),
     ]);
+    if (reliability && !reliability.error) {
+      data.reliability = reliability;
+    }
     data.experts = experts.experts || [];
     renderZcteReliabilityPanel(data);
   } catch (_) {}
@@ -4514,8 +5248,10 @@ function renderSignal(signal, id) {
 }
 
 // ─── Intelligence / ATIE Tab ────────────────────────────
-async function loadIntelligence() {
-  try {
+let intelligenceLoadPromise = null;
+let intelligenceLoadQueued = false;
+
+async function _loadIntelligenceCore() {
     let analyzeSt = null;
     try {
       analyzeSt = await api('/api/analyze/status');
@@ -4575,9 +5311,35 @@ async function loadIntelligence() {
       renderAtieReport(null);
     }
     if (analyzeSt) renderAtieDecisionMeta(analyzeSt);
-  } catch (e) {
-    toast('فشل تحميل بيانات ATIE: ' + e.message, 'err');
+}
+
+async function loadIntelligence(opts = {}) {
+  const silent = !!opts.silent;
+  if (intelligenceLoadPromise) {
+    intelligenceLoadQueued = true;
+    return intelligenceLoadPromise;
   }
+
+  const run = async (attempt) => {
+    try {
+      await _loadIntelligenceCore();
+    } catch (e) {
+      if (attempt < 1 && isTransientFetchError(e)) {
+        await new Promise((r) => setTimeout(r, 1200));
+        return run(attempt + 1);
+      }
+      reportPanelLoadError('فشل تحميل بيانات ATIE', e, { silent, toastKey: 'atie-load' });
+    }
+  };
+
+  intelligenceLoadPromise = run(0).finally(() => {
+    intelligenceLoadPromise = null;
+    if (intelligenceLoadQueued) {
+      intelligenceLoadQueued = false;
+      loadIntelligence({ silent: true });
+    }
+  });
+  return intelligenceLoadPromise;
 }
 
 // ─── Historical Analysis ────────────────────────────────
@@ -5608,7 +6370,8 @@ async function toggleAutoTrade() {
     if (running) {
       await stopBot();
     } else {
-      await startBot('demo');
+      const mode = document.getElementById('auto-trade-mode')?.value || 'demo';
+      await startBot(mode);
     }
   } finally {
     btn.disabled = false;
@@ -5822,15 +6585,40 @@ async function loadMonitoring(probe = false) {
   const extGrid = document.getElementById('monitor-external-grid');
   if (extGrid) extGrid.innerHTML = '<div class="loading"><div class="spinner"></div></div>';
   try {
-    const [data, tg] = await Promise.all([
+    const [data, tg, health] = await Promise.all([
       api('/api/monitoring/overview?probe=' + (probe ? '1' : '0')),
       api('/api/config/telegram'),
+      api('/api/health/detailed').catch(() => null),
     ]);
     renderMonitoringData(data);
+    renderHealthDetailed(health);
     populateTelegramForm(tg);
   } catch (e) {
     if (extGrid) extGrid.innerHTML = '<p class="negative">' + e.message + '</p>';
   }
+}
+
+function renderHealthDetailed(health) {
+  const el = document.getElementById('monitor-health-detailed');
+  if (!el) return;
+  if (!health || health.error) {
+    el.innerHTML = `<p class="muted xs">${health?.error || '—'}</p>`;
+    return;
+  }
+  const sys = health.system || health.health || {};
+  const checks = sys.checks || health.checks || [];
+  let h = '';
+  if (sys.status) h += _monitorRow('الحالة العامة', sys.status);
+  if (sys.uptime_sec != null) h += _monitorRow('Uptime', `${Math.round(sys.uptime_sec / 60)} د`);
+  if (checks.length) {
+    h += checks.map(c =>
+      `<div class="monitor-row"><span>${c.name || c.id}</span><span class="${c.ok ? 'positive' : 'negative'}">${c.ok ? '✓' : '✗'} ${c.detail || ''}</span></div>`
+    ).join('');
+  } else if (typeof health === 'object') {
+    h += _monitorRow('MT5', health.mt5_connected ? 'متصل' : 'غير متصل');
+    h += _monitorRow('البوت', health.bot_running ? 'يعمل' : 'متوقف');
+  }
+  el.innerHTML = h || '<p class="muted xs">—</p>';
 }
 
 function populateTelegramForm(tg = {}) {
@@ -5940,6 +6728,43 @@ async function connectMT5() {
     startLiveFeeds();
   } catch (e) { toast('فشل: ' + e.message, 'err'); }
   finally { btn.disabled = false; btn.textContent = 'اتصال MT5'; }
+}
+
+async function disconnectMT5() {
+  if (!confirm('قطع اتصال MT5؟')) return;
+  try {
+    const r = await apiRaw('/api/disconnect', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    if (!r.ok) throw new Error(r.data.error || r.data.message || 'فشل');
+    toast(r.data.message || 'تم قطع الاتصال', 'ok');
+    await loadStatus();
+  } catch (e) {
+    toast('قطع MT5: ' + e.message, 'err');
+  }
+}
+
+async function runKnowledgeLearn() {
+  const btn = document.getElementById('btn-knowledge-learn');
+  if (btn) btn.disabled = true;
+  try {
+    const r = await apiRaw('/api/knowledge/learn', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    if (!r.ok) throw new Error(r.data.error || r.data.message || 'فشل');
+    toast(r.data.message || 'تم التعلم من الصفقات', 'ok');
+    await loadIntelligence();
+  } catch (e) {
+    toast('تعلم المعرفة: ' + e.message, 'err');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function refreshVisionFeedback() {
+  try {
+    const fb = await api('/api/vision/feedback').catch(() => null);
+    if (fb) renderVisionFeedback({ feedback: fb }, { feedback: fb });
+    toast('تم تحديث Feedback', 'ok');
+  } catch (e) {
+    toast('Feedback: ' + e.message, 'err');
+  }
 }
 
 // ─── MT5 Drawer ─────────────────────────────────────────
@@ -6118,54 +6943,336 @@ async function loadOverviewEquity() {
 }
 
 // ─── Performance & Memory ───────────────────────────────
+let _perfDays = 30;
+
+const PERF_PLOT_LAYOUT = {
+  paper_bgcolor: 'transparent',
+  plot_bgcolor: 'transparent',
+  font: { color: '#94a3b8', size: 11 },
+  margin: { t: 24, b: 40, l: 48, r: 16 },
+  xaxis: { gridcolor: '#1e293b', zerolinecolor: '#334155' },
+  yaxis: { gridcolor: '#1e293b', zerolinecolor: '#334155' },
+};
+
+function perfPlotLayout(extra = {}) {
+  return Object.assign({}, PERF_PLOT_LAYOUT, extra);
+}
+
+function bindPerformanceControls() {
+  document.querySelectorAll('.perf-period-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.perf-period-btn').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      const d = btn.dataset.days;
+      _perfDays = d === 'all' ? 'all' : parseInt(d, 10);
+      loadPerformance();
+    });
+  });
+  bindClick('btn-perf-refresh', loadPerformance);
+}
+
+function renderPerfKpiCard(label, value, sub, cls) {
+  return `<div class="stat-card ${cls || ''}">
+    <div class="stat-label">${label}</div>
+    <div class="stat-value${String(value).length > 8 ? ' sm' : ''}">${value}</div>
+    ${sub ? `<div class="stat-sub">${sub}</div>` : ''}
+  </div>`;
+}
+
+function renderPerfAlerts(alerts) {
+  const el = document.getElementById('perf-alerts');
+  if (!el) return;
+  if (!alerts?.length) { el.innerHTML = ''; return; }
+  el.innerHTML = alerts.map(a =>
+    `<div class="perf-alert ${a.level}">${a.text}</div>`
+  ).join('');
+}
+
+function renderPerfKpis(data) {
+  const s = data.summary || data.stats || {};
+  const row1 = document.getElementById('perf-stats-row');
+  const row2 = document.getElementById('perf-stats-row-2');
+  if (!row1) return;
+
+  const profitCls = (s.total_profit || 0) >= 0 ? 'positive' : 'negative';
+  const wrCls = (s.win_rate || 0) >= 50 ? 'positive' : (s.win_rate || 0) < 40 ? 'negative' : 'neutral';
+
+  row1.innerHTML = [
+    renderPerfKpiCard('معدل الفوز', `${(s.win_rate || 0).toFixed(1)}%`, `${s.wins || 0} رابحة / ${s.losses || 0} خاسرة`, wrCls),
+    renderPerfKpiCard('صافي الربح', fmt(s.total_profit), `إجمالي ${s.total_trades || 0} صفقة`, profitCls),
+    renderPerfKpiCard('عامل الربح', s.profit_factor_money ?? s.profit_factor ?? '—', `متوقع/صفقة: ${fmt(s.expectancy_money)}`, 'neutral'),
+    renderPerfKpiCard('أقصى انسحاب', `${(s.max_drawdown_pct || 0).toFixed(1)}%`, `$${fmt(s.max_drawdown)}`, s.max_drawdown_pct >= 15 ? 'negative' : 'neutral'),
+  ].join('');
+
+  if (row2) {
+    const streak = s.current_streak_type === 'WIN'
+      ? `${s.current_streak} فوز`
+      : s.current_streak_type === 'LOSS'
+        ? `${s.current_streak} خسارة`
+        : '—';
+    row2.innerHTML = [
+      renderPerfKpiCard('متوسط ربح', `+${(s.avg_win_pips || 0).toFixed(1)} pip`, `متوسط خسارة: -${(s.avg_loss_pips || 0).toFixed(1)}`, 'positive'),
+      renderPerfKpiCard('نسبة R:R', (s.reward_risk_ratio || 0).toFixed(2), `مدة متوسطة: ${s.avg_duration_minutes || 0} د`, 'neutral'),
+      renderPerfKpiCard('أفضل / أسوأ', `${fmt(s.best_trade)} / ${fmt(s.worst_trade)}`, streak, 'neutral'),
+      renderPerfKpiCard('صفقات مفتوحة', data.open_trades_count || 0, data.best_hour != null ? `أفضل ساعة: ${data.best_hour}:00 UTC` : '', 'neutral'),
+    ].join('');
+  }
+
+  const noteEl = document.getElementById('perf-period-note');
+  if (noteEl) {
+    const period = _perfDays === 'all' ? 'كل الصفقات' : `آخر ${_perfDays} يوم`;
+    noteEl.textContent = `${period} — ${data.equity_note || ''}`;
+  }
+  const eqNote = document.getElementById('perf-equity-note');
+  if (eqNote) eqNote.textContent = data.equity_note || '';
+}
+
+function renderPerfEquityChart(data) {
+  const el = document.getElementById('equity-chart');
+  if (!el || typeof Plotly === 'undefined') return;
+
+  const labels = data.equity_labels || [];
+  const equity = data.equity_curve || [];
+  const dd = data.drawdown_series || [];
+
+  if (!equity.length) {
+    Plotly.newPlot(el, [], perfPlotLayout({
+      annotations: [{ text: 'لا توجد صفقات مغلقة بعد', showarrow: false,
+        font: { color: '#64748b', size: 12 }, xref: 'paper', yref: 'paper', x: 0.5, y: 0.5 }],
+    }), { displayModeBar: false, responsive: true });
+    return;
+  }
+
+  const x = labels.length === equity.length ? labels : equity.map((_, i) => i + 1);
+  const lineColor = equity[equity.length - 1] >= 0 ? '#22c55e' : '#ef4444';
+
+  Plotly.newPlot(el, [
+    {
+      x, y: equity, name: 'الربح التراكمي', type: 'scatter', mode: 'lines',
+      fill: 'tozeroy', line: { color: lineColor, width: 2 },
+      fillcolor: equity[equity.length - 1] >= 0 ? 'rgba(34,197,94,.12)' : 'rgba(239,68,68,.12)',
+    },
+    {
+      x, y: dd.map(v => -v), name: 'الانسحاب', type: 'scatter', mode: 'lines',
+      yaxis: 'y2', line: { color: '#f59e0b', width: 1, dash: 'dot' },
+      fill: 'tozeroy', fillcolor: 'rgba(245,158,11,.08)',
+    },
+  ], perfPlotLayout({
+    yaxis: { title: 'الربح ($)', gridcolor: '#1e293b' },
+    yaxis2: { title: 'الانسحاب', overlaying: 'y', side: 'right', gridcolor: 'transparent', showgrid: false },
+    legend: { orientation: 'h', y: 1.12, x: 0 },
+    hovermode: 'x unified',
+  }), { displayModeBar: false, responsive: true });
+}
+
+function renderPerfBarChart(elId, labels, values, color, yTitle) {
+  const el = document.getElementById(elId);
+  if (!el || typeof Plotly === 'undefined' || !labels.length) {
+    if (el) el.innerHTML = '<p class="muted xs" style="padding:1rem">لا توجد بيانات كافية</p>';
+    return;
+  }
+  const colors = Array.isArray(color) ? color : labels.map((_, i) => color || '#3b82f6');
+  Plotly.newPlot(el, [{
+    x: labels, y: values, type: 'bar', marker: { color: colors },
+  }], perfPlotLayout({ yaxis: { title: yTitle || '', rangemode: 'tozero' } }),
+  { displayModeBar: false, responsive: true });
+}
+
+function renderPerfHistogram(data) {
+  const hist = data.profit_histogram || {};
+  const labels = Object.keys(hist);
+  const vals = Object.values(hist);
+  const colors = labels.map((_, i) => i < 3 ? '#ef4444' : '#22c55e');
+  renderPerfBarChart('profit-histogram', labels, vals, colors, 'عدد الصفقات');
+}
+
+function renderPerfSessionChart(data) {
+  const sessWr = data.session_win_rates || {};
+  renderPerfBarChart('session-win-chart', Object.keys(sessWr), Object.values(sessWr), '#a78bfa', 'معدل الفوز %');
+}
+
+function renderPerfDayChart(data) {
+  const dow = data.day_of_week || {};
+  const labels = Object.keys(dow);
+  const vals = labels.map(k => dow[k].win_rate);
+  renderPerfBarChart('day-win-chart', labels, vals, '#38bdf8', 'معدل الفوز %');
+}
+
+function renderPerfHourChart(data) {
+  const hourHist = data.hour_histogram || data.stats?.hour_win_rates || {};
+  const hours = Object.keys(hourHist).map(Number).sort((a, b) => a - b);
+  if (!hours.length) {
+    const el = document.getElementById('hour-win-chart');
+    if (el) el.innerHTML = '<p class="muted xs" style="padding:1rem">لا توجد بيانات ساعية</p>';
+    return;
+  }
+  const labels = hours.map(h => `${h}:00`);
+  const vals = hours.map(h => hourHist[h] ?? hourHist[String(h)] ?? 0);
+  const colors = vals.map(v => v >= 55 ? '#22c55e' : v < 45 ? '#ef4444' : '#3b82f6');
+  renderPerfBarChart('hour-win-chart', labels, vals, colors, 'معدل الفوز %');
+}
+
+function renderPerfSignalBreakdown(data) {
+  const el = document.getElementById('signal-breakdown');
+  if (!el) return;
+  const br = data.signal_breakdown || {};
+  const keys = Object.keys(br);
+  if (!keys.length) {
+    el.innerHTML = '<p class="muted xs">لا توجد بيانات إشارات</p>';
+    return;
+  }
+  el.innerHTML = keys.map(sig => {
+    const v = br[sig];
+    const wrCls = v.win_rate >= 55 ? 'positive' : v.win_rate < 45 ? 'negative' : '';
+    return `<div class="perf-signal-card">
+      <div class="sig-name">${sig}</div>
+      <div class="sig-wr ${wrCls}">${v.win_rate}%</div>
+      <div class="sig-meta">${v.total} صفقة · $${fmt(v.profit)}</div>
+    </div>`;
+  }).join('');
+}
+
+function renderPerfConfidenceTable(data) {
+  const el = document.getElementById('perf-confidence-table');
+  if (!el) return;
+  const rows = data.confidence_buckets || [];
+  if (!rows.length) {
+    el.innerHTML = '<p class="muted xs">لا توجد بيانات ثقة كافية</p>';
+    return;
+  }
+  el.innerHTML = `<table>
+    <tr><th>نطاق الثقة</th><th>صفقات</th><th>معدل الفوز</th><th>متوسط الربح</th></tr>
+    ${rows.map(r => `<tr>
+      <td>${r.range}</td><td>${r.total}</td>
+      <td>${r.win_rate}%</td>
+      <td class="${r.avg_profit >= 0 ? 'profit-pos' : 'profit-neg'}">${fmt(r.avg_profit)}</td>
+    </tr>`).join('')}
+  </table>`;
+}
+
+function renderPerfMonthlyTable(data) {
+  const el = document.getElementById('perf-monthly-table');
+  if (!el) return;
+  const monthly = data.monthly_breakdown || {};
+  const keys = Object.keys(monthly).sort().reverse();
+  if (!keys.length) {
+    el.innerHTML = '<p class="muted xs">لا توجد بيانات شهرية</p>';
+    return;
+  }
+  el.innerHTML = `<table>
+    <tr><th>الشهر</th><th>صفقات</th><th>معدل الفوز</th><th>الربح</th></tr>
+    ${keys.map(m => {
+      const v = monthly[m];
+      return `<tr>
+        <td>${m}</td><td>${v.trades}</td><td>${v.win_rate}%</td>
+        <td class="${v.profit >= 0 ? 'profit-pos' : 'profit-neg'}">${fmt(v.profit)}</td>
+      </tr>`;
+    }).join('')}
+  </table>`;
+}
+
+function renderPerfProjection(data) {
+  const chartEl = document.getElementById('perf-projection-chart');
+  const sumEl = document.getElementById('perf-projection-summary');
+  const proj = data.projection || {};
+  if (!chartEl) return;
+
+  if (typeof Plotly === 'undefined') return;
+
+  const series = proj.chart_series || [];
+  if (!series.length) {
+    chartEl.innerHTML = '<p class="muted xs" style="padding:1rem">لا توجد تقييمات توقعات بعد</p>';
+    if (sumEl) sumEl.innerHTML = '';
+    return;
+  }
+
+  const dates = series.map(s => s.date);
+  const acc = series.map(s => (s.accuracy != null ? s.accuracy * 100 : null));
+  Plotly.newPlot(chartEl, [{
+    x: dates, y: acc, type: 'scatter', mode: 'lines+markers',
+    line: { color: '#c084fc', width: 2 }, marker: { size: 5 },
+    name: 'دقة التوقعات %',
+  }], perfPlotLayout({ yaxis: { title: 'الدقة %', rangemode: 'tozero' } }),
+  { displayModeBar: false, responsive: true });
+
+  if (sumEl) {
+    const accPct = proj.accuracy != null ? `${(proj.accuracy * 100).toFixed(1)}%` : '—';
+    sumEl.innerHTML = `
+      <span>الدقة التراكمية: <strong>${accPct}</strong></span>
+      <span>مُقيَّمة: <strong>${proj.evaluated || 0}</strong></span>
+      <span>معلّقة: <strong>${proj.pending || 0}</strong></span>
+      <span>إجمالي: <strong>${proj.total_predictions || 0}</strong></span>`;
+  }
+}
+
+function renderPerfLessons(data) {
+  const el = document.getElementById('perf-lessons');
+  if (!el) return;
+  const text = data.lessons || '';
+  if (!text || text.includes('لا توجد')) {
+    el.innerHTML = '<p class="muted">ستُستخلص الدروس تلقائياً بعد إغلاق عدد كافٍ من الصفقات</p>';
+    return;
+  }
+  el.innerHTML = text.split('\n').map(line =>
+    line.startsWith('-') ? `<div>${line.slice(1).trim()}</div>` : `<div>${line}</div>`
+  ).join('');
+}
+
+function renderPerfTradesTable(data) {
+  const el = document.getElementById('perf-trades-table');
+  const countEl = document.getElementById('perf-trades-count');
+  if (!el) return;
+  const trades = data.recent_trades || [];
+  if (countEl) countEl.textContent = `${trades.length} صفقة معروضة`;
+  if (!trades.length) {
+    el.innerHTML = '<p class="muted">لا توجد صفقات مسجّلة بعد</p>';
+    return;
+  }
+  el.innerHTML = `<table>
+    <tr>
+      <th>الوقت</th><th>الرمز</th><th>إشارة</th><th>ثقة</th>
+      <th>الجلسة</th><th>النتيجة</th><th>الربح $</th><th>نقاط</th><th>المدة</th>
+    </tr>
+    ${trades.map(t => {
+      const profit = t.profit_money || 0;
+      const oc = t.outcome === 'WIN' ? 'outcome-win' : 'outcome-loss';
+      const pc = profit >= 0 ? 'profit-pos' : 'profit-neg';
+      return `<tr>
+        <td>${(t.timestamp || '').slice(0, 16).replace('T', ' ')}</td>
+        <td>${t.symbol || '—'}</td>
+        <td>${t.signal || '—'}</td>
+        <td>${t.confidence != null ? Math.round(t.confidence) + '%' : '—'}</td>
+        <td>${t.session || '—'}</td>
+        <td class="${oc}">${t.outcome || '—'}</td>
+        <td class="${pc}">${fmt(profit)}</td>
+        <td class="${pc}">${(t.profit_pips || 0).toFixed(1)}</td>
+        <td>${t.duration_minutes || 0} د</td>
+      </tr>`;
+    }).join('')}
+  </table>`;
+}
+
 async function loadPerformance() {
   const statsEl = document.getElementById('perf-stats-row');
-  const tradesEl = document.getElementById('perf-trades-table');
   try {
-    const data = await api('/api/performance/report');
-    const st = data.stats || {};
-    const sessWr = data.session_win_rates || st.session_win_rates || {};
-    const bestSess = Object.entries(sessWr).sort((a, b) => b[1] - a[1])[0];
-    statsEl.innerHTML = `
-      <div class="stat-card"><div class="stat-label">Win Rate</div><div class="stat-value">${(st.win_rate||0).toFixed(1)}%</div></div>
-      <div class="stat-card"><div class="stat-label">Profit Factor</div><div class="stat-value">${st.profit_factor||0}</div></div>
-      <div class="stat-card"><div class="stat-label">صفقات</div><div class="stat-value">${st.total_trades||0}</div></div>
-      <div class="stat-card"><div class="stat-label">أفضل جلسة</div><div class="stat-value sm">${bestSess ? bestSess[0] + ' ' + bestSess[1] + '%' : '—'}</div></div>`;
-    const eq = data.equity_curve || [];
-    if (typeof Plotly !== 'undefined') {
-      const y = eq.length ? eq : [0, 0];
-      Plotly.newPlot('equity-chart', [{ y, type: 'scatter', fill: 'tozeroy', line: { color: '#22c55e' } }],
-        { paper_bgcolor: 'transparent', plot_bgcolor: 'transparent', font: { color: '#94a3b8' }, margin: { t: 20 } });
-    }
-    const hist = data.profit_histogram || {};
-    const histLabels = Object.keys(hist);
-    const histVals = Object.values(hist);
-    if (histLabels.length && typeof Plotly !== 'undefined') {
-      Plotly.newPlot('profit-histogram', [{
-        x: histLabels, y: histVals, type: 'bar',
-        marker: { color: histLabels.map((_, i) => i < 3 ? '#ef4444' : '#22c55e') },
-      }], { paper_bgcolor: 'transparent', plot_bgcolor: 'transparent', font: { color: '#94a3b8' }, margin: { t: 20 } });
-    }
-    const sessLabels = Object.keys(sessWr);
-    const sessVals = Object.values(sessWr);
-    if (sessLabels.length && typeof Plotly !== 'undefined') {
-      Plotly.newPlot('session-win-chart', [{
-        x: sessLabels, y: sessVals, type: 'bar', marker: { color: '#a78bfa' },
-      }], { paper_bgcolor: 'transparent', plot_bgcolor: 'transparent', font: { color: '#94a3b8' }, margin: { t: 20 } });
-    }
-    const hourHist = data.hour_histogram || {};
-    const hours = Object.keys(hourHist).map(Number).sort((a, b) => a - b);
-    if (hours.length && typeof Plotly !== 'undefined') {
-      Plotly.newPlot('hour-win-chart', [{
-        x: hours.map(h => h + ':00'), y: hours.map(h => hourHist[h] ?? hourHist[String(h)] ?? 0), type: 'bar', marker: { color: '#3b82f6' },
-      }], { paper_bgcolor: 'transparent', plot_bgcolor: 'transparent', font: { color: '#94a3b8' }, margin: { t: 20 } });
-    }
-    const trades = data.recent_trades || [];
-    tradesEl.innerHTML = trades.length ? `<table><tr><th>الوقت</th><th>إشارة</th><th>النتيجة</th><th>الربح</th></tr>
-      ${trades.map(t => `<tr><td>${(t.timestamp||'').slice(0,16)}</td><td>${t.signal}</td><td>${t.outcome}</td><td>${(t.profit_money||0).toFixed(2)}</td></tr>`).join('')}</table>`
-      : '<p class="muted">لا توجد صفقات مسجّلة بعد</p>';
+    const daysParam = _perfDays === 'all' ? 'all' : _perfDays;
+    const data = await api(`/api/performance/report?days=${daysParam}&limit=200`);
+
+    renderPerfAlerts(data.alerts);
+    renderPerfKpis(data);
+    renderPerfEquityChart(data);
+    renderPerfHistogram(data);
+    renderPerfSessionChart(data);
+    renderPerfDayChart(data);
+    renderPerfHourChart(data);
+    renderPerfSignalBreakdown(data);
+    renderPerfConfidenceTable(data);
+    renderPerfMonthlyTable(data);
+    renderPerfProjection(data);
+    renderPerfLessons(data);
+    renderPerfTradesTable(data);
   } catch (e) {
-    statsEl.innerHTML = '<p class="negative">' + e.message + '</p>';
+    if (statsEl) statsEl.innerHTML = `<p class="negative">${e.message}</p>`;
   }
 }
 
@@ -6378,6 +7485,55 @@ function restoreNewsPanelPreference() {
   setNewsPanelVisible(visible, false);
 }
 
+function fmtCountdown(mins) {
+  if (mins == null) return '—';
+  if (mins < 0) return 'صدر الآن';
+  if (mins < 60) return `خلال ${mins}د`;
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  return m ? `خلال ${h}س ${m}د` : `خلال ${h}س`;
+}
+
+// تنبيهات التقويم الاقتصادي + تحويل رأس القسم للأحمر قبل التقرير بساعة
+function renderCalendarAlerts(cal) {
+  const wrap = document.getElementById('news-calendar-alerts');
+  const header = document.getElementById('news-sidebar-header');
+  if (!wrap) return;
+
+  const events = (cal && cal.events) || [];
+  // التقارير التي ستُعلَن (أو صدرت خلال آخر 20 دقيقة) — كلها عالية التأثير على الذهب
+  const relevant = events
+    .filter(e => typeof e.minutes_until === 'number' && e.minutes_until >= -20 && e.minutes_until <= 480)
+    .sort((a, b) => a.minutes_until - b.minutes_until);
+
+  // إنذار: أي تقرير خلال ساعة أو أقل (وحتى لحظة صدوره)
+  const imminent = relevant.some(e => e.minutes_until <= 60 && e.minutes_until >= -20);
+  if (header) header.classList.toggle('alert-imminent', imminent);
+
+  if (!relevant.length) {
+    wrap.hidden = true;
+    wrap.innerHTML = '';
+    return;
+  }
+
+  wrap.hidden = false;
+  wrap.innerHTML = relevant.slice(0, 6).map(e => {
+    const soon = e.minutes_until <= 60;
+    const icon = e.minutes_until < 0 ? '🔴' : soon ? '⚠️' : '🗓️';
+    const cur = e.currency || '';
+    const fc = (e.forecast && e.forecast !== '—') ? ` · توقع ${e.forecast}` : '';
+    const prev = (e.previous && e.previous !== '—') ? ` · سابق ${e.previous}` : '';
+    return `<div class="news-cal-alert ${soon ? 'imminent' : ''}">
+      <span class="cal-icon">${icon}</span>
+      <div class="cal-body">
+        <div class="cal-title">${e.event || '—'} <span class="muted xs">${cur}</span></div>
+        <div class="cal-meta">${e.time || ''}${fc}${prev}</div>
+      </div>
+      <span class="cal-countdown">${fmtCountdown(e.minutes_until)}</span>
+    </div>`;
+  }).join('');
+}
+
 function renderNewsAnalysis(st) {
   const card = document.getElementById('news-prediction-card');
   const analysis = st.analysis;
@@ -6517,6 +7673,10 @@ async function loadNewsPanel(showToastOnError = true) {
     renderNewsSources(st.sources_status);
     renderNewsItems(st.news_items);
     renderNewsKnowledge(kb);
+
+    api('/api/calendar/today')
+      .then(renderCalendarAlerts)
+      .catch(() => { /* تجاهل أعطال التقويم حتى لا تكسر اللوحة */ });
 
     const schedEl = document.getElementById('news-scheduler-status');
     const schedBtn = document.getElementById('btn-news-scheduler-toggle');
@@ -7097,6 +8257,65 @@ function renderMLExperiments(status) {
   }).join('');
 }
 
+function renderMLExplain(data) {
+  const el = document.getElementById('ml-explain-box');
+  if (!el) return;
+  if (!data || data.error) {
+    el.innerHTML = `<p class="muted xs">${data?.error || 'لا بيانات SHAP'}</p>`;
+    return;
+  }
+  if (data.message) {
+    el.innerHTML = `<p class="muted xs">${data.message}</p>`;
+    return;
+  }
+  const feats = data.top_features || data.features || [];
+  if (!feats.length) {
+    el.innerHTML = '<p class="muted xs">لا ميزات مفسّرة بعد</p>';
+    return;
+  }
+  el.innerHTML = feats.slice(0, 12).map(f => {
+    const name = f.feature || f.name || '—';
+    const imp = f.importance ?? f.mean_abs_shap ?? f.value ?? '—';
+    return `<div class="ml-health-check pass"><span class="ml-health-name">${name}</span><span class="muted xs">${typeof imp === 'number' ? imp.toFixed(4) : imp}</span></div>`;
+  }).join('');
+}
+
+function renderMLEvaluation(data) {
+  const el = document.getElementById('ml-evaluation-box');
+  if (!el) return;
+  if (!data || data.error) {
+    el.innerHTML = `<p class="muted xs">${data?.error || '—'}</p>`;
+    return;
+  }
+  let h = '';
+  const dg = data.deploy_gate || {};
+  if (Object.keys(dg).length) {
+    h += _kv('Deploy Gate', dg.passed ? '✓ يمر' : '✗ لا يمر');
+    if (dg.reasons?.length) h += `<p class="muted xs">${dg.reasons.join(' · ')}</p>`;
+  }
+  const mc = data.monte_carlo || {};
+  if (mc.mean_return != null) h += _kv('Monte Carlo', `عائد ${(mc.mean_return * 100).toFixed(1)}%`);
+  const tm = data.trading_metrics || {};
+  if (tm.win_rate != null) h += _kv('Win Rate', `${tm.win_rate}%`);
+  if (tm.profit_factor != null) h += _kv('Profit Factor', tm.profit_factor);
+  el.innerHTML = h || '<p class="muted xs">شغّل التدريب لعرض التقييم</p>';
+}
+
+function renderMLTracking(data) {
+  const el = document.getElementById('ml-tracking-box');
+  if (!el) return;
+  if (!data || data.error) {
+    el.innerHTML = `<p class="muted xs">${data?.error || 'MLflow غير متاح'}</p>`;
+    return;
+  }
+  let h = '';
+  if (data.mlflow_enabled != null) h += _kv('MLflow', data.mlflow_enabled ? 'مفعّل' : 'معطّل');
+  if (data.experiment_name) h += _kv('التجربة', data.experiment_name);
+  if (data.latest_run) h += _kv('آخر Run', data.latest_run);
+  if (data.experiments_count != null) h += _kv('التجارب', data.experiments_count);
+  el.innerHTML = h || '<p class="muted xs">—</p>';
+}
+
 function renderMLFusionInfo(st) {
   const el = document.getElementById('ml-fusion-info');
   if (!el) return;
@@ -7159,6 +8378,146 @@ async function refreshVisionFromMt5({ silent = false, force = false } = {}) {
   }
 }
 window.refreshVisionFromMt5 = refreshVisionFromMt5;
+
+// ───────────── CNN Dashboard (Phase 4) ─────────────
+let cnnAutoRefreshTimer = null;
+function _cnnSigClass(sig) {
+  if (sig === 'BUY') return 'tone-pos';
+  if (sig === 'SELL') return 'tone-neg';
+  return 'tone-neutral';
+}
+function _cnnPct(v) {
+  if (v === null || v === undefined) return '—';
+  const n = Number(v);
+  if (Number.isNaN(n)) return '—';
+  return (n <= 1 ? (n * 100) : n).toFixed(1) + '%';
+}
+function _cnnRow(label, value) {
+  return `<div class="mode-info-row"><span class="lbl muted xs">${label}</span><span class="val">${value ?? '—'}</span></div>`;
+}
+
+function _renderVisionCnn(vc) {
+  if (!vc) return '<p class="muted xs">لا توجد بيانات</p>';
+  if (vc.error) return `<p class="tone-neg xs">خطأ: ${vc.error}</p>`;
+  const m = vc.model || {};
+  const pred = vc.last_prediction;
+  const enabled = vc.enabled;
+  const statusBadge = enabled
+    ? '<span class="badge tone-pos">مُفعَّل</span>'
+    : '<span class="badge tone-neg">معطّل (use_cnn=false)</span>';
+  let predHtml = '<p class="muted xs">لا تنبؤ حي (الشبكة معطّلة — الاستدلال لا يُنفَّذ)</p>';
+  if (pred) {
+    const p = pred.probabilities || {};
+    predHtml = `
+      <div class="vision-bilingual-signal ${_cnnSigClass(pred.signal)}" style="margin:8px 0;">
+        <span class="sig-en">${pred.signal || '—'}</span>
+      </div>
+      ${_cnnRow('الثقة', _cnnPct(pred.confidence))}
+      ${_cnnRow('احتمال BUY', _cnnPct(p.BUY))}
+      ${_cnnRow('احتمال SELL', _cnnPct(p.SELL))}
+      ${_cnnRow('احتمال HOLD', _cnnPct(p.HOLD))}`;
+  }
+  const bv = vc.blended_vision_signal || {};
+  const noteHtml = vc.note ? `<p class="muted xs" style="margin-top:8px;border-top:1px solid var(--border);padding-top:6px;">${vc.note}</p>` : '';
+  return `
+    <div style="margin-bottom:8px;">${statusBadge}</div>
+    ${predHtml}
+    <div style="margin-top:10px;border-top:1px solid var(--border);padding-top:8px;">
+      ${_cnnRow('دقة التحقّق (val)', _cnnPct(m.val_accuracy))}
+      ${_cnnRow('دقة BUY', _cnnPct((m.per_class_accuracy||{}).BUY))}
+      ${_cnnRow('دقة SELL', _cnnPct((m.per_class_accuracy||{}).SELL))}
+      ${_cnnRow('دقة HOLD', _cnnPct((m.per_class_accuracy||{}).HOLD))}
+      ${_cnnRow('تاريخ التدريب', (m.trained_at||'—').slice(0,16).replace('T',' '))}
+      ${_cnnRow('وزن الرؤية في القرار', vc.decision_weight ?? '—')}
+      ${_cnnRow('إشارة الرؤية المدمجة', `${bv.signal||'—'} (${_cnnPct(bv.confidence)})`)}
+    </div>
+    ${noteHtml}`;
+}
+
+function _renderMlCnn(mc) {
+  if (!mc) return '<p class="muted xs">لا توجد بيانات</p>';
+  if (mc.error) return `<p class="tone-neg xs">خطأ: ${mc.error}</p>`;
+  const enabled = mc.enabled;
+  const statusBadge = enabled
+    ? '<span class="badge tone-pos">مُفعَّل (يصوّت)</span>'
+    : '<span class="badge tone-neg">غير مُدرَج</span>';
+  const pred = mc.last_prediction;
+  let predHtml = `<p class="muted xs">${mc.live_note || 'لا تصويت CNN حي'}</p>`;
+  if (pred) {
+    predHtml = `
+      <div class="vision-bilingual-signal ${_cnnSigClass(pred.signal)}" style="margin:8px 0;">
+        <span class="sig-en">${pred.signal || '—'}</span>
+      </div>
+      ${_cnnRow('ثقة صوت الـ CNN', _cnnPct(pred.confidence))}`;
+  }
+  const ag = mc.agreement;
+  let agHtml = '';
+  if (ag) {
+    const agBadge = ag.with_ml_ensemble
+      ? '<span class="badge tone-pos">متّفق مع الإجماع</span>'
+      : '<span class="badge tone-neg">مُتجاوَز (outvoted)</span>';
+    agHtml = `<div style="margin-top:8px;">${agBadge}
+      <p class="muted xs">CNN=${ag.cnn_signal} · ML ensemble=${ag.ensemble_signal}</p></div>`;
+  }
+  const es = mc.ensemble_signal || {};
+  const votes = (mc.all_votes || []).map(v =>
+    `<span class="badge ${_cnnSigClass(v.signal)}" title="${v.model}">${v.model}:${v.signal}</span>`
+  ).join(' ');
+  const noteHtml = mc.note ? `<p class="muted xs" style="margin-top:8px;">${mc.note}</p>` : '';
+  return `
+    <div style="margin-bottom:8px;">${statusBadge}</div>
+    ${predHtml}
+    ${agHtml}
+    <div style="margin-top:10px;border-top:1px solid var(--border);padding-top:8px;">
+      ${_cnnRow('زمن الاستدلال', mc.live_inference_ms ? mc.live_inference_ms + ' ms' : '—')}
+      ${_cnnRow('وضع التجميع', mc.ensemble_mode)}
+      ${_cnnRow('إجماع ML النهائي', `${es.signal||'—'} (${_cnnPct(es.confidence)})`)}
+      ${_cnnRow('عدد النماذج المصوِّتة', es.models_count ?? '—')}
+      ${_cnnRow('وزن ML في القرار', mc.decision_weight ?? '—')}
+      ${_cnnRow('دقة CNN التدريبية', _cnnPct((mc.model||{}).val_accuracy))}
+    </div>
+    <div style="margin-top:8px;"><p class="muted xs">كل الأصوات:</p>${votes || '<span class="muted xs">—</span>'}</div>
+    ${noteHtml}`;
+}
+
+async function loadCnnStatus() {
+  const sumEl = document.getElementById('cnn-summary');
+  const vEl = document.getElementById('cnn-vision-body');
+  const mEl = document.getElementById('cnn-ml-body');
+  if (!sumEl) return;
+  try {
+    const d = await api('/api/cnn/status');
+    const s = d.summary || {};
+    sumEl.innerHTML = `
+      <div class="grid grid-3">
+        ${_cnnRow('مسار القرار', s.decision_path)}
+        ${_cnnRow('Chart-Vision CNN', s.vision_cnn_active ? '🟢 فعّال' : '🔴 معطّل')}
+        ${_cnnRow('ML Deep CNN', s.ml_cnn_active ? '🟢 يصوّت' : '🔴 غير مُدرَج')}
+      </div>
+      <p class="muted xs" style="margin-top:8px;">${s.note || ''}</p>`;
+    if (vEl) vEl.innerHTML = _renderVisionCnn(d.vision_cnn);
+    if (mEl) mEl.innerHTML = _renderMlCnn(d.ml_cnn);
+  } catch (e) {
+    sumEl.innerHTML = `<p class="tone-neg xs">تعذّر تحميل حالة CNN: ${e.message}</p>`;
+  }
+  // تحديث تلقائي
+  const auto = document.getElementById('cnn-autorefresh');
+  if (cnnAutoRefreshTimer) { clearInterval(cnnAutoRefreshTimer); cnnAutoRefreshTimer = null; }
+  if (auto && auto.checked) {
+    cnnAutoRefreshTimer = setInterval(() => {
+      const panel = document.getElementById('tab-cnn');
+      if (panel && panel.classList.contains('active') && auto.checked) {
+        api('/api/cnn/status').then(d => {
+          if (document.getElementById('cnn-vision-body'))
+            document.getElementById('cnn-vision-body').innerHTML = _renderVisionCnn(d.vision_cnn);
+          if (document.getElementById('cnn-ml-body'))
+            document.getElementById('cnn-ml-body').innerHTML = _renderMlCnn(d.ml_cnn);
+        }).catch(() => {});
+      }
+    }, 15000);
+  }
+}
+window.loadCnnStatus = loadCnnStatus;
 
 let visionAutoRefreshTimer = null;
 function initVisionAutoRefresh() {
@@ -7593,26 +8952,73 @@ async function applyVisionFeedback() {
 }
 window.applyVisionFeedback = applyVisionFeedback;
 
+async function runVisionScheduler() {
+  const btn = document.getElementById('btn-vision-scheduler-run');
+  if (btn) btn.disabled = true;
+  try {
+    const r = await apiRaw('/api/vision/scheduler/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    if (!r.ok) throw new Error(r.data.error || r.data.message || 'فشل');
+    toast('تم تشغيل جدولة Vision Backtest', 'ok');
+    await loadChartVision(false);
+  } catch (e) {
+    toast('جدولة Vision: ' + e.message, 'err');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+window.runVisionScheduler = runVisionScheduler;
+
+async function runBackupNow() {
+  const btn = document.getElementById('btn-run-backup');
+  if (btn) btn.disabled = true;
+  try {
+    const r = await apiRaw('/api/backup/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    if (!r.ok || !r.data.success) throw new Error(r.data.error || 'فشل النسخ');
+    const files = (r.data.files || []).join(', ') || '—';
+    toast('نسخ احتياطي: ' + files, 'ok');
+  } catch (e) {
+    toast('نسخ احتياطي: ' + e.message, 'err');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+window.runBackupNow = runBackupNow;
+
 function renderVisionCnnTrain(status) {
   const el = document.getElementById('vision-cnn-train-box');
   if (!el) return;
   const tr = status?.cnn_train;
   const cnnLoaded = status?.cnn_loaded;
-  if (tr?.error) {
-    el.innerHTML = `<p class="negative xs">${tr.error}</p>`;
+  el.innerHTML = buildVisionCnnTrainHtml(tr, cnnLoaded);
+  renderVisionCnnEpochChart(tr, 'vision-cnn-epoch-chart');
+  renderVisionCnnExperiments(status);
+}
+
+function renderVisionCnnExperiments(status) {
+  const el = document.getElementById('vision-cnn-experiments-box');
+  if (!el) return;
+  const exps = status?.cnn_experiments || status?.cnn_train?.experiments || [];
+  if (!exps.length) {
+    el.innerHTML = '<p class="muted xs">لا سجل بعد — شغّل «تدريب CNN»</p>';
     return;
   }
-  if (!tr?.enabled && !tr?.trained_at && tr?.val_accuracy == null) {
-    el.innerHTML = `<p class="muted xs">${cnnLoaded ? 'CNN محمّل ✓ — لا سجل تدريب حديث' : 'اضغط «تدريب CNN» (يتطلب PyTorch)'}</p>`;
-    return;
-  }
-  el.innerHTML = [
-    _visionKv('حالة', cnnLoaded ? 'محمّل ✓' : 'غير محمّل'),
-    _visionKv('Val Accuracy', tr.val_accuracy != null ? `${(tr.val_accuracy * 100).toFixed(1)}%` : '—'),
-    _visionKv('عيّنات', tr.samples ?? '—'),
-    _visionKv('Epochs', tr.epochs ?? '—'),
-    _visionKv('آخر تدريب', tr.trained_at ? new Date(tr.trained_at).toLocaleString('ar') : '—'),
-  ].join('');
+  el.innerHTML = exps.map(e => {
+    const t = e.logged_at || e.trained_at || '—';
+    const acc = e.val_accuracy != null ? `${(e.val_accuracy * 100).toFixed(1)}%` : '—';
+    const typ = e.type || 'train';
+    return `<div class="ml-health-check pass">
+      <span class="ml-health-name">${typ}</span>
+      <span class="muted xs">${new Date(t).toLocaleString('ar')} · val ${acc} · n=${e.samples ?? '—'}</span>
+    </div>`;
+  }).join('');
 }
 
 async function runVisionTrainCnn() {
@@ -7623,7 +9029,10 @@ async function runVisionTrainCnn() {
     const result = await api('/api/vision/train-cnn', { method: 'POST' });
     if (result.enabled) {
       const acc = result.val_accuracy != null ? `${(result.val_accuracy * 100).toFixed(1)}%` : '—';
-      toast(`CNN: val_acc ${acc} · ${result.samples || 0} عيّنة`, 'ok');
+      const cls = result.per_class_accuracy
+        ? Object.entries(result.per_class_accuracy).map(([k, v]) => `${k} ${(v * 100).toFixed(0)}%`).join(' · ')
+        : '';
+      toast(`CNN: val ${acc}${cls ? ' · ' + cls : ''} · ${result.duration_sec ?? '?'}ث`, 'ok');
     } else {
       toast(`CNN: ${result.error || result.message || 'فشل التدريب'}`, 'err');
     }
@@ -7875,9 +9284,13 @@ function renderVisionOverlays(v) {
     el.innerHTML = '<p class="muted xs">—</p>';
     return;
   }
-  el.innerHTML = overlays.map(o => `
-    <span class="vision-overlay-chip ${o.type || ''}">${o.label || o.type} @ ${o.price ?? '—'}</span>
-  `).join('');
+  el.innerHTML = overlays.map(o => {
+    const side = _srOverlaySide(o);
+    const source = o.source || 'vision';
+    const sty = SR_OVERLAY_STYLES[source]?.[side];
+    const color = sty?.color || o.color || '#94a3b8';
+    return `<span class="vision-overlay-chip ${o.type || ''}" data-source="${escHtml(source)}" style="border-color:${color}66;color:${color}">${escHtml(o.label || o.type)} @ ${o.price ?? '—'}</span>`;
+  }).join('');
 }
 
 function renderVisionPanel(status, analyzeSt, v) {
@@ -7908,8 +9321,10 @@ function renderVisionPanel(status, analyzeSt, v) {
   renderVisionHistory(status, v);
 }
 
-async function loadMLEngine() {
-  try {
+let mlEngineLoadPromise = null;
+let mlEngineLoadQueued = false;
+
+async function _loadMLEngineCore() {
     let [status, ext, analyzeSt, trainSt] = await Promise.all([
       api('/api/ml/status'),
       fetchExternalDataCached().catch(() => ({})),
@@ -7934,6 +9349,16 @@ async function loadMLEngine() {
       const drift = await api('/api/ml/drift').catch(() => null);
       renderMLDrift(drift);
     } catch (_) { renderMLDrift(null); }
+    try {
+      const [explain, evaluation, tracking] = await Promise.all([
+        api('/api/ml/explain').catch(() => null),
+        api('/api/ml/evaluation').catch(() => null),
+        api('/api/ml/tracking').catch(() => null),
+      ]);
+      renderMLExplain(explain);
+      renderMLEvaluation(evaluation);
+      renderMLTracking(tracking);
+    } catch (_) { /* optional panels */ }
     let pred = analyzeSt.ml_signal;
     if (!pred?.enabled) {
       try { pred = await api('/api/ml/predict'); } catch (e) {
@@ -7961,7 +9386,35 @@ async function loadMLEngine() {
       if (ext.gc_spot_spread != null) eh += _kv('GC Spread', ext.gc_spot_spread);
       extEl.innerHTML = eh || '<p class="muted">—</p>';
     }
-  } catch (e) { toast('ML: ' + e.message, 'err'); }
+}
+
+async function loadMLEngine(opts = {}) {
+  const silent = !!opts.silent;
+  if (mlEngineLoadPromise) {
+    mlEngineLoadQueued = true;
+    return mlEngineLoadPromise;
+  }
+
+  const run = async (attempt) => {
+    try {
+      await _loadMLEngineCore();
+    } catch (e) {
+      if (attempt < 1 && isTransientFetchError(e)) {
+        await new Promise((r) => setTimeout(r, 1200));
+        return run(attempt + 1);
+      }
+      reportPanelLoadError('ML', e, { silent, toastKey: 'ml-load' });
+    }
+  };
+
+  mlEngineLoadPromise = run(0).finally(() => {
+    mlEngineLoadPromise = null;
+    if (mlEngineLoadQueued) {
+      mlEngineLoadQueued = false;
+      loadMLEngine({ silent: true });
+    }
+  });
+  return mlEngineLoadPromise;
 }
 window.loadMLEngine = loadMLEngine;
 
@@ -8137,6 +9590,8 @@ bindClick('btn-atie-analyze', () => runAtieAnalysis(false));
 bindClick('btn-atie-continuous', toggleContinuousAtieAnalysis);
 bindClick('btn-connect', connectMT5);
 bindClick('btn-connect-bar', connectMT5);
+bindClick('btn-disconnect-mt5', disconnectMT5);
+bindClick('btn-knowledge-learn', runKnowledgeLearn);
 bindClick('btn-mt5-settings-bar', openMt5Drawer);
 bindClick('btn-analyze', () => runAnalysis(false));
 bindClick('btn-analyze-overview', () => runAnalysis(false));
@@ -8153,12 +9608,46 @@ bindClick('btn-change-password', showMt5PasswordInput);
 bindClick('btn-mt5-save', saveMt5Settings);
 bindClick('btn-mt5-test', testMt5Connection);
 bindClick('btn-save-config', saveConfig);
+bindClick('btn-run-backup', runBackupNow);
+
+function stopDashboardActivity() {
+  if (dashboardShuttingDown) return;
+  dashboardShuttingDown = true;
+
+  continuousAnalysis = false;
+  continuousAtieAnalysis = false;
+  toggleContinuousAnalysisUI(false);
+  toggleContinuousAtieAnalysisUI(false);
+  stopAtieContinuousWatchdog();
+  stopAnalysisStream();
+  stopLiveFeeds();
+  stopWorkflowElapsedLocalTimer();
+
+  if (opsPollInterval) { clearInterval(opsPollInterval); opsPollInterval = null; }
+  if (newsPolling) { clearInterval(newsPolling); newsPolling = null; }
+  if (mlTrainPoll) { clearInterval(mlTrainPoll); mlTrainPoll = null; }
+  if (cnnAutoRefreshTimer) { clearInterval(cnnAutoRefreshTimer); cnnAutoRefreshTimer = null; }
+  if (visionAutoRefreshTimer) { clearInterval(visionAutoRefreshTimer); visionAutoRefreshTimer = null; }
+  stopOverviewChartAutoRefresh();
+  if (overviewInsightsTimer) { clearTimeout(overviewInsightsTimer); overviewInsightsTimer = null; }
+  if (marketLiveInterval) { clearInterval(marketLiveInterval); marketLiveInterval = null; }
+  if (monitorInterval) { clearInterval(monitorInterval); monitorInterval = null; }
+
+  dashboardIntervals.forEach((id) => clearInterval(id));
+  dashboardIntervals = [];
+}
+
 async function logoutDashboard() {
+  stopDashboardActivity();
   const btn = document.getElementById('btn-logout');
   if (btn) {
     btn.disabled = true;
-    btn.textContent = 'جاري الخروج...';
+    btn.setAttribute('aria-busy', 'true');
+    setNavRailTip(btn, 'جاري الخروج...');
   }
+  try {
+    await setContinuousReanalysis(false);
+  } catch (_) { /* ignore */ }
   try {
     await fetch('/api/auth/logout', {
       method: 'POST',
@@ -8176,6 +9665,8 @@ bindClick('btn-vision-refresh', () => refreshVisionFromMt5());
 bindClick('btn-vision-backtest', () => runVisionBacktest());
 bindClick('btn-vision-train-cnn', () => runVisionTrainCnn());
 bindClick('btn-vision-apply-feedback', () => applyVisionFeedback());
+bindClick('btn-vision-scheduler-run', () => runVisionScheduler());
+bindClick('btn-vision-feedback-refresh', () => refreshVisionFeedback());
 bindClick('btn-vision-tf-save', saveVisionTimeframe);
 bindClick('btn-projection-history', () => switchToTab('projection-history'));
 bindClick('btn-navbar-ml-train', trainMLFromNavbar);
@@ -8225,6 +9716,7 @@ function initDashboard() {
   initNewsPanel();
   initChartTimeframeSelector();
   initProjectionControls();
+  bindPerformanceControls();
   initVisionAutoRefresh();
   clearOverviewLayoutStorage();
   applyDefaultChartTimeframe();
@@ -8251,26 +9743,45 @@ function initDashboard() {
   });
 
   loadStatus(true);
-  loadConfig();
+  loadConfig().then(() => {
+    try {
+      const ie = (configRaw && configRaw.intelligence_engine) || {};
+      if (ie.auto_continuous_analysis && !continuousAnalysis) {
+        // تفعيل التحليل المستمر تلقائياً عند الإقلاع (بلا ضغط زر)
+        toggleContinuousAnalysis();
+      }
+    } catch (_) {}
+  });
   loadSystemHealth();
   loadProject();
   loadMarket();
   loadMonitor();
   refreshAnalysisView().then(() => scheduleOverviewInsightsRefresh(lastAnalyzeStatus));
-  loadIntelligence();
+  setTimeout(() => loadIntelligence(), 400);
   loadMemoryBar();
-  loadMLEngine();
+  setTimeout(() => loadMLEngine(), 900);
   initMlTrainStatus();
   startLiveFeeds();
+  if (isOverviewTabActive()) startOverviewChartAutoRefresh();
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      stopLiveFeeds();
+      stopOverviewChartAutoRefresh();
+    } else {
+      startLiveFeeds();
+      if (isOverviewTabActive()) startOverviewChartAutoRefresh();
+    }
+  });
   initOpsConsole();
+  initSystemStatusBar();
   initMonitoringControls();
   document.getElementById('btn-refresh-zcte')?.addEventListener('click', () => pollZcteStatus());
   pollZcteStatus();
-  setInterval(pollZcteStatus, 45000);
+  dashboardIntervals.push(setInterval(pollZcteStatus, 45000));
 
-  setInterval(() => loadStatus(), 30000);
-  setInterval(() => loadMemoryBar(), 30000);
-  setInterval(async () => {
+  dashboardIntervals.push(setInterval(() => loadStatus(), 30000));
+  dashboardIntervals.push(setInterval(() => loadMemoryBar(), 30000));
+  dashboardIntervals.push(setInterval(async () => {
     if (continuousAnalysis || continuousAtieAnalysis || lastAnalyzeStatus?.running) return;
     try {
       const st = await api('/api/analyze/status');
@@ -8279,23 +9790,23 @@ function initDashboard() {
         renderLiveDecisionsBar(st);
       }
     } catch (_) {}
-  }, 15000);
-  setInterval(() => loadMonitor(), 5000);
-  setInterval(() => {
+  }, 15000));
+  dashboardIntervals.push(setInterval(() => loadMonitor(), 5000));
+  dashboardIntervals.push(setInterval(() => {
     const live = document.getElementById('market-live-toggle');
     if (live?.checked && document.getElementById('tab-market')?.classList.contains('active')) loadMarket(false);
-  }, 15000);
-  setInterval(() => {
+  }, 15000));
+  dashboardIntervals.push(setInterval(() => {
     const tradingTab = document.getElementById('tab-trading');
     if (tradingTab?.classList.contains('active')) loadTradingStatus();
     if (activeModePage === 'demo') loadModeBotPage('demo');
     if (activeModePage === 'live') loadModeBotPage('live');
-  }, 10000);
+  }, 10000));
   // تحديث تلقائي لجدول الصفقات أثناء فتح التبويب (إصلاح P3)
-  setInterval(() => {
+  dashboardIntervals.push(setInterval(() => {
     const posTab = document.getElementById('tab-positions');
     if (posTab?.classList.contains('active')) loadPositions();
-  }, 7000);
+  }, 7000));
   api('/api/backtests/status').then(st => {
     const panel = document.getElementById('backtest-progress-panel');
     const running = st?.any_running || st?.llm_job?.running || st?.ml_job?.running || st?.atie_job?.running;

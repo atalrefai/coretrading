@@ -89,17 +89,25 @@ def add_external_features(
     return out
 
 
+def _bar_price(bar, key: str) -> float:
+    """قراءة عمود OHLC مع دعم اختلاف حالة الأحرف."""
+    for k in (key, key.capitalize(), key.upper()):
+        if k in bar.index:
+            return float(bar[k])
+    raise KeyError(key)
+
+
 def _path_barrier_result(future, entry, tp, sl, direction):
     for j, (_, bar) in enumerate(future.iterrows()):
         if direction == "BUY":
-            if float(bar["low"]) <= sl:
+            if _bar_price(bar, "low") <= sl:
                 return "loss", j
-            if float(bar["high"]) >= tp:
+            if _bar_price(bar, "high") >= tp:
                 return "win", j
         else:
-            if float(bar["high"]) >= sl:
+            if _bar_price(bar, "high") >= sl:
                 return "loss", j
-            if float(bar["low"]) <= tp:
+            if _bar_price(bar, "low") <= tp:
                 return "win", j
     return "timeout", len(future)
 
@@ -180,7 +188,8 @@ def apply_ml_feature_pipeline(
             out = add_external_features(out, dxy_series=dxy, gc_spread=gc, gc_spread_series=gc_series)
         except Exception as e:
             logger.debug(f"external features: {e}")
-    return out
+    from src.indicators import dedupe_columns
+    return dedupe_columns(out)
 
 
 def prepare_training_dataset(
@@ -218,6 +227,9 @@ def prepare_training_dataset(
     else:
         labeled = create_training_labels(enriched, future_bars, profit_threshold)
 
+    from src.indicators import dedupe_columns
+    labeled = dedupe_columns(labeled)
+
     if use_meta_labels and "Label" in labeled.columns:
         from src.ml_meta_labels import create_meta_labels
         meta = create_meta_labels(labeled, labeled["Label"], future_bars, atr_sl_mult, atr_tp_mult)
@@ -234,8 +246,10 @@ def prepare_training_dataset(
 
     X = valid[cols].values.astype(np.float32)
     y = valid["Label"].values.astype(np.int64)
+    ohlc_keep = [c for c in ("open", "high", "low", "close", "ATR") if c in labeled.columns]
+    meta_df = labeled.loc[valid.index, cols + ["Label"] + ohlc_keep].copy()
     logger.info(f"Dataset ({labeling_mode}, meta={use_meta_labels}): {X.shape[0]}×{X.shape[1]}")
-    return X, y, cols, valid
+    return X, y, cols, meta_df
 
 
 def label_to_signal(label: int) -> str:
@@ -243,7 +257,9 @@ def label_to_signal(label: int) -> str:
 
 
 def build_live_feature_vector(row: pd.Series, feature_names: list[str]) -> np.ndarray:
-    vals = [float(row.get(n, 0) or 0) if not pd.isna(row.get(n, 0)) else 0.0 for n in feature_names]
+    from src.indicators import row_scalar
+
+    vals = [row_scalar(row, n, 0.0) for n in feature_names]
     return np.array(vals, dtype=np.float32).reshape(1, -1)
 
 

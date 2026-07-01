@@ -71,6 +71,15 @@ def test_support_resistance_structure():
     assert "support" in sr and "resistance" in sr
 
 
+def test_support_resistance_includes_levels_on_trend():
+    df = _make_df(trend=1.5)
+    sr = detect_support_resistance_visual(df)
+    assert len(sr["support"]) >= 1
+    assert len(sr["resistance"]) >= 1
+    assert all(z["price"] < float(df["close"].iloc[-1]) for z in sr["support"])
+    assert all(z["price"] > float(df["close"].iloc[-1]) for z in sr["resistance"])
+
+
 def test_volume_profile_zscore():
     df = _make_df()
     v = analyze_volume_profile(df)

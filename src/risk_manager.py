@@ -116,13 +116,10 @@ class RiskManager:
         return True, ""
 
     def check_spread(self, symbol: str) -> Tuple[bool, str]:
-        tick = mt5.symbol_info_tick(symbol)
-        info = mt5.symbol_info(symbol)
-        if tick is None or info is None:
-            return True, ""
-        spread = (tick.ask - tick.bid) / info.point
+        from src.spread_utils import live_spread_points
+        spread = live_spread_points(symbol)
         if spread > self.config.max_spread_pips:
-            return False, f"سبريد عالٍ ({spread:.1f} pips)"
+            return False, f"سبريد عالٍ ({spread:.1f} نقطة)"
         return True, ""
 
     def check_volatility_filter(self, atr: float, atr_avg: float) -> Tuple[bool, str]:

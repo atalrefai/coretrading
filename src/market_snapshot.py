@@ -54,6 +54,7 @@ def load_market_snapshot(
     from src.indicators import (
         add_technical_indicators,
         calculate_fibonacci_levels,
+        dedupe_columns,
         detect_candle_patterns,
         detect_rsi_divergence,
         enrich_advanced_indicators,
@@ -61,6 +62,7 @@ def load_market_snapshot(
         get_closed_candle_row,
         get_market_condition,
         get_market_session,
+        column_series,
     )
     from src.mtf_analyzer import MTFAnalyzer
     from src.parallel_utils import is_threading_enabled, run_parallel
@@ -79,6 +81,9 @@ def load_market_snapshot(
         _tick = fetch_live_tick(symbol)
         return _df, _tick
 
+    from src.mtf_analyzer import is_mtf_globally_enabled
+
+    include_mtf = include_mtf and is_mtf_globally_enabled(config)
     if include_mtf and is_threading_enabled(config):
         loaded = run_parallel(
             {"primary": _load_primary, "mtf": lambda: MTFAnalyzer(symbol).analyze_all_timeframes()},
@@ -113,8 +118,7 @@ def load_market_snapshot(
         },
     ]
 
-    df = add_technical_indicators(df)
-    df = enrich_advanced_indicators(df)
+    df = dedupe_columns(enrich_advanced_indicators(add_technical_indicators(df)))
     row = get_closed_candle_row(df)
     condition = get_market_condition(df, row=row)
     session = get_market_session()
@@ -122,15 +126,17 @@ def load_market_snapshot(
     if on_indicators:
         on_indicators(condition)
 
-    daily_high = float(df["high"].tail(24).max()) if len(df) >= 24 else float(row["high"])
-    daily_low = float(df["low"].tail(24).min()) if len(df) >= 24 else float(row["low"])
+    from src.indicators import row_scalar
+
+    daily_high = float(df["high"].tail(24).max()) if len(df) >= 24 else row_scalar(row, "high")
+    daily_low = float(df["low"].tail(24).min()) if len(df) >= 24 else row_scalar(row, "low")
 
     if is_threading_enabled(config):
         pre_parts = run_parallel(
             {
                 "levels": lambda: find_support_resistance(df),
                 "patterns": lambda: detect_candle_patterns(df),
-                "rsi_div": lambda: detect_rsi_divergence(df["close"], df["RSI"]),
+                "rsi_div": lambda: detect_rsi_divergence(column_series(df, "close"), column_series(df, "RSI")),
             },
             config=config,
             prefix="SnapshotPrecompute",
@@ -145,7 +151,7 @@ def load_market_snapshot(
         precomputed = {
             "levels": find_support_resistance(df),
             "patterns": detect_candle_patterns(df),
-            "rsi_div": detect_rsi_divergence(df["close"], df["RSI"]),
+            "rsi_div": detect_rsi_divergence(column_series(df, "close"), column_series(df, "RSI")),
             "daily_high": daily_high,
             "daily_low": daily_low,
             "fib": calculate_fibonacci_levels(daily_high, daily_low),
@@ -220,8 +226,13 @@ def run_auxiliary_engines(
 
     def _anomaly():
         from src.anomaly_detector import MarketAnomalyDetector
-        spread_pips = float(snapshot.row.get("spread", 0) or 0) if "spread" in snapshot.row.index else 0.0
-        return MarketAnomalyDetector(config).detect(snapshot.df, spread_pips)
+        from src.spread_utils import resolve_spread_from_row
+        spread_pts = resolve_spread_from_row(
+            snapshot.symbol, snapshot.row, tick=snapshot.tick,
+        )
+        return MarketAnomalyDetector(config).detect(
+            snapshot.df, spread_pts, symbol=snapshot.symbol,
+        )
 
     def _external():
         from src.external_data import ExternalDataFetcher

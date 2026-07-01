@@ -306,7 +306,9 @@ def enrich_pro_features(
         out["GC_Spread_Change"] = out["GC_Spot_Spread"].pct_change().fillna(0)
 
     if config and symbol and timeframe:
-        if (config.get("ml_engine", {}).get("mtf", {}).get("enabled", True)):
+        from src.mtf_analyzer import is_mtf_globally_enabled
+        mtf_on = is_mtf_globally_enabled(config) and config.get("ml_engine", {}).get("mtf", {}).get("enabled", True)
+        if mtf_on:
             out = merge_mtf_features(out, symbol, timeframe, config)
 
     return out

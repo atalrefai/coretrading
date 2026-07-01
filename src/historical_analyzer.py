@@ -17,6 +17,7 @@ class HistoricalAnalysisJob:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
+        self._cancel = threading.Event()
         self.state: dict[str, Any] = self._empty_state()
 
     def _empty_state(self) -> dict:
@@ -43,9 +44,19 @@ class HistoricalAnalysisJob:
     def is_running(self) -> bool:
         return bool(self.state["running"])
 
+    def stop(self) -> tuple[bool, str]:
+        if not self.state["running"]:
+            return False, "التحليل التاريخي متوقف"
+        self._cancel.set()
+        with self._lock:
+            self.state["running"] = False
+            self.state["message"] = "تم إيقاف التحليل التاريخي"
+        return True, "تم إيقاف التحليل التاريخي"
+
     def start(self, config: dict, ensure_mt5: Callable[[], tuple[bool, str]]) -> tuple[bool, str]:
         if self.state["running"]:
             return False, "تحليل تاريخي قيد التشغيل"
+        self._cancel.clear()
         self.state = self._empty_state()
         self.state["running"] = True
         self._thread = threading.Thread(
@@ -58,6 +69,8 @@ class HistoricalAnalysisJob:
         return True, "بدأ التحليل التاريخي"
 
     def _update(self, **kwargs) -> None:
+        if self._cancel.is_set():
+            raise RuntimeError("تم إيقاف التحليل التاريخي")
         with self._lock:
             self.state.update(kwargs)
 

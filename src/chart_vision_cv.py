@@ -33,7 +33,11 @@ def _atr_pct(df: pd.DataFrame, row_idx: int = -1) -> float:
     return float(ranges.mean() / (float(chunk["close"].iloc[-1]) or 1.0) * 100.0)
 
 
-def _cluster_levels(prices: list[float], tolerance_pct: float = 0.15) -> list[dict]:
+def _cluster_levels(
+    prices: list[float],
+    tolerance_pct: float = 0.15,
+    min_touches: int = 2,
+) -> list[dict]:
     if not prices:
         return []
     prices = sorted(prices)
@@ -46,8 +50,47 @@ def _cluster_levels(prices: list[float], tolerance_pct: float = 0.15) -> list[di
             clusters.append([p])
     return [
         {"price": round(float(np.mean(c)), 2), "touches": len(c), "strength": min(1.0, len(c) / 5)}
-        for c in clusters if len(c) >= 2
+        for c in clusters if len(c) >= min_touches
     ]
+
+
+def _levels_from_swing_prices(
+    prices: list[float],
+    *,
+    close: float,
+    side: str,
+    limit: int = 4,
+) -> list[dict]:
+    """مستويات من قيعان/قمم منفردة عند ضعف التجميع."""
+    out: list[dict] = []
+    seen: set[float] = set()
+    ordered = sorted(prices, reverse=(side == "resistance"))
+    for raw in ordered:
+        price = round(float(raw), 2)
+        if side == "support" and price >= close:
+            continue
+        if side == "resistance" and price <= close:
+            continue
+        if price in seen:
+            continue
+        seen.add(price)
+        out.append({"price": price, "touches": 1, "strength": 0.35})
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _merge_sr_levels(primary: list[dict], extra: list[dict], *, limit: int = 4, tol_pct: float = 0.12) -> list[dict]:
+    merged = list(primary)
+    for z in extra:
+        price = float(z["price"])
+        if any(abs(price - float(m["price"])) / max(float(m["price"]), 1e-9) * 100 <= tol_pct for m in merged):
+            continue
+        merged.append(z)
+        if len(merged) >= limit:
+            break
+    merged.sort(key=lambda x: x["strength"], reverse=True)
+    return merged[:limit]
 
 
 def _find_swing_points(highs: np.ndarray, lows: np.ndarray, w: int = 3) -> tuple[list[float], list[float]]:
@@ -112,11 +155,142 @@ def detect_support_resistance_visual(df: pd.DataFrame, lookback: int = 80) -> di
     close = float(chunk["close"].iloc[-1])
 
     res_peaks, sup_troughs = _find_swing_points(highs, lows, w=3)
-    support = [z for z in _cluster_levels(sup_troughs, tolerance_pct=tol) if z["price"] < close]
-    resistance = [z for z in _cluster_levels(res_peaks, tolerance_pct=tol) if z["price"] > close]
+    support = [z for z in _cluster_levels(sup_troughs, tolerance_pct=tol, min_touches=2) if z["price"] < close]
+    resistance = [z for z in _cluster_levels(res_peaks, tolerance_pct=tol, min_touches=2) if z["price"] > close]
+
+    if len(support) < 4:
+        support = _merge_sr_levels(
+            support,
+            [z for z in _cluster_levels(sup_troughs, tolerance_pct=tol, min_touches=1) if z["price"] < close],
+            limit=4,
+        )
+    if len(resistance) < 4:
+        resistance = _merge_sr_levels(
+            resistance,
+            [z for z in _cluster_levels(res_peaks, tolerance_pct=tol, min_touches=1) if z["price"] > close],
+            limit=4,
+        )
+
+    if len(support) < 2:
+        support = _merge_sr_levels(
+            support,
+            _levels_from_swing_prices(sup_troughs, close=close, side="support"),
+            limit=4,
+        )
+    if len(resistance) < 2:
+        resistance = _merge_sr_levels(
+            resistance,
+            _levels_from_swing_prices(res_peaks, close=close, side="resistance"),
+            limit=4,
+        )
+
+    if not support:
+        roll_sup = float(chunk["low"].rolling(20, min_periods=5).min().iloc[-1])
+        if roll_sup < close:
+            support.append({"price": round(roll_sup, 2), "touches": 1, "strength": 0.4})
+    if not resistance:
+        roll_res = float(chunk["high"].rolling(20, min_periods=5).max().iloc[-1])
+        if roll_res > close:
+            resistance.append({"price": round(roll_res, 2), "touches": 1, "strength": 0.4})
+
     support.sort(key=lambda z: z["strength"], reverse=True)
     resistance.sort(key=lambda z: z["strength"], reverse=True)
     return {"support": support[:4], "resistance": resistance[:4]}
+
+
+def detect_support_resistance_market(df: pd.DataFrame, lookback: int = 50) -> dict:
+    """مستويات من قمم/قيعان السعر (swing) — مصدر السوق."""
+    from src.indicators import find_support_resistance
+
+    chunk = df.tail(max(lookback + 5, 55))
+    if len(chunk) < 10:
+        return {"support": [], "resistance": []}
+    close = float(chunk["close"].iloc[-1])
+    lb = min(lookback, len(chunk) - 3)
+    raw = find_support_resistance(chunk, lookback=lb)
+    support = [
+        {"price": round(float(p), 2), "touches": 1, "strength": 0.5 + 0.1 * (3 - i)}
+        for i, p in enumerate(raw.get("support") or [])
+        if float(p) < close
+    ][:4]
+    resistance = [
+        {"price": round(float(p), 2), "touches": 1, "strength": 0.5 + 0.1 * (3 - i)}
+        for i, p in enumerate(raw.get("resistance") or [])
+        if float(p) > close
+    ][:4]
+    return {"support": support, "resistance": resistance}
+
+
+def detect_support_resistance_analysis(df: pd.DataFrame, lookback: int = 80) -> dict:
+    """مستويات من المؤشرات: BB، rolling S/R، EMA، وقمم/قيعان أطول."""
+    from src.indicators import add_technical_indicators, find_support_resistance
+
+    work = df
+    if "Support" not in df.columns or "BB_Lower" not in df.columns:
+        work = add_technical_indicators(df)
+    chunk = work.tail(lookback)
+    if len(chunk) < 20:
+        return {"support": [], "resistance": []}
+
+    close = float(chunk["close"].iloc[-1])
+    row = chunk.iloc[-1]
+    tol = max(0.1, _atr_pct(chunk) * 0.35)
+    candidates_s: list[dict] = []
+    candidates_r: list[dict] = []
+
+    def _add(side: str, price: float, touches: int, strength: float) -> None:
+        if not np.isfinite(price):
+            return
+        p = round(float(price), 2)
+        if side == "support" and p >= close:
+            return
+        if side == "resistance" and p <= close:
+            return
+        bucket = candidates_s if side == "support" else candidates_r
+        bucket.append({"price": p, "touches": touches, "strength": strength})
+
+    for col, side, touches, strength in (
+        ("Support", "support", 20, 0.78),
+        ("Resistance", "resistance", 20, 0.78),
+        ("BB_Lower", "support", 20, 0.68),
+        ("BB_Upper", "resistance", 20, 0.68),
+    ):
+        if col in chunk.columns:
+            _add(side, float(row[col]), touches, strength)
+
+    if "EMA_50" in chunk.columns:
+        ema = float(row["EMA_50"])
+        if np.isfinite(ema):
+            _add("support" if ema < close else "resistance", ema, 50, 0.62)
+
+    roll_sup = float(chunk["low"].rolling(50, min_periods=10).min().iloc[-1])
+    roll_res = float(chunk["high"].rolling(50, min_periods=10).max().iloc[-1])
+    _add("support", roll_sup, 50, 0.7)
+    _add("resistance", roll_res, 50, 0.7)
+
+    swings = find_support_resistance(chunk, lookback=min(60, len(chunk) - 3))
+    for p in swings.get("support") or []:
+        _add("support", float(p), 2, 0.55)
+    for p in swings.get("resistance") or []:
+        _add("resistance", float(p), 2, 0.55)
+
+    support = _merge_sr_levels([], candidates_s, limit=4, tol_pct=tol)
+    resistance = _merge_sr_levels([], candidates_r, limit=4, tol_pct=tol)
+    support.sort(key=lambda z: z["strength"], reverse=True)
+    resistance.sort(key=lambda z: z["strength"], reverse=True)
+    return {"support": support[:4], "resistance": resistance[:4]}
+
+
+def detect_support_resistance_for_source(df: pd.DataFrame, source: str) -> dict:
+    """حساب مستقل لكل مصدر: market / analysis / vision."""
+    src = (source or "market").lower()
+    if src == "market":
+        return detect_support_resistance_market(df)
+    if src == "analysis":
+        return detect_support_resistance_analysis(df)
+    if src == "vision":
+        return detect_support_resistance_visual(df)
+    return detect_support_resistance_visual(df)
 
 
 def detect_trend_geometry(df: pd.DataFrame, lookback: int = 60, row: Optional[pd.Series] = None) -> dict:

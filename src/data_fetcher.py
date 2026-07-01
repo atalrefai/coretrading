@@ -196,13 +196,17 @@ def fetch_live_tick(symbol: str = "XAUUSD") -> dict:
     if tick is None:
         raise RuntimeError(f"تعذر جلب التيك لـ {symbol}")
 
+    from src.spread_utils import spread_price_to_points
+
+    price_spread = round(tick.ask - tick.bid, 5)
     return {
         "bid":    tick.bid,
         "ask":    tick.ask,
         "last":   tick.last,
         "volume": tick.volume,
         "time":   datetime.fromtimestamp(tick.time),
-        "spread": round((tick.ask - tick.bid) * 10, 2),
+        "spread": price_spread,
+        "spread_points": spread_price_to_points(price_spread, symbol),
     }
 
 

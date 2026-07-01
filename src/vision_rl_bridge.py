@@ -20,7 +20,14 @@ _lock = threading.RLock()
 def _fusion_vision_weight(config: Optional[dict]) -> float:
     cfg = config or {}
     fusion = cfg.get("signal_fusion", {})
-    weights = fusion.get("engine_weights") or fusion.get("weights") or {}
+    dec = cfg.get("decision_engine", {})
+    weights = (
+        fusion.get("engine_weights")
+        or dec.get("engine_weights")
+        or fusion.get("weights")
+        or dec.get("weights")
+        or {}
+    )
     return float(weights.get("vision", 0.08))
 
 

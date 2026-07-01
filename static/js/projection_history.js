@@ -100,6 +100,10 @@ const RESULT_LABELS = {
 
   evaluated: 'مُقيَّم',
 
+  superseded: 'مستبدَل',
+
+  incomplete: 'غير مكتمل',
+
 };
 
 
@@ -340,6 +344,8 @@ function resultClass(result) {
 
   if (result === 'partial') return 'warning-text';
 
+  if (result === 'superseded' || result === 'incomplete') return 'muted';
+
   return 'muted';
 
 }
@@ -483,158 +489,200 @@ function ohlcRow(label, ohlc, cls) {
 
 
 
-function renderDetailCandlestickChart(p) {
+function phCandlesFromRecord(rows) {
+  return (rows || [])
+    .map(c => ({
+      datetime: String(c.datetime || ''),
+      open: +(c.open ?? 0),
+      high: +(c.high ?? 0),
+      low: +(c.low ?? 0),
+      close: +(c.close ?? 0),
+      confidence: c.confidence,
+    }))
+    .filter(c => c.datetime && (c.open || c.close));
+}
 
-  const comparisons = p.comparisons || [];
-
-  const predicted = comparisons.map((c, i) => ({
-
-    datetime: c.target_datetime || `متوقع ${i + 1}`,
-
-    open: +(c.predicted?.open ?? 0),
-
-    high: +(c.predicted?.high ?? 0),
-
-    low: +(c.predicted?.low ?? 0),
-
-    close: +(c.predicted?.close ?? 0),
-
-    confidence: c.predicted?.confidence,
-
-  })).filter(c => c.open || c.close);
-
-
-
-  const actual = comparisons
-
+function phActualFromComparisons(comparisons) {
+  return (comparisons || [])
     .filter(c => c.actual)
-
-    .map((c, i) => ({
-
-      datetime: (c.target_datetime || `فعلي ${i + 1}`) + ' (فعلي)',
-
+    .map(c => ({
+      datetime: String(c.target_datetime || ''),
       open: +(c.actual.open ?? 0),
-
       high: +(c.actual.high ?? 0),
-
       low: +(c.actual.low ?? 0),
-
       close: +(c.actual.close ?? 0),
+    }))
+    .filter(c => c.datetime && (c.open || c.close));
+}
 
-    }));
+function phPredictedFromRecord(p) {
+  const fromStore = phCandlesFromRecord(p.predicted_candles);
+  if (fromStore.length) return fromStore;
+  return (p.comparisons || [])
+    .map(c => ({
+      datetime: String(c.target_datetime || ''),
+      open: +(c.predicted?.open ?? 0),
+      high: +(c.predicted?.high ?? 0),
+      low: +(c.predicted?.low ?? 0),
+      close: +(c.predicted?.close ?? 0),
+      confidence: c.predicted?.confidence,
+    }))
+    .filter(c => c.datetime && (c.open || c.close));
+}
 
+function phYRange(historical, futureA, futureB) {
+  const all = [...historical, ...futureA, ...futureB];
+  if (!all.length) return null;
+  const lows = all.map(c => c.low);
+  const highs = all.map(c => c.high);
+  const pad = (Math.max(...highs) - Math.min(...lows)) * 0.08 || 1;
+  return [Math.min(...lows) - pad, Math.max(...highs) + pad];
+}
 
-
-  if (!predicted.length || typeof Plotly === 'undefined') return '';
-
-
-
-  const traces = [{
-
-    x: predicted.map(c => String(c.datetime)),
-
-    open: predicted.map(c => c.open),
-
-    high: predicted.map(c => c.high),
-
-    low: predicted.map(c => c.low),
-
-    close: predicted.map(c => c.close),
-
-    type: 'candlestick',
-
-    name: 'متوقع (V1)',
-
-    increasing: { line: { color: '#d4af37', width: 2 }, fillcolor: 'rgba(212,175,55,.65)' },
-
-    decreasing: { line: { color: '#b8941f', width: 2 }, fillcolor: 'rgba(184,148,31,.55)' },
-
-  }];
-
-
-
-  if (actual.length) {
-
-    traces.push({
-
-      x: actual.map(c => String(c.datetime)),
-
-      open: actual.map(c => c.open),
-
-      high: actual.map(c => c.high),
-
-      low: actual.map(c => c.low),
-
-      close: actual.map(c => c.close),
-
-      type: 'candlestick',
-
-      name: 'فعلي',
-
-      increasing: { line: { color: '#22c55e', width: 1.5 }, fillcolor: 'rgba(34,197,94,.8)' },
-
-      decreasing: { line: { color: '#ef4444', width: 1.5 }, fillcolor: 'rgba(239,68,68,.8)' },
-
-    });
-
+function plotPhHistFutureChart(containerId, historical, future, options = {}) {
+  const el = document.getElementById(containerId);
+  if (!el || typeof Plotly === 'undefined') return;
+  if (!historical.length) {
+    el.innerHTML = '<p class="muted xs chart-placeholder">لا توجد شموع تاريخية</p>';
+    return;
   }
 
+  const histX = historical.map(c => c.datetime);
+  const traces = [{
+    x: histX,
+    open: historical.map(c => c.open),
+    high: historical.map(c => c.high),
+    low: historical.map(c => c.low),
+    close: historical.map(c => c.close),
+    type: 'candlestick',
+    name: options.histName || 'فعلي (تاريخي)',
+    increasing: { line: { color: '#22c55e', width: 1.5 }, fillcolor: 'rgba(34,197,94,.85)' },
+    decreasing: { line: { color: '#ef4444', width: 1.5 }, fillcolor: 'rgba(239,68,68,.85)' },
+  }];
 
+  const shapes = [];
+  const annotations = [];
+  const sep = options.separator || (historical.length ? historical[historical.length - 1].datetime : null);
 
-  const chartId = 'ph-detail-candle-chart';
+  if (future.length) {
+    const futX = future.map(c => c.datetime);
+    traces.push({
+      x: futX,
+      open: future.map(c => c.open),
+      high: future.map(c => c.high),
+      low: future.map(c => c.low),
+      close: future.map(c => c.close),
+      type: 'candlestick',
+      name: options.futureName || 'مستقبلي',
+      increasing: options.futureInc || { line: { color: '#d4af37', width: 2 }, fillcolor: 'rgba(212,175,55,.65)' },
+      decreasing: options.futureDec || { line: { color: '#b8941f', width: 2 }, fillcolor: 'rgba(184,148,31,.55)' },
+    });
+    if (sep) {
+      shapes.push({
+        type: 'line',
+        x0: sep,
+        x1: sep,
+        y0: 0,
+        y1: 1,
+        yref: 'paper',
+        line: { color: options.sepColor || 'rgba(212,175,55,.65)', width: 2, dash: 'dot' },
+      });
+      annotations.push({
+        x: sep,
+        y: 1.06,
+        yref: 'paper',
+        text: options.sepLabel || '← تاريخي | مستقبلي →',
+        showarrow: false,
+        font: { color: options.sepColor || '#d4af37', size: 10 },
+        xanchor: 'center',
+      });
+    }
+    if (options.showConfidence) {
+      future.forEach(c => {
+        if (c.confidence == null) return;
+        annotations.push({
+          x: c.datetime,
+          y: c.high,
+          text: c.confidence + '%',
+          showarrow: false,
+          font: { color: '#d4af37', size: 9 },
+          yanchor: 'bottom',
+          yshift: 6,
+        });
+      });
+    }
+  }
+
+  const layout = {
+    paper_bgcolor: 'transparent',
+    plot_bgcolor: 'transparent',
+    font: { color: '#a8b8cc', family: 'Segoe UI', size: 11 },
+    margin: { t: 32, r: 16, b: 52, l: 48 },
+    xaxis: { gridcolor: '#3a4555', type: 'category', tickangle: -30, tickfont: { size: 9 } },
+    yaxis: { gridcolor: '#3a4555', tickformat: '.2f', tickfont: { size: 10 } },
+    legend: { orientation: 'h', y: 1.18, font: { size: 10 } },
+    shapes,
+    annotations,
+  };
+  if (options.yRange) layout.yaxis.range = options.yRange;
+
+  Plotly.newPlot(el, traces, layout, { responsive: true, displayModeBar: false });
+}
+
+function renderMatchChartsSection(p) {
+  const historical = phCandlesFromRecord(p.historical_candles);
+  const predicted = phPredictedFromRecord(p);
+  const actual = phActualFromComparisons(p.comparisons);
+
+  if (!historical.length || typeof Plotly === 'undefined') {
+    return '<p class="muted xs">لا توجد بيانات مخطط كافية لهذا التوقع</p>';
+  }
+
+  const yRange = phYRange(historical, predicted, actual);
+  const sep = p.base_timestamp || (historical.length ? historical[historical.length - 1].datetime : '');
+  const predChartId = 'ph-chart-predicted';
+  const actualChartId = 'ph-chart-actual';
 
   setTimeout(() => {
-
-    const el = document.getElementById(chartId);
-
-    if (!el) return;
-
-    const annotations = predicted.map((c, i) => ({
-
-      x: String(c.datetime),
-
-      y: c.high,
-
-      text: (c.confidence != null ? c.confidence + '%' : ''),
-
-      showarrow: false,
-
-      font: { color: '#d4af37', size: 10 },
-
-      yanchor: 'bottom',
-
-      yshift: 8,
-
-    })).filter(a => a.text);
-
-
-
-    Plotly.newPlot(el, traces, {
-
-      paper_bgcolor: 'transparent',
-
-      plot_bgcolor: 'transparent',
-
-      font: { color: '#a8b8cc', family: 'Segoe UI', size: 11 },
-
-      margin: { t: 28, r: 24, b: 48, l: 52 },
-
-      xaxis: { gridcolor: '#3a4555', type: 'category', tickangle: -25 },
-
-      yaxis: { gridcolor: '#3a4555', tickformat: '.2f' },
-
-      legend: { orientation: 'h', y: 1.14 },
-
-      annotations,
-
-    }, { responsive: true, displayModeBar: false });
-
+    plotPhHistFutureChart(predChartId, historical, predicted, {
+      separator: String(sep),
+      futureName: 'متوقع',
+      sepLabel: '← فعلي | متوقع →',
+      sepColor: '#d4af37',
+      showConfidence: true,
+      yRange,
+    });
+    if (actual.length) {
+      plotPhHistFutureChart(actualChartId, historical, actual, {
+        separator: String(sep),
+        futureName: 'فعلي (بعد التقييم)',
+        futureInc: { line: { color: '#38bdf8', width: 2 }, fillcolor: 'rgba(56,189,248,.7)' },
+        futureDec: { line: { color: '#0284c7', width: 2 }, fillcolor: 'rgba(2,132,199,.65)' },
+        sepLabel: '← فعلي | ما حدث →',
+        sepColor: '#38bdf8',
+        yRange,
+      });
+    }
   }, 50);
 
+  const actualBlock = actual.length
+    ? `<div class="ph-match-chart-card">
+        <div class="ph-match-chart-title">المخطط الأصلي <span class="muted xs">(تاريخي + ما حدث فعلاً)</span></div>
+        <div id="${actualChartId}" class="ph-detail-candle-chart"></div>
+      </div>`
+    : `<div class="ph-match-chart-card ph-match-chart-placeholder">
+        <div class="ph-match-chart-title">المخطط الأصلي <span class="muted xs">(تاريخي + فعلي)</span></div>
+        <p class="muted xs chart-placeholder">لم يُقيَّم بعد — سيظهر المخطط الفعلي بعد اكتمال الشموع</p>
+      </div>`;
 
-
-  return `<div id="${chartId}" class="ph-detail-candle-chart"></div>`;
-
+  return `
+    <div class="ph-match-charts-grid">
+      ${actualBlock}
+      <div class="ph-match-chart-card">
+        <div class="ph-match-chart-title">مخطط التنبؤ <span class="muted xs">(تاريخي + ما تنبأ به النموذج)</span></div>
+        <div id="${predChartId}" class="ph-detail-candle-chart"></div>
+      </div>
+    </div>`;
 }
 
 
@@ -701,9 +749,9 @@ function showPredictionDetail(p) {
 
     ${p.prediction_explanation ? `<p class="xs">${p.prediction_explanation}</p>` : ''}
 
-    <h3>مخطط الشموع — V1 (متوقع مقابل فعلي)</h3>
-
-    ${renderDetailCandlestickChart(p)}
+    <h3>معاينة التطابق البصري</h3>
+    <p class="muted xs ph-match-hint">قارن المخططين جنباً إلى جنب — نفس المحور السعري والشموع التاريخية، مع اختلاف الشموع المستقبلية فقط.</p>
+    ${renderMatchChartsSection(p)}
 
     <h3>مقارنة الشموع (OHLC)</h3>${comps || '<p class="muted xs">لا مقارنات بعد</p>'}
 

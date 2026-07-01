@@ -5,6 +5,11 @@ mtf_analyzer.py — تحليل Multi-Timeframe (H4 + H1 + M15 + M5)
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Optional
 
+
+def is_mtf_globally_enabled(config: Optional[dict]) -> bool:
+    """مفتاح موحّد: upgrades.mtf_enabled يتحكم بكل استخدامات MTF."""
+    return bool((config or {}).get("upgrades", {}).get("mtf_enabled", True))
+
 import MetaTrader5 as mt5
 import pandas as pd
 from loguru import logger
@@ -12,9 +17,11 @@ from loguru import logger
 from src.data_fetcher import fetch_historical_data
 from src.indicators import (
     add_technical_indicators,
+    dedupe_columns,
     detect_candle_patterns,
     find_support_resistance,
     get_closed_candle_row,
+    row_scalar,
 )
 
 
@@ -58,18 +65,18 @@ class MTFAnalyzer:
 
     def _analyze_single_timeframe(self, tf_name: str, bars: int) -> dict:
         df = fetch_historical_data(self.symbol, tf_name, bars=bars)
-        df = add_technical_indicators(df)
+        df = dedupe_columns(add_technical_indicators(df))
         row = get_closed_candle_row(df)
         levels = find_support_resistance(df)
         patterns = detect_candle_patterns(df)
         return {
             "trend": self._get_trend(row),
-            "rsi": round(float(row["RSI"]), 1),
+            "rsi": round(row_scalar(row, "RSI"), 1),
             "macd_signal": self._get_macd_signal(row),
-            "adx": round(float(row.get("ADX", 0)), 1),
+            "adx": round(row_scalar(row, "ADX"), 1),
             "key_levels": levels,
             "candle_pattern": patterns[-1] if patterns else "None",
-            "close": round(float(row["close"]), 2),
+            "close": round(row_scalar(row, "close"), 2),
             "candle_closed": True,
         }
 
@@ -86,8 +93,10 @@ class MTFAnalyzer:
         }
 
     def _get_trend(self, row: pd.Series) -> str:
-        trend = int(row.get("Trend", 0))
-        ema9, ema21, ema50 = row.get("EMA_9"), row.get("EMA_21"), row.get("EMA_50")
+        trend = int(row_scalar(row, "Trend"))
+        ema9 = row_scalar(row, "EMA_9")
+        ema21 = row_scalar(row, "EMA_21")
+        ema50 = row_scalar(row, "EMA_50")
         if ema9 > ema21 > ema50:
             return "BULLISH"
         if ema9 < ema21 < ema50:
@@ -99,7 +108,7 @@ class MTFAnalyzer:
         return "NEUTRAL"
 
     def _get_macd_signal(self, row: pd.Series) -> str:
-        hist = float(row.get("MACD_Hist", 0))
+        hist = row_scalar(row, "MACD_Hist")
         if hist > 0:
             return "BULLISH"
         if hist < 0:

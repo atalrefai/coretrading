@@ -62,14 +62,18 @@ class ATIEBacktester:
         return self.start_idx + self.future_bars + self.step + 5
 
     def _pseudo_mtf(self, row: pd.Series) -> dict:
-        if row.get("EMA_9", 0) > row.get("EMA_21", 0) > row.get("EMA_50", 0):
+        from src.indicators import row_scalar
+
+        ema9, ema21, ema50 = row_scalar(row, "EMA_9"), row_scalar(row, "EMA_21"), row_scalar(row, "EMA_50")
+        if ema9 > ema21 > ema50:
             h4 = h1 = m15 = "BULLISH"
-        elif row.get("EMA_9", 0) < row.get("EMA_21", 0) < row.get("EMA_50", 0):
+        elif ema9 < ema21 < ema50:
             h4 = h1 = m15 = "BEARISH"
         else:
-            h4 = "BULLISH" if row.get("Trend", 0) > 0 else "BEARISH" if row.get("Trend", 0) < 0 else "NEUTRAL"
+            trend = row_scalar(row, "Trend")
+            h4 = "BULLISH" if trend > 0 else "BEARISH" if trend < 0 else "NEUTRAL"
             h1 = h4
-            m15 = "BULLISH" if row.get("MACD_Hist", 0) > 0 else "BEARISH"
+            m15 = "BULLISH" if row_scalar(row, "MACD_Hist") > 0 else "BEARISH"
         trends = [t for t in (h4, h1, m15) if t != "NEUTRAL"]
         bullish, bearish = trends.count("BULLISH"), trends.count("BEARISH")
         confluence = (max(bullish, bearish) / 3) * 100 if trends else 0

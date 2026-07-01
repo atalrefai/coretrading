@@ -291,9 +291,18 @@ class NewsAnalysisJob:
         )
         self._scheduler_thread.start()
 
+        def _delayed_initial() -> None:
+            import time
+            # تأخير التحليل الأول حتى تستقر اللوحة ويكتمل تحميل LLM
+            for _ in range(90):
+                if self._stop_scheduler.is_set():
+                    return
+                time.sleep(1)
+            if not self.state.get("running"):
+                self._run_once(config, get_model, get_gold_price)
+
         threading.Thread(
-            target=self._run_once,
-            args=(config, get_model, get_gold_price),
+            target=_delayed_initial,
             daemon=True,
             name="NewsAnalysisInitial",
         ).start()

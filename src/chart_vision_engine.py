@@ -65,7 +65,8 @@ class ChartVisionEngine:
         self.confidence_decay_tau = float(vc.get("confidence_decay_tau_sec", CONFIDENCE_DECAY_TAU_SEC))
         self.block_override_on_anomaly = vc.get("block_override_on_anomaly", True)
         self.low_volume_hold_cap = float(vc.get("low_volume_confidence_cap", 0.48))
-        self.mtf_enabled = vc.get("mtf_enabled", True)
+        from src.mtf_analyzer import is_mtf_globally_enabled
+        self.mtf_enabled = bool(vc.get("mtf_enabled", True) and is_mtf_globally_enabled(config))
         self.mtf_timeframes = vc.get("mtf_timeframes", ["M15", "H1", "H4", "D1", "W1"])
         self.apply_backtest_calibration = vc.get("apply_backtest_calibration", True)
         self.calibration_mode = str(vc.get("calibration_mode", "auto")).lower()
@@ -139,6 +140,14 @@ class ChartVisionEngine:
                 self._cnn = predictor
         except Exception as e:
             logger.debug(f"Chart CNN غير متاح: {e}")
+
+    def reload_cnn_weights(self) -> bool:
+        """إعادة تحميل أوزان CNN بعد تدريب جديد."""
+        self._cnn = None
+        if not self.use_cnn:
+            return False
+        self._load_cnn()
+        return self._cnn is not None and getattr(self._cnn, "is_loaded", False)
 
     def fetch_mt5_frame(
         self,
@@ -284,8 +293,11 @@ class ChartVisionEngine:
         if not anomaly_report.get("enabled") and self._config:
             try:
                 from src.anomaly_detector import MarketAnomalyDetector
-                spread = float(row.get("spread", 0) or 0) if "spread" in row.index else 0.0
-                anomaly_report = MarketAnomalyDetector(self._config).detect(df, spread)
+                from src.spread_utils import resolve_spread_from_row
+                spread_pts = resolve_spread_from_row(symbol, row)
+                anomaly_report = MarketAnomalyDetector(self._config).detect(
+                    df, spread_pts, symbol=symbol,
+                )
             except Exception:
                 anomaly_report = {}
         anomaly_critical = (
@@ -668,23 +680,9 @@ class ChartVisionEngine:
             return None
 
     def _build_overlays(self, sr: dict, patterns: list[dict], price: float) -> list[dict]:
-        overlays = []
-        for z in sr.get("support", [])[:3]:
-            overlays.append({
-                "type": "support",
-                "price": z["price"],
-                "color": "#22c55e",
-                "label": f"دعم بصري ({z['touches']})",
-                "source": "vision",
-            })
-        for z in sr.get("resistance", [])[:3]:
-            overlays.append({
-                "type": "resistance",
-                "price": z["price"],
-                "color": "#ef4444",
-                "label": f"مقاومة بصرية ({z['touches']})",
-                "source": "vision",
-            })
+        from src.chart_sr_styles import build_sr_overlays
+
+        overlays = build_sr_overlays(sr, "vision")
         for p in patterns[:2]:
             overlays.append({
                 "type": "pattern",

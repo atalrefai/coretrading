@@ -18,6 +18,8 @@ _token_stats = {"total": 0, "last_request": 0}
 _latency_samples: list[float] = []
 _system_logs: list[str] = []
 _MAX_LOGS = 100
+_gpu_cache: dict = {"ts": 0.0, "data": {"available": False, "name": "—", "utilization_pct": 0, "memory_pct": 0}}
+_GPU_CACHE_SEC = 30.0
 
 
 def record_request(tokens: int = 0, latency_ms: float = 0) -> None:
@@ -53,12 +55,15 @@ def _add_log(msg: str) -> None:
 
 
 def get_gpu_stats() -> dict:
-    """محاولة قراءة استخدام GPU عبر nvidia-smi."""
+    """محاولة قراءة استخدام GPU عبر nvidia-smi (مع كاش قصير)."""
+    now = time.monotonic()
+    if now - _gpu_cache["ts"] < _GPU_CACHE_SEC:
+        return dict(_gpu_cache["data"])
     try:
         result = subprocess.run(
             ["nvidia-smi", "--query-gpu=utilization.gpu,memory.used,memory.total,name",
              "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, timeout=3,
+            capture_output=True, text=True, timeout=2,
         )
         if result.returncode == 0 and result.stdout.strip():
             parts = result.stdout.strip().split(",")
@@ -66,7 +71,7 @@ def get_gpu_stats() -> dict:
             mem_used = float(parts[1].strip())
             mem_total = float(parts[2].strip())
             name = parts[3].strip() if len(parts) > 3 else "NVIDIA GPU"
-            return {
+            data = {
                 "available": True,
                 "name": name,
                 "utilization_pct": util,
@@ -74,9 +79,15 @@ def get_gpu_stats() -> dict:
                 "memory_total_mb": mem_total,
                 "memory_pct": round(mem_used / mem_total * 100, 1) if mem_total else 0,
             }
+            _gpu_cache["ts"] = now
+            _gpu_cache["data"] = data
+            return dict(data)
     except (FileNotFoundError, subprocess.TimeoutExpired, ValueError):
         pass
-    return {"available": False, "name": "—", "utilization_pct": 0, "memory_pct": 0}
+    data = {"available": False, "name": "—", "utilization_pct": 0, "memory_pct": 0}
+    _gpu_cache["ts"] = now
+    _gpu_cache["data"] = data
+    return dict(data)
 
 
 def get_system_metrics(
@@ -93,7 +104,7 @@ def get_system_metrics(
 
     try:
         import psutil
-        cpu_pct = psutil.cpu_percent(interval=0.1)
+        cpu_pct = psutil.cpu_percent(interval=None)
         mem = psutil.virtual_memory()
         ram_pct = mem.percent
         ram_used_gb = round(mem.used / (1024**3), 2)

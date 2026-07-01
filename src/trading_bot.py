@@ -198,6 +198,12 @@ class TradingBot:
             self._health_monitor.set_bot_alive(True)
             self._health_monitor.start()
 
+            try:
+                from src.inference_reload import reload_all_inference_engines
+                reload_all_inference_engines(config)
+            except Exception as reload_err:  # noqa: BLE001
+                logger.debug(f"inference reload at bot start: {reload_err}")
+
             while not self._stop.is_set():
                 try:
                     session = get_market_session()
@@ -206,20 +212,27 @@ class TradingBot:
                     from src.parallel_utils import run_parallel, is_threading_enabled
                     from src.learning_bridge import build_unified_prompt_context
 
+                    from src.mtf_analyzer import is_mtf_globally_enabled
+                    mtf_enabled = is_mtf_globally_enabled(config)
+
                     def _load_primary_df():
                         _df = fetch_historical_data(symbol, tf, bars=500)
                         _df = add_technical_indicators(_df)
                         return enrich_advanced_indicators(_df)
 
-                    if is_threading_enabled(config):
-                        parallel = run_parallel({
-                            "mtf": svc["mtf"].analyze_all_timeframes,
-                            "df": _load_primary_df,
-                        }, config=config, prefix="BotCycle")
-                        mtf_data = parallel["mtf"]
-                        df = parallel["df"]
+                    if mtf_enabled:
+                        if is_threading_enabled(config):
+                            parallel = run_parallel({
+                                "mtf": svc["mtf"].analyze_all_timeframes,
+                                "df": _load_primary_df,
+                            }, config=config, prefix="BotCycle")
+                            mtf_data = parallel["mtf"]
+                            df = parallel["df"]
+                        else:
+                            mtf_data = svc["mtf"].analyze_all_timeframes()
+                            df = _load_primary_df()
                     else:
-                        mtf_data = svc["mtf"].analyze_all_timeframes()
+                        mtf_data = {}
                         df = _load_primary_df()
 
                     self.state["mtf_confluence"] = mtf_data.get("confluence_score")
@@ -282,66 +295,30 @@ class TradingBot:
                         signal = model.analyze_market(prompt, entry_price=float(row["close"]))
 
                     llm_signal = dict(signal)
-                    vision_signal = None
-                    ml_signal = None
-                    if config.get("chart_vision_engine", {}).get("enabled", True):
-                        try:
-                            from src.chart_vision_engine import ChartVisionEngine
-                            vision_signal = ChartVisionEngine.get(config).analyze(
-                                df, row, symbol=symbol, timeframe=tf,
-                                crowd_context={
-                                    "llm_signal": llm_signal,
-                                    "atie_report": atie_report,
-                                    "mtf_data": mtf_data,
-                                },
-                            )
-                            self.state["vision_signal"] = vision_signal
-                        except Exception as ve:  # noqa: BLE001
-                            logger.debug(f"Bot vision: {ve}")
 
-                    if config.get("zcte", {}).get("enabled"):
-                        from types import SimpleNamespace
-                        from src.decision_engine import finalize_decision, should_allow_auto_trade
-                        try:
-                            from src.ml_predictor import MLPredictorEngine
-                            ml_signal = MLPredictorEngine.get(config).predict(df, row)
-                        except Exception:  # noqa: BLE001
-                            ml_signal = None
-                        snap_obj = SimpleNamespace(
-                            df=df, row=row, condition=condition, session=session,
-                            symbol=symbol, timeframe=tf, tick={}, quality_ok=True,
-                            bar_time=str(df.index[-2]) if len(df) > 1 else "",
-                        )
-                        signal, decision_meta = finalize_decision(
-                            llm_signal=llm_signal,
-                            atie_report=atie_report,
-                            snapshot=snap_obj,
-                            config=config,
-                            ml_signal=ml_signal,
-                            vision_signal=vision_signal,
-                            row=row,
-                            df=df,
-                            condition=condition,
-                            session=session,
-                            mtf_data=mtf_data,
-                        )
-                        from src.analysis_pipeline import _enrich_signal_from_atie
-                        if atie_report.get("enabled"):
-                            signal = _enrich_signal_from_atie(signal, atie_report)
-                            signal["_atie_report"] = atie_report
-                        self.state["decision_meta"] = decision_meta
-                    elif atie_report.get("enabled"):
-                        from src.signal_fusion import fuse_signals
-                        signal = fuse_signals(
-                            llm_signal, atie_report,
-                            vision_signal=vision_signal,
-                        )
-                        from src.analysis_pipeline import _enrich_signal_from_atie
-                        signal = _enrich_signal_from_atie(signal, atie_report)
-                        signal["_atie_report"] = atie_report
-                    elif vision_signal and vision_signal.get("enabled"):
-                        from src.signal_fusion import _apply_vision_layer
-                        signal = _apply_vision_layer(llm_signal, vision_signal)
+                    from src.analysis_pipeline import build_fused_market_decision
+                    from src.decision_engine import should_allow_auto_trade
+
+                    signal, decision_meta, aux_bundle = build_fused_market_decision(
+                        config=config,
+                        df=df,
+                        row=row,
+                        symbol=symbol,
+                        timeframe=tf,
+                        condition=condition,
+                        session=session,
+                        mtf_data=mtf_data,
+                        llm_signal=llm_signal,
+                        atie_report=atie_report,
+                        llm_model=model,
+                    )
+                    vision_signal = aux_bundle.get("vision_signal")
+                    ml_signal = aux_bundle.get("ml_signal")
+                    self.state["vision_signal"] = vision_signal
+                    self.state["ml_signal"] = ml_signal
+                    self.state["rl_signal"] = aux_bundle.get("rl_signal")
+                    self.state["anomaly_report"] = aux_bundle.get("anomaly_report")
+                    self.state["decision_meta"] = decision_meta
 
                     self.state["last_signal"] = signal
                     self.state["cycles"] += 1
@@ -354,18 +331,57 @@ class TradingBot:
                         logger.debug(f"reconcile فشل: {rec_err}")
                     executor.manage_open_positions(float(row["ATR"]))
 
+                    # ── Observability: سجل قرار الدورة بشكل منظَّم (Phase 8) ──
+                    decision_id = f"{symbol}-{tf}-{self.state['cycles']}-{int(time.time())}"
+                    self.state["last_decision_id"] = decision_id
+                    _dec_score = int(signal.get("decision_score") or 0)
+                    _exec_mode = signal.get("execution_mode", "—")
+                    logger.info(
+                        "🧭 [DECISION {did}] signal={sig} conf={conf} score={score} "
+                        "mode={mode} session={sess} mtf={mtf} vision={vis} ml={ml}",
+                        did=decision_id, sig=signal.get("signal"),
+                        conf=signal.get("confidence"), score=_dec_score, mode=_exec_mode,
+                        sess=session, mtf=self.state.get("mtf_confluence"),
+                        vis=(vision_signal or {}).get("signal") if vision_signal else None,
+                        ml=(ml_signal or {}).get("signal") if ml_signal else None,
+                    )
+
                     if signal["signal"] != "HOLD":
-                        if config.get("zcte", {}).get("enabled"):
-                            from src.decision_engine import should_allow_auto_trade
-                            allowed, block_reason = should_allow_auto_trade(
-                                signal, self.state.get("decision_meta"), config,
+                        auto_trade_enabled = config.get("intelligence_engine", {}).get("auto_trade", False)
+                        if not auto_trade_enabled:
+                            logger.info(
+                                "💤 [SKIP {did}] auto_trade معطّل في الإعدادات — لا تنفيذ",
+                                did=decision_id,
                             )
-                            if not allowed:
-                                self.state["last_trade_result"] = {
-                                    "success": False, "reason": block_reason, "signal": signal,
-                                }
-                                continue
+                            self.state["last_trade_result"] = {
+                                "success": False,
+                                "reason": "auto_trade معطّل في intelligence_engine",
+                                "signal": signal,
+                                "decision_id": decision_id,
+                                "stage": "auto_trade_config",
+                            }
+                            continue
+
+                        allowed, block_reason = should_allow_auto_trade(
+                            signal, self.state.get("decision_meta"), config,
+                        )
+                        if not allowed:
+                            logger.warning(
+                                "⛔ [REJECT {did}] gate=auto_trade_gate reason={reason} "
+                                "(signal={sig} score={score} mode={mode})",
+                                did=decision_id, reason=block_reason,
+                                sig=signal.get("signal"), score=_dec_score, mode=_exec_mode,
+                            )
+                            self.state["last_trade_result"] = {
+                                "success": False, "reason": block_reason, "signal": signal,
+                                "decision_id": decision_id, "stage": "auto_trade_gate",
+                            }
+                            continue
                         snap = {c: float(row[c]) for c in row.index if isinstance(row[c], (int, float))}
+                        logger.info(
+                            "🚀 [EXECUTE {did}] إرسال {sig} (dry_run={dry})",
+                            did=decision_id, sig=signal.get("signal"), dry=dry_run,
+                        )
                         trade_result = executor.execute_signal(
                             signal, risk_percent=risk_pct,
                             atr=float(row["ATR"]), atr_avg=atr_avg,
@@ -375,10 +391,26 @@ class TradingBot:
                             market_condition=condition,
                             mtf_data=mtf_data,
                         )
+                        trade_result["decision_id"] = decision_id
                         self.state["last_trade_result"] = trade_result
-                        if self._health_monitor and trade_result.get("success"):
-                            self._health_monitor.record_trade()
+                        if trade_result.get("success"):
+                            logger.info(
+                                "✅ [RESULT {did}] success ticket={tk} dry_run={dry}",
+                                did=decision_id, tk=trade_result.get("ticket"),
+                                dry=trade_result.get("dry_run", False),
+                            )
+                            if self._health_monitor:
+                                self._health_monitor.record_trade()
+                        else:
+                            logger.warning(
+                                "⛔ [REJECT {did}] gate=executor reason={reason}",
+                                did=decision_id, reason=trade_result.get("reason"),
+                            )
                     else:
+                        logger.info(
+                            "💤 [HOLD {did}] لا تنفيذ — score={score} mode={mode}",
+                            did=decision_id, score=_dec_score, mode=_exec_mode,
+                        )
                         self.state["last_trade_result"] = None
 
                 except Exception as e:

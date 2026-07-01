@@ -6,6 +6,8 @@ import time
 
 from src.decision.contracts import DecisionContext, ExpertEvidence
 from src.decision.calibration_store import calibrate_with_store
+from src.decision.evidence_normalizer import action_to_probabilities
+from src.indicators import row_scalar
 
 
 def indicators_expert(ctx: DecisionContext) -> ExpertEvidence:
@@ -35,7 +37,7 @@ def indicators_expert(ctx: DecisionContext) -> ExpertEvidence:
     buy_pct = buy / total
     sell_pct = sell / total
 
-    adx = float(row.get("ADX", 0) or 0)
+    adx = row_scalar(row, "ADX")
     if adx < 18 and buy > 0 and sell > 0:
         return ExpertEvidence(
             engine_id="indicators",

@@ -10,6 +10,9 @@ import numpy as np
 import pandas as pd
 from loguru import logger
 
+from src.indicators import dedupe_columns, row_scalar
+from src.spread_utils import max_spread_threshold
+
 
 class MarketAnomalyDetector:
     """كشف شذوذ إحصائي + قواعد سعرية."""
@@ -22,8 +25,14 @@ class MarketAnomalyDetector:
         self.volume_spike = float(ad_cfg.get("volume_spike_ratio", 3.0))
         self.return_window = int(ad_cfg.get("return_window", 50))
         self.pause_on_critical = ad_cfg.get("pause_trading_on_critical", True)
+        self.max_spread_pips = max_spread_threshold(config)
 
-    def detect(self, df: pd.DataFrame, spread_pips: float = 0) -> dict:
+    def detect(
+        self,
+        df: pd.DataFrame,
+        spread_pips: float = 0,
+        symbol: Optional[str] = None,
+    ) -> dict:
         """
         فحص الشذوذ على آخر شمعة.
 
@@ -33,6 +42,7 @@ class MarketAnomalyDetector:
         if not self.enabled or df is None or len(df) < self.return_window + 5:
             return {"enabled": False, "severity": "none", "anomalies": [], "should_pause": False, "score": 0}
 
+        df = dedupe_columns(df)
         row = df.iloc[-1]
         anomalies = []
 
@@ -53,7 +63,7 @@ class MarketAnomalyDetector:
         if "ATR" in df.columns:
             atr = df["ATR"].dropna()
             if len(atr) >= 20:
-                atr_ratio = float(row["ATR"]) / (float(atr.tail(50).mean()) + 1e-10)
+                atr_ratio = row_scalar(row, "ATR") / (float(atr.tail(50).mean()) + 1e-10)
                 if atr_ratio > 2.5:
                     anomalies.append({
                         "type": "volatility_spike",
@@ -65,21 +75,26 @@ class MarketAnomalyDetector:
         # ─── حجم شاذ ─────────────────────────────────────────
         if "tick_volume" in df.columns:
             vol_ma = df["tick_volume"].rolling(20).mean().iloc[-1]
-            if vol_ma > 0 and row["tick_volume"] > vol_ma * self.volume_spike:
+            tick_vol = row_scalar(row, "tick_volume")
+            if vol_ma > 0 and tick_vol > vol_ma * self.volume_spike:
                 anomalies.append({
                     "type": "volume_spike",
                     "severity": "info",
-                    "ratio": round(float(row["tick_volume"] / vol_ma), 2),
+                    "ratio": round(float(tick_vol / vol_ma), 2),
                     "message": "حجم تداول مرتفع بشكل غير عادي",
                 })
 
-        # ─── سبريد ───────────────────────────────────────────
-        if spread_pips > 0 and spread_pips > 10:
+        # ─── سبريد (نقاط MT5 — متوافق مع risk.max_spread_pips) ─
+        if spread_pips > 0 and spread_pips > self.max_spread_pips:
             anomalies.append({
                 "type": "spread_anomaly",
                 "severity": "critical",
-                "spread_pips": spread_pips,
-                "message": f"سبريد شاذ ({spread_pips:.0f} pips)",
+                "spread_pips": round(spread_pips, 1),
+                "spread_threshold": self.max_spread_pips,
+                "symbol": symbol or "",
+                "message": (
+                    f"سبريد شاذ ({spread_pips:.0f} نقطة > حد {self.max_spread_pips:.0f})"
+                ),
             })
 
         # ─── شمعة ظل طويل ────────────────────────────────────

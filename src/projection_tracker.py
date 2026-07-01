@@ -21,10 +21,92 @@ PROJECTION_STORE = ROOT / "data" / "projection_history.json"
 
 DEFAULT_SETTINGS = {
     "ohlc_tolerance_pct": 0.003,
-    "match_win_threshold": 0.65,
+    "match_win_threshold": 0.58,
     "max_records": 500,
     "max_improvements": 200,
+    "min_record_interval_sec": 0,
 }
+
+_TIMEFRAME_SECONDS = {
+    "M1": 60,
+    "M5": 300,
+    "M15": 900,
+    "M30": 1800,
+    "H1": 3600,
+    "H4": 14400,
+    "D1": 86400,
+    "W1": 604800,
+}
+
+
+def _timeframe_seconds(timeframe: str) -> int:
+    return _TIMEFRAME_SECONDS.get(str(timeframe or "H1").upper(), 3600)
+
+
+def _build_actual_index(df: pd.DataFrame) -> dict[str, dict]:
+    """فهرس الشموع الفعلية بصيغ زمنية متعددة لمطابقة أدق."""
+    actual_by_ts: dict[str, dict] = {}
+    for ts, row in df.iterrows():
+        bar = {
+            "datetime": str(ts),
+            "open": round(float(row["open"]), 5),
+            "high": round(float(row["high"]), 5),
+            "low": round(float(row["low"]), 5),
+            "close": round(float(row["close"]), 5),
+        }
+        actual_by_ts[str(ts)] = bar
+        try:
+            dt = pd.to_datetime(ts)
+            actual_by_ts[dt.strftime("%Y-%m-%d %H:%M:%S")] = bar
+            actual_by_ts[str(int(dt.timestamp()))] = bar
+        except (TypeError, ValueError):
+            pass
+    return actual_by_ts
+
+
+def _match_actual_bar(
+    target: Any,
+    actual_by_ts: dict[str, dict],
+    *,
+    bar_seconds: int = 300,
+) -> Optional[dict]:
+    """إيجاد الشمعة الفعلية المطابقة لوقت التوقع."""
+    if target is None:
+        return None
+    target_s = str(target)
+    if target_s in actual_by_ts:
+        return actual_by_ts[target_s]
+
+    try:
+        target_dt = pd.to_datetime(target)
+        norm = target_dt.strftime("%Y-%m-%d %H:%M:%S")
+        if norm in actual_by_ts:
+            return actual_by_ts[norm]
+        epoch_key = str(int(target_dt.timestamp()))
+        if epoch_key in actual_by_ts:
+            return actual_by_ts[epoch_key]
+
+        half_bar = max(bar_seconds / 2, 30)
+        best_bar = None
+        best_diff = None
+        for ts_key, bar in actual_by_ts.items():
+            try:
+                key_dt = pd.to_datetime(ts_key)
+            except (TypeError, ValueError):
+                continue
+            diff = abs((key_dt - target_dt).total_seconds())
+            if best_diff is None or diff < best_diff:
+                best_diff = diff
+                best_bar = bar
+        if best_bar is not None and best_diff is not None and best_diff <= half_bar:
+            return best_bar
+    except (TypeError, ValueError):
+        pass
+
+    for ts_key, bar in actual_by_ts.items():
+        if target_s[:16] in ts_key or ts_key[:16] in target_s:
+            return bar
+    return None
 
 
 def _now_iso() -> str:
@@ -61,6 +143,7 @@ def compare_candles(
     actual: dict,
     atr: float = 0.0,
     tolerance_pct: float = 0.003,
+    win_threshold: float = 0.58,
 ) -> dict:
     """مقارنة شمعة متوقعة مع شمعة فعلية (اتجاه + شكل + OHLC)."""
     ref = float(actual.get("close") or actual.get("open") or 1.0)
@@ -87,7 +170,7 @@ def compare_candles(
         + 0.35 * ohlc_score
         + 0.30 * shape_score
     )
-    win_threshold = DEFAULT_SETTINGS["match_win_threshold"]
+    win_threshold = float(win_threshold)
     won = match_score >= win_threshold and dir_match
 
     return {
@@ -167,11 +250,15 @@ class ProjectionTracker:
             ms = self._data.get("model_state", {})
             preds = self._data.get("predictions", [])
             pending = sum(1 for p in preds if p.get("status") == "pending")
+            partial = sum(1 for p in preds if p.get("status") == "partial")
             evaluated = sum(1 for p in preds if p.get("status") == "evaluated")
+            superseded = sum(1 for p in preds if p.get("status") == "superseded")
             return {
                 "total_predictions": len(preds),
                 "pending": pending,
+                "partial": partial,
                 "evaluated": evaluated,
+                "superseded": superseded,
                 "model_state": copy.deepcopy(ms),
                 "historical_accuracy": self.get_historical_accuracy(),
                 "improvements_count": len(self._data.get("improvements", [])),
@@ -181,6 +268,33 @@ class ProjectionTracker:
     def _active_key(self, symbol: str, timeframe: str) -> str:
         return f"{symbol}|{timeframe}"
 
+    def should_record_prediction(
+        self,
+        symbol: str,
+        timeframe: str,
+        *,
+        prediction_type: str = "refresh",
+        force: bool = False,
+    ) -> bool:
+        """هل يُسمح بتسجيل توقع جديد (يمنع التكرار السريع الذي يُبقي السجل معلّقاً)."""
+        if force or prediction_type == "analysis":
+            return True
+        min_interval = int(self.settings.get("min_record_interval_sec", 0) or 0)
+        if min_interval <= 0:
+            min_interval = _timeframe_seconds(timeframe)
+        with self._lock:
+            active = self._data.get("active", {}).get(self._active_key(symbol, timeframe))
+            if not active:
+                return True
+            created = active.get("created_at")
+        if not created:
+            return True
+        try:
+            last = datetime.fromisoformat(created)
+        except (TypeError, ValueError):
+            return True
+        return (datetime.now() - last).total_seconds() >= min_interval
+
     def record_prediction(
         self,
         symbol: str,
@@ -189,10 +303,21 @@ class ProjectionTracker:
         *,
         prediction_type: str = "analysis",
         source_version: Optional[int] = None,
+        force: bool = False,
     ) -> dict:
         """حفظ توقع جديد مع البيانات التاريخية وإصدارات سابقة."""
         if not projection or not projection.get("enabled"):
             return {"skipped": True, "reason": "projection_disabled"}
+        if not self.should_record_prediction(symbol, timeframe, prediction_type=prediction_type, force=force):
+            with self._lock:
+                active = self._data.get("active", {}).get(self._active_key(symbol, timeframe))
+            return {
+                "skipped": True,
+                "reason": "min_interval",
+                "symbol": symbol,
+                "timeframe": timeframe,
+                "active_id": (active or {}).get("id"),
+            }
 
         chart = projection.get("chart_data") or {}
         historical = chart.get("historical") or []
@@ -209,6 +334,7 @@ class ProjectionTracker:
                     if p.get("id") == prev_active.get("id"):
                         p["superseded_by_version"] = version
                         p["superseded_at"] = _now_iso()
+                        self._finalize_prediction(p, allow_superseded=True)
                         break
 
             pred_id = str(uuid.uuid4())[:12]
@@ -270,107 +396,135 @@ class ProjectionTracker:
             return {"id": pred_id, "version": version, "symbol": symbol, "timeframe": timeframe}
 
     def evaluate_pending(self, symbol: str, timeframe: str, df: pd.DataFrame) -> list[dict]:
-        """مقارنة التوقعات المعلّقة مع الشموع الفعلية الجديدة."""
+        """مقارنة كل التوقعات المعلّقة/الجزئية مع الشموع الفعلية الجديدة."""
         if df is None or len(df) < 1:
             return []
 
-        key = self._active_key(symbol, timeframe)
-        results = []
-        with self._lock:
-            active = self._data.get("active", {}).get(key)
-            if not active:
-                return []
-
-            pred = next((p for p in self._data["predictions"] if p.get("id") == active["id"]), None)
-            if not pred or pred.get("status") == "evaluated":
-                return []
-
-            atr = 0.0
-            if "ATR" in df.columns:
-                try:
-                    atr = float(df["ATR"].iloc[-1])
-                except (TypeError, ValueError, IndexError):
-                    atr = float(df["close"].iloc[-1]) * 0.002
-            else:
+        atr = 0.0
+        if "ATR" in df.columns:
+            try:
+                atr = float(df["ATR"].iloc[-1])
+            except (TypeError, ValueError, IndexError):
                 atr = float(df["close"].iloc[-1]) * 0.002
+        else:
+            atr = float(df["close"].iloc[-1]) * 0.002
 
-            actual_by_ts = {}
-            for ts, row in df.iterrows():
-                key = str(ts)
-                bar = {
-                    "datetime": key,
-                    "open": round(float(row["open"]), 5),
-                    "high": round(float(row["high"]), 5),
-                    "low": round(float(row["low"]), 5),
-                    "close": round(float(row["close"]), 5),
-                }
-                actual_by_ts[key] = bar
-                try:
-                    norm = pd.to_datetime(ts).strftime("%Y-%m-%d %H:%M:%S")
-                    actual_by_ts[norm] = bar
-                except (TypeError, ValueError):
-                    pass
+        actual_by_ts = _build_actual_index(df)
+        tolerance = float(self.settings.get("ohlc_tolerance_pct", 0.003))
+        win_threshold = float(self.settings.get("match_win_threshold", 0.58))
+        bar_seconds = _timeframe_seconds(timeframe)
+        results: list[dict] = []
+        changed = False
 
-            tolerance = float(self.settings.get("ohlc_tolerance_pct", 0.003))
-            newly_evaluated = []
+        with self._lock:
+            targets = [
+                p for p in self._data.get("predictions", [])
+                if p.get("symbol") == symbol
+                and p.get("timeframe") == timeframe
+                and p.get("status") in ("pending", "partial")
+            ]
+            targets.sort(key=lambda p: p.get("created_at", ""))
 
-            for comp in pred.get("comparisons", []):
-                if comp.get("evaluated"):
-                    continue
-                target = comp.get("target_datetime")
-                actual = actual_by_ts.get(str(target))
-                if not actual:
-                    for ts_key, bar in actual_by_ts.items():
-                        if str(target)[:16] in ts_key or ts_key[:16] in str(target):
-                            actual = bar
-                            break
-                if not actual:
-                    continue
-
-                details = compare_candles(
-                    comp["predicted"], actual, atr=atr, tolerance_pct=tolerance,
+            for pred in targets:
+                newly = self._evaluate_single_prediction(
+                    pred,
+                    actual_by_ts,
+                    atr=atr,
+                    tolerance_pct=tolerance,
+                    win_threshold=win_threshold,
+                    bar_seconds=bar_seconds,
                 )
-                comp["actual"] = actual
-                comp["evaluated"] = True
-                comp["won"] = details["won"]
-                comp["match_score"] = details["match_score"]
-                comp["details"] = details
-                comp["evaluated_at"] = _now_iso()
-                newly_evaluated.append(comp)
+                if newly:
+                    changed = True
+                    results.extend(newly)
 
-                if details["won"]:
-                    self._reinforce_win(details)
-                else:
-                    corrections = self._apply_correction(details, pred)
-                    pred["corrections"].extend(corrections)
-                    comp["corrections"] = corrections
-
-            if newly_evaluated:
-                evaluated = [c for c in pred["comparisons"] if c.get("evaluated")]
-                pending_left = [c for c in pred["comparisons"] if not c.get("evaluated")]
-                if evaluated:
-                    avg_score = sum(c["match_score"] or 0 for c in evaluated) / len(evaluated)
-                    pred["match_score"] = round(avg_score, 4)
-                wins = sum(1 for c in evaluated if c.get("won"))
-                losses = sum(1 for c in evaluated if c.get("evaluated") and not c.get("won"))
-
-                if not pending_left and evaluated:
-                    pred["status"] = "evaluated"
-                    if wins == len(evaluated):
-                        pred["overall_result"] = "win"
-                    elif losses == len(evaluated):
-                        pred["overall_result"] = "loss"
-                    else:
-                        pred["overall_result"] = "partial"
-                    self._update_performance_timeline(pred)
-                elif evaluated:
-                    pred["status"] = "partial"
-                    pred["overall_result"] = "partial"
-
-                results.extend(newly_evaluated)
+            if changed:
                 self._save()
 
         return results
+
+    def _evaluate_single_prediction(
+        self,
+        pred: dict,
+        actual_by_ts: dict[str, dict],
+        *,
+        atr: float,
+        tolerance_pct: float,
+        win_threshold: float,
+        bar_seconds: int,
+    ) -> list[dict]:
+        newly_evaluated = []
+        for comp in pred.get("comparisons", []):
+            if comp.get("evaluated"):
+                continue
+            target = comp.get("target_datetime")
+            actual = _match_actual_bar(target, actual_by_ts, bar_seconds=bar_seconds)
+            if not actual:
+                continue
+
+            details = compare_candles(
+                comp["predicted"],
+                actual,
+                atr=atr,
+                tolerance_pct=tolerance_pct,
+                win_threshold=win_threshold,
+            )
+            comp["actual"] = actual
+            comp["evaluated"] = True
+            comp["won"] = details["won"]
+            comp["match_score"] = details["match_score"]
+            comp["details"] = details
+            comp["evaluated_at"] = _now_iso()
+            newly_evaluated.append(comp)
+
+            if details["won"]:
+                self._reinforce_win(details)
+            else:
+                corrections = self._apply_correction(details, pred)
+                pred["corrections"].extend(corrections)
+                comp["corrections"] = corrections
+
+        if newly_evaluated:
+            self._finalize_prediction(pred)
+        return newly_evaluated
+
+    def _finalize_prediction(self, pred: dict, *, allow_superseded: bool = False) -> None:
+        evaluated = [c for c in pred.get("comparisons", []) if c.get("evaluated")]
+        pending_left = [c for c in pred.get("comparisons", []) if not c.get("evaluated")]
+        if not evaluated:
+            if allow_superseded and pred.get("superseded_by_version"):
+                pred["status"] = "superseded"
+                pred["overall_result"] = "incomplete"
+            return
+
+        avg_score = sum(c["match_score"] or 0 for c in evaluated) / len(evaluated)
+        pred["match_score"] = round(avg_score, 4)
+        wins = sum(1 for c in evaluated if c.get("won"))
+        losses = sum(1 for c in evaluated if c.get("evaluated") and not c.get("won"))
+
+        if not pending_left:
+            pred["status"] = "evaluated"
+            if wins == len(evaluated):
+                pred["overall_result"] = "win"
+            elif losses == len(evaluated):
+                pred["overall_result"] = "loss"
+            else:
+                pred["overall_result"] = "partial"
+            self._update_performance_timeline(pred)
+            return
+
+        if allow_superseded or pred.get("superseded_by_version"):
+            pred["status"] = "superseded"
+            if wins == len(evaluated):
+                pred["overall_result"] = "win"
+            elif losses == len(evaluated):
+                pred["overall_result"] = "loss"
+            else:
+                pred["overall_result"] = "partial"
+            return
+
+        pred["status"] = "partial"
+        pred["overall_result"] = "partial"
 
     def _reinforce_win(self, details: dict) -> None:
         ms = self._data["model_state"]
@@ -546,17 +700,21 @@ class ProjectionTracker:
         }
 
     def _build_summary(self, preds: list, model_state: dict) -> dict:
-        evaluated = [p for p in preds if p.get("status") in ("evaluated", "partial")]
+        evaluated = [p for p in preds if p.get("status") in ("evaluated", "partial", "superseded")]
         wins = sum(1 for p in evaluated if p.get("overall_result") == "win")
         losses = sum(1 for p in evaluated if p.get("overall_result") == "loss")
         partial = sum(1 for p in evaluated if p.get("overall_result") == "partial")
+        incomplete = sum(1 for p in evaluated if p.get("overall_result") == "incomplete")
+        still_pending = sum(1 for p in preds if p.get("status") == "pending")
         scores = [p["match_score"] for p in evaluated if p.get("match_score") is not None]
         return {
             "total_shown": len(preds),
             "evaluated": len(evaluated),
+            "still_pending": still_pending,
             "wins": wins,
             "losses": losses,
             "partial": partial,
+            "incomplete": incomplete,
             "avg_match_score": round(sum(scores) / len(scores), 4) if scores else None,
             "rolling_accuracy": model_state.get("rolling_accuracy"),
             "model_wins": model_state.get("wins"),

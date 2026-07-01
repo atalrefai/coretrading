@@ -51,6 +51,45 @@ _news_job = get_news_analysis_job()
 _chart_overlays: list = []
 
 
+def _analysis_chart_overlays() -> list:
+    """overlays التحليل/الرؤية من آخر تحليل — للدمج مع مخطط السوق."""
+    try:
+        return list(_analysis_job.get_status().get("chart_overlays") or [])
+    except Exception:
+        return []
+
+
+def _merge_market_chart_overlays(df, analysis_overlays: list | None = None) -> tuple[list, list, list]:
+    """دمج مستويات سوق + تحليل + رؤية مع إشارات التحليل."""
+    from src.chart_sr_styles import build_sr_overlays
+    from src.chart_vision_cv import detect_support_resistance_for_source
+
+    saved = list(analysis_overlays or [])
+
+    market_levels = build_sr_overlays(detect_support_resistance_for_source(df, "market"), "market")
+    analysis_levels = build_sr_overlays(detect_support_resistance_for_source(df, "analysis"), "analysis")
+    vision_levels = build_sr_overlays(detect_support_resistance_for_source(df, "vision"), "vision")
+
+    saved_analysis_sr = [
+        o for o in saved
+        if o.get("source") == "analysis" and o.get("type") in ("support", "resistance")
+    ]
+    saved_vision_sr = [
+        o for o in saved
+        if o.get("source") == "vision" and o.get("type") in ("support", "resistance")
+    ]
+    if saved_analysis_sr:
+        analysis_levels = saved_analysis_sr
+    if saved_vision_sr:
+        vision_levels = saved_vision_sr
+
+    non_sr = [o for o in saved if o.get("type") not in ("support", "resistance")]
+    all_overlays = market_levels + analysis_levels + vision_levels + non_sr
+    return all_overlays, market_levels, analysis_levels + vision_levels + non_sr
+_model_load_lock = threading.Lock()
+_request_semaphore = threading.Semaphore(48)
+
+
 def _should_auto_execute_analysis() -> bool:
     """تنفيذ الصفقة بعد التحليل عند تفعيل intelligence_engine.auto_trade."""
     return bool(_state.get("config", {}).get("intelligence_engine", {}).get("auto_trade", False))
@@ -127,17 +166,102 @@ def _disconnect_mt5() -> None:
         _state["mt5_connected"] = False
 
 
+def _shutdown_all_services() -> None:
+    """إيقاف كل العمليات الخلفية عند تسجيل الخروج."""
+    logger.info("🛑 إيقاف جميع العمليات قبل تسجيل الخروج...")
+
+    try:
+        if _trading_bot.is_running():
+            _trading_bot.stop()
+    except Exception as e:  # noqa: BLE001
+        logger.debug(f"stop trading bot: {e}")
+
+    try:
+        if _analysis_job.is_running():
+            _analysis_job.stop()
+    except Exception as e:  # noqa: BLE001
+        logger.debug(f"stop analysis: {e}")
+
+    try:
+        if _historical_job.is_running():
+            _historical_job.stop()
+    except Exception as e:  # noqa: BLE001
+        logger.debug(f"stop historical: {e}")
+
+    try:
+        if _ml_train_job.is_running():
+            _ml_train_job.stop()
+    except Exception as e:  # noqa: BLE001
+        logger.debug(f"stop ml train: {e}")
+
+    try:
+        _backtest_hub.stop_all(_state["config"])
+    except Exception as e:  # noqa: BLE001
+        logger.debug(f"stop backtests: {e}")
+
+    try:
+        _news_job.stop_scheduler()
+    except Exception as e:  # noqa: BLE001
+        logger.debug(f"stop news scheduler: {e}")
+
+    try:
+        from src.self_learning import get_self_learning_engine
+        get_self_learning_engine(_state["config"]).stop()
+    except Exception as e:  # noqa: BLE001
+        logger.debug(f"stop self learning: {e}")
+
+    try:
+        from src.ml_scheduler import get_ml_scheduler
+        sched = get_ml_scheduler()
+        if sched:
+            sched.stop()
+    except Exception as e:  # noqa: BLE001
+        logger.debug(f"stop ml scheduler: {e}")
+
+    try:
+        from src.vision_scheduler import get_vision_scheduler
+        sched = get_vision_scheduler()
+        if sched:
+            sched.stop()
+    except Exception as e:  # noqa: BLE001
+        logger.debug(f"stop vision scheduler: {e}")
+
+    try:
+        from src.ml_drift_monitor import get_drift_monitor
+        mon = get_drift_monitor()
+        if mon:
+            mon.stop()
+    except Exception as e:  # noqa: BLE001
+        logger.debug(f"stop drift monitor: {e}")
+
+    try:
+        from src.continuous_reanalysis import get_reanalysis_watcher
+        get_reanalysis_watcher().stop()
+    except Exception as e:  # noqa: BLE001
+        logger.debug(f"stop reanalysis: {e}")
+
+    try:
+        _disconnect_mt5()
+    except Exception as e:  # noqa: BLE001
+        logger.debug(f"disconnect mt5: {e}")
+
+    logger.info("✅ تم إيقاف العمليات الخلفية")
+
+
 def _sync_live_feed() -> None:
     """مزامنة خيوط التحديث الحي مع إعدادات التداول وحالة الاتصال."""
     cfg = _state["config"].get("trading", {})
     web_cfg = _state["config"].get("web", {})
     feed = get_live_feed()
+    chart_tf = web_cfg.get("chart_default_timeframe") or cfg.get("timeframe", "H1")
     feed.configure(
         symbol=cfg.get("symbol", "XAUUSD"),
-        timeframe=cfg.get("timeframe", "H1"),
+        timeframe=chart_tf,
         is_connected=lambda: _state["mt5_connected"],
         account_interval=web_cfg.get("live_account_interval_sec", 1.0),
         chart_interval=web_cfg.get("live_chart_interval_sec", 1.0),
+        ensure_connected=lambda: _ensure_mt5()[0],
+        reconnect_interval=web_cfg.get("live_reconnect_interval_sec", 5.0),
     )
     if _state["mt5_connected"]:
         feed.start()
@@ -275,6 +399,30 @@ def _start_news_scheduler() -> None:
         logger.warning(f"📰 فشل تشغيل مجدول الأخبار: {msg}")
 
 
+def _start_continuous_reanalysis() -> None:
+    """بدء مراقب إعادة التحليل التلقائي عند الإقلاع إذا فُعِّل في الإعدادات.
+
+    عند intelligence_engine.auto_continuous_analysis=true يبدأ المراقب الذي
+    يُطلق دورة تحليل جديدة تلقائياً عند كل شمعة/تغيّر بيانات — بلا ضغط زر.
+    """
+    ie = _state["config"].get("intelligence_engine", {})
+    if not ie.get("auto_continuous_analysis", False):
+        return
+    try:
+        from src.continuous_reanalysis import get_reanalysis_watcher
+        watcher = get_reanalysis_watcher()
+        watcher.configure(
+            _state["config"],
+            _ensure_mt5,
+            _on_reanalysis_trigger,
+            interval_sec=float(ie.get("reanalysis_interval_sec", 30)),
+        )
+        watcher.start()
+        logger.info("🔁 التحليل المستمر التلقائي مُفعَّل — مراقبة البيانات وإعادة التحليل")
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"فشل بدء التحليل المستمر التلقائي: {e}")
+
+
 def _start_self_learning_scheduler() -> None:
     """تشغيل مُجدوِل التعلّم الذاتي إذا كان محرّك الذكاء مفعّلاً."""
     ie = _state["config"].get("intelligence_engine", {})
@@ -316,41 +464,45 @@ def _start_vision_backtest_scheduler() -> None:
 
 
 def _get_model():
-    """تحميل النموذج عند الطلب (lazy loading)."""
+    """تحميل النموذج عند الطلب (lazy loading) — مثيل واحد فقط."""
     if _state["model_loaded"] and _state["model"]:
         return _state["model"], None
 
-    from src.trading_llm import TradingLLM
-    model_cfg = _state["config"].get("model", {})
-    path = model_cfg.get("path", "./models/model.gguf")
-    full_path = ROOT / path if not os.path.isabs(path) else Path(path)
+    with _model_load_lock:
+        if _state["model_loaded"] and _state["model"]:
+            return _state["model"], None
 
-    if not full_path.exists():
-        return None, f"ملف النموذج غير موجود: {full_path}"
+        from src.trading_llm import TradingLLM
+        model_cfg = _state["config"].get("model", {})
+        path = model_cfg.get("path", "./models/model.gguf")
+        full_path = ROOT / path if not os.path.isabs(path) else Path(path)
 
-    try:
-        _state["model"] = TradingLLM(
-            model_path          = str(full_path),
-            n_gpu_layers        = model_cfg.get("n_gpu_layers", 0),
-            n_ctx               = model_cfg.get("n_ctx", 4096),
-            n_threads           = model_cfg.get("n_threads", 8),
-            n_batch             = model_cfg.get("n_batch", 512),
-            temperature         = model_cfg.get("temperature", 0.1),
-            max_tokens          = model_cfg.get("max_tokens", 300),
-            analysis_max_tokens = model_cfg.get("analysis_max_tokens"),
-            explain_max_tokens  = model_cfg.get("explain_max_tokens", 100),
-            analysis_temperature = model_cfg.get("analysis_temperature"),
-            use_few_shot        = model_cfg.get("use_few_shot", False),
-        )
-        _state["model_loaded"] = True
+        if not full_path.exists():
+            return None, f"ملف النموذج غير موجود: {full_path}"
+
         try:
-            from src.decision.meta_ai_layer import register_meta_llm
-            register_meta_llm(_state["model"].explain_signal)
-        except Exception:  # noqa: BLE001
-            pass
-        return _state["model"], None
-    except Exception as e:
-        return None, str(e)
+            _state["model"] = TradingLLM(
+                model_path          = str(full_path),
+                n_gpu_layers        = model_cfg.get("n_gpu_layers", 0),
+                n_ctx               = model_cfg.get("n_ctx", 4096),
+                n_threads           = model_cfg.get("n_threads", 8),
+                n_batch             = model_cfg.get("n_batch", 512),
+                temperature         = model_cfg.get("temperature", 0.1),
+                max_tokens          = model_cfg.get("max_tokens", 300),
+                analysis_max_tokens = model_cfg.get("analysis_max_tokens"),
+                explain_max_tokens  = model_cfg.get("explain_max_tokens", 100),
+                analysis_temperature = model_cfg.get("analysis_temperature"),
+                use_few_shot        = model_cfg.get("use_few_shot", False),
+            )
+            _state["model_loaded"] = True
+            try:
+                from src.decision.meta_ai_layer import register_meta_llm
+                register_meta_llm(_state["model"].explain_signal)
+            except Exception:  # noqa: BLE001
+                pass
+            return _state["model"], None
+        except Exception as e:
+            return None, str(e)
 
 
 def _df_to_records(df: pd.DataFrame, limit: int = 100) -> list:
@@ -855,6 +1007,211 @@ def _external_data_health_detail(cfg: dict) -> str:
     return " · ".join(parts)
 
 
+def _scheduler_thread_alive(sched) -> bool:
+    return bool(sched and getattr(sched, "_thread", None) and sched._thread.is_alive())
+
+
+def _get_runtime_services() -> dict:
+    """حالة الخدمات الخلفية القابلة لإعادة التشغيل."""
+    cfg = _state["config"]
+    services: list[dict] = []
+
+    def _add(
+        sid: str,
+        label: str,
+        running: bool,
+        expected: bool,
+        detail: str,
+        restartable: bool = True,
+    ) -> None:
+        services.append({
+            "id": sid,
+            "label": label,
+            "running": running,
+            "expected": expected,
+            "restartable": restartable,
+            "detail": detail,
+        })
+
+    mt5_cfg = cfg.get("mt5", {})
+    mt5_expected = bool(mt5_cfg.get("auto_connect", True) and _has_mt5_password())
+    _add(
+        "mt5",
+        "MT5",
+        _state["mt5_connected"],
+        mt5_expected,
+        "متصل" if _state["mt5_connected"] else "غير متصل",
+    )
+
+    feed = get_live_feed()
+    feed_running = feed.is_running()
+    _add(
+        "live_feed",
+        "البث الحي",
+        feed_running,
+        _state["mt5_connected"],
+        "نشط" if feed_running else "متوقف",
+    )
+
+    news_cfg = cfg.get("news_intelligence", {})
+    news_expected = bool(news_cfg.get("enabled", True) and news_cfg.get("auto_start", True))
+    news_st = _news_job.get_status()
+    news_running = bool(news_st.get("scheduler_active"))
+    _add(
+        "news",
+        "أخبار",
+        news_running,
+        news_expected,
+        "مجدول نشط" if news_running else "المجدول متوقف",
+    )
+
+    ie = cfg.get("intelligence_engine", {})
+    reanalysis_expected = bool(ie.get("auto_continuous_analysis", False))
+    try:
+        from src.continuous_reanalysis import get_reanalysis_watcher
+        reanalysis_running = get_reanalysis_watcher().is_active()
+    except Exception:  # noqa: BLE001
+        reanalysis_running = False
+    _add(
+        "reanalysis",
+        "تحليل مستمر",
+        reanalysis_running,
+        reanalysis_expected,
+        "نشط" if reanalysis_running else "متوقف",
+    )
+
+    sl_expected = bool(ie.get("enabled", True))
+    try:
+        from src.self_learning import get_self_learning_engine
+        sl_running = bool(get_self_learning_engine(cfg).get_status().get("running"))
+    except Exception:  # noqa: BLE001
+        sl_running = False
+    _add(
+        "self_learning",
+        "تعلم ذاتي",
+        sl_running,
+        sl_expected,
+        "نشط" if sl_running else "متوقف",
+    )
+
+    ml_cfg = cfg.get("ml_engine", {})
+    ml_sched_expected = bool(ml_cfg.get("enabled", True) and ml_cfg.get("auto_retrain", True))
+    try:
+        from src.ml_scheduler import get_ml_scheduler
+        ml_sched_running = _scheduler_thread_alive(get_ml_scheduler())
+    except Exception:  # noqa: BLE001
+        ml_sched_running = False
+    _add(
+        "ml_scheduler",
+        "جدول ML",
+        ml_sched_running,
+        ml_sched_expected,
+        "نشط" if ml_sched_running else "متوقف",
+    )
+
+    vc = cfg.get("chart_vision_engine", {})
+    vision_sched_expected = bool(vc.get("backtest_schedule", {}).get("enabled", False))
+    try:
+        from src.vision_scheduler import get_vision_scheduler
+        vision_sched_running = _scheduler_thread_alive(get_vision_scheduler())
+    except Exception:  # noqa: BLE001
+        vision_sched_running = False
+    _add(
+        "vision_scheduler",
+        "جدول الرؤية",
+        vision_sched_running,
+        vision_sched_expected,
+        "نشط" if vision_sched_running else "متوقف",
+    )
+
+    drift_expected = bool(ml_cfg.get("drift", {}).get("auto_retrain_on_drift", False))
+    try:
+        from src.ml_drift_monitor import get_drift_monitor
+        drift_running = _scheduler_thread_alive(get_drift_monitor())
+    except Exception:  # noqa: BLE001
+        drift_running = False
+    _add(
+        "drift_monitor",
+        "مراقب الانحراف",
+        drift_running,
+        drift_expected,
+        "نشط" if drift_running else "متوقف",
+    )
+
+    stopped = [s for s in services if s["expected"] and not s["running"]]
+    return {
+        "services": services,
+        "healthy": len(stopped) == 0,
+        "stopped_count": len(stopped),
+        "updated_at": datetime.now().isoformat(),
+    }
+
+
+def _restart_runtime_service(service_id: str) -> tuple[bool, str]:
+    """إعادة تشغيل خدمة خلفية واحدة."""
+    sid = (service_id or "").strip().lower()
+    cfg = _state["config"]
+
+    if sid == "mt5":
+        ok, err = _ensure_mt5()
+        if ok:
+            _sync_live_feed()
+        return ok, err or "تم الاتصال بـ MT5"
+
+    if sid == "live_feed":
+        if not _state["mt5_connected"]:
+            ok, err = _ensure_mt5()
+            if not ok:
+                return False, err or "MT5 غير متصل"
+        _sync_live_feed()
+        running = get_live_feed().is_running()
+        return running, "البث الحي نشط" if running else "فشل تشغيل البث الحي"
+
+    if sid == "news":
+        return _news_job.start_scheduler(cfg, _get_model, _get_gold_price)
+
+    if sid == "reanalysis":
+        ie = cfg.get("intelligence_engine", {})
+        if not ie.get("auto_continuous_analysis", False):
+            return False, "التحليل المستمر غير مفعّل في الإعدادات"
+        from src.continuous_reanalysis import get_reanalysis_watcher
+        watcher = get_reanalysis_watcher()
+        watcher.configure(
+            cfg,
+            _ensure_mt5,
+            _on_reanalysis_trigger,
+            interval_sec=float(ie.get("reanalysis_interval_sec", 30)),
+        )
+        watcher.start()
+        return watcher.is_active(), "تم تشغيل مراقب التحليل المستمر"
+
+    if sid == "self_learning":
+        _start_self_learning_scheduler()
+        from src.self_learning import get_self_learning_engine
+        running = bool(get_self_learning_engine(cfg).get_status().get("running"))
+        return running, "التعلم الذاتي نشط" if running else "فشل تشغيل التعلم الذاتي"
+
+    if sid == "ml_scheduler":
+        _start_ml_retrain_scheduler()
+        from src.ml_scheduler import get_ml_scheduler
+        running = _scheduler_thread_alive(get_ml_scheduler())
+        return running, "جدول ML نشط" if running else "فشل تشغيل جدول ML"
+
+    if sid == "vision_scheduler":
+        _start_vision_backtest_scheduler()
+        from src.vision_scheduler import get_vision_scheduler
+        running = _scheduler_thread_alive(get_vision_scheduler())
+        return running, "جدول الرؤية نشط" if running else "فشل تشغيل جدول الرؤية"
+
+    if sid == "drift_monitor":
+        _start_ml_retrain_scheduler()
+        from src.ml_drift_monitor import get_drift_monitor
+        running = _scheduler_thread_alive(get_drift_monitor())
+        return running, "مراقب الانحراف نشط" if running else "فشل تشغيل مراقب الانحراف"
+
+    return False, f"خدمة غير معروفة: {service_id}"
+
+
 def _warm_llm_on_startup() -> None:
     """تحميل LLM في الخلفية عند تشغيل اللوحة (اختياري من الإعدادات)."""
     if not _state["config"].get("model", {}).get("preload_on_start", True):
@@ -1213,6 +1570,7 @@ def create_app(config_path: str = "config.yaml") -> Flask:
     _auto_connect_mt5()
     _start_news_scheduler()
     _start_self_learning_scheduler()
+    _start_continuous_reanalysis()
     _start_ml_retrain_scheduler()
     _start_vision_backtest_scheduler()
     _warm_llm_on_startup()
@@ -1239,10 +1597,36 @@ def create_app(config_path: str = "config.yaml") -> Flask:
 
     @app.before_request
     def _require_dashboard_auth():
+        if request.path == "/api/auth/logout":
+            request._tr_semaphore_acquired = False  # type: ignore[attr-defined]
+        else:
+            acquired = _request_semaphore.acquire(timeout=25)
+            if not acquired:
+                if request.path.startswith("/api/"):
+                    return jsonify({"error": "الخادم مشغول — حاول بعد لحظات", "busy": True}), 503
+                return (
+                    "<h1>الخادم مشغول</h1><p>حاول تحديث الصفحة بعد لحظات.</p>",
+                    503,
+                    {"Content-Type": "text/html; charset=utf-8"},
+                )
+            request._tr_semaphore_acquired = True  # type: ignore[attr-defined]
         if not check_request_auth(request, _state["config"]):
             if request.path.startswith("/api/"):
                 return jsonify({"error": "غير مصرح — سجّل الدخول", "auth_required": True}), 401
             return redirect(url_for("login_page", next=request.path))
+
+    @app.after_request
+    def _release_request_slot(response):
+        if getattr(request, "_tr_semaphore_acquired", False):
+            _request_semaphore.release()
+            request._tr_semaphore_acquired = False  # type: ignore[attr-defined]
+        return response
+
+    @app.teardown_request
+    def _release_request_slot_on_error(exc):
+        if getattr(request, "_tr_semaphore_acquired", False):
+            _request_semaphore.release()
+            request._tr_semaphore_acquired = False  # type: ignore[attr-defined]
 
     @app.route("/login")
     def login_page():
@@ -1268,6 +1652,7 @@ def create_app(config_path: str = "config.yaml") -> Flask:
 
     @app.route("/api/auth/logout", methods=["POST"])
     def api_auth_logout():
+        _shutdown_all_services()
         logout_user()
         return jsonify({"success": True})
 
@@ -1327,6 +1712,7 @@ def create_app(config_path: str = "config.yaml") -> Flask:
             "backtest_job":   bt_job,
             "auth":           dash_auth_status(_state["config"]),
             "keyring_enabled": cfg.get("security", {}).get("use_keyring", True),
+            "runtime_services": _get_runtime_services(),
         })
 
     # ─── API: تحديث حي (خيوط خلفية منفصلة) ───────────────
@@ -1481,12 +1867,13 @@ def create_app(config_path: str = "config.yaml") -> Flask:
     # ─── API: بيانات السوق ───────────────────────────────
     @app.route("/api/market")
     def api_market():
+        global _chart_overlays
         ok, err = _ensure_mt5()
         if not ok:
             return jsonify({"error": err or "MT5 غير متصل"}), 503
 
         from src.data_fetcher import fetch_historical_data, fetch_live_tick, validate_data_quality, bars_for_days
-        from src.indicators import add_technical_indicators, get_market_condition, get_market_session, enrich_advanced_indicators, row_scalar
+        from src.indicators import add_technical_indicators, get_market_condition, get_market_session, enrich_advanced_indicators, row_scalar, dedupe_columns
         from src.market_intelligence import build_indicator_panel
         from src.economic_calendar import EconomicCalendar
 
@@ -1500,8 +1887,7 @@ def create_app(config_path: str = "config.yaml") -> Flask:
         try:
             df = fetch_historical_data(symbol, tf, bars=fetch_bars)
             quality_ok = validate_data_quality(df, min_bars=50)
-            df = add_technical_indicators(df)
-            df = enrich_advanced_indicators(df)
+            df = dedupe_columns(enrich_advanced_indicators(add_technical_indicators(df)))
             row = df.iloc[-1]
             tick = fetch_live_tick(symbol)
 
@@ -1513,7 +1899,7 @@ def create_app(config_path: str = "config.yaml") -> Flask:
                 "Support", "Resistance", "ADX", "CCI", "MFI",
                 "OBV", "Momentum", "Volatility", "Liquidity_Flow", "Trend_Strength",
             ]
-            indicators = {col: round(float(row[col]), 4) for col in indicator_cols if col in row}
+            indicators = {col: round(row_scalar(row, col), 4) for col in indicator_cols if col in row.index}
             indicator_panel = build_indicator_panel(row, df)
 
             chart_cols = [
@@ -1523,13 +1909,10 @@ def create_app(config_path: str = "config.yaml") -> Flask:
             ]
             chart_df = df[[c for c in chart_cols if c in df.columns]].tail(chart_bars)
 
-            market_levels = []
-            sup = row_scalar(row, "Support", default=float("nan"))
-            res = row_scalar(row, "Resistance", default=float("nan"))
-            if pd.notna(sup):
-                market_levels.append({"type": "level", "price": float(sup), "label": "Support", "color": "#22c55e"})
-            if pd.notna(res):
-                market_levels.append({"type": "level", "price": float(res), "label": "Resistance", "color": "#ef4444"})
+            chart_overlays_all, market_levels, analysis_overlays = _merge_market_chart_overlays(
+                df, _analysis_chart_overlays(),
+            )
+            _chart_overlays = analysis_overlays
 
             return jsonify({
                 "symbol":           symbol,
@@ -1551,8 +1934,9 @@ def create_app(config_path: str = "config.yaml") -> Flask:
                 "indicators": indicators,
                 "indicator_panel": indicator_panel,
                 "candles":  _df_to_records(chart_df, limit=chart_bars),
-                "overlays": market_levels + _chart_overlays,
+                "overlays": chart_overlays_all,
                 "market_levels": market_levels,
+                "analysis_overlays": analysis_overlays,
                 "table":    _df_to_records(df[["open","high","low","close","tick_volume","RSI","ATR"]].tail(30), 30),
             })
         except Exception as e:
@@ -1675,8 +2059,8 @@ def create_app(config_path: str = "config.yaml") -> Flask:
             st = _analysis_job.get_status()
             recent_trades = []
             try:
-                from src.trade_memory import TradeMemory
-                recent_trades = TradeMemory().get_recent_trades(80)
+                from src.trade_memory import TradeMemoryEngine
+                recent_trades = TradeMemoryEngine().get_recent_trades(80)
             except Exception:  # noqa: BLE001
                 pass
             return jsonify({
@@ -1786,12 +2170,154 @@ def create_app(config_path: str = "config.yaml") -> Flask:
                 "rl_hint": compute_rl_vision_hint(bt, cfg),
                 "rl_metrics": get_vision_rl_metrics(),
                 "scheduler": sched.get_status() if sched else {"enabled": False},
-                "cnn_train": VisionCNNTrainer.get_last(),
+                "cnn_train": VisionCNNTrainer.get_meta(cfg),
+                "cnn_experiments": VisionCNNTrainer.list_experiments(cfg, limit=20),
                 "fused_signal": st.get("signal"),
                 "fusion": st.get("fusion"),
             })
         except Exception as e:
             return jsonify({"error": str(e)}), 500
+
+    @app.route("/api/cnn/status")
+    def api_cnn_status():
+        """رؤية موحَّدة لكل شبكات CNN في النظام (Phase 4 — CNN Dashboard).
+
+        يجمع شبكتين مستقلّتين:
+          • Chart-Vision CNN: صورة شموع 2D → BUY/SELL/HOLD (داخل محرك الرؤية).
+          • ML Deep CNN (Conv1d): تسلسل 20 شمعة × 76 ميزة → تصويت داخل ML ensemble.
+        يعرض التنبؤ الحي، الاحتمالات، زمن الاستدلال، الوزن في القرار، والاتفاق/الاختلاف.
+        """
+        import time as _t
+        cfg = _state["config"]
+        out: dict = {"generated_at": datetime.now().isoformat()}
+
+        # ── 1) Chart-Vision CNN ────────────────────────────────
+        vision_cnn: dict = {"name": "Chart-Vision CNN", "kind": "image_conv2d"}
+        try:
+            from src.vision_cnn_trainer import VisionCNNTrainer
+            from src.chart_vision_engine import ChartVisionEngine
+            vc = cfg.get("chart_vision_engine", {})
+            vision_cnn["enabled"] = bool(vc.get("use_cnn", False))
+            vision_cnn["requires"] = "use_cnn=true + use_rendered_image"
+            meta = VisionCNNTrainer.get_meta(cfg) or {}
+            vision_cnn["model"] = {
+                "trained_at": meta.get("trained_at"),
+                "val_accuracy": meta.get("val_accuracy"),
+                "train_accuracy": meta.get("train_accuracy"),
+                "per_class_accuracy": meta.get("per_class_accuracy"),
+                "confusion_matrix": meta.get("confusion_matrix"),
+                "samples": meta.get("samples"),
+                "epochs": meta.get("epochs"),
+                "pytorch_available": meta.get("pytorch_available"),
+            }
+            engine = ChartVisionEngine.get(cfg)
+            last = engine.get_last_result() or {}
+            vision_cnn["last_prediction"] = last.get("cnn")  # None عند use_cnn=false
+            vision_cnn["blended_vision_signal"] = {
+                "signal": last.get("signal"),
+                "confidence": last.get("confidence"),
+                "decision_mode": last.get("decision_mode"),
+                "method": last.get("method"),
+            }
+            vision_cnn["decision_weight"] = (
+                cfg.get("decision_engine", {}).get("weights", {}).get("vision")
+                or cfg.get("zcte", {}).get("base_weights", {}).get("vision")
+            )
+            if not vision_cnn["enabled"]:
+                vision_cnn["note"] = (
+                    "CNN صور الشارت معطّل (use_cnn=false): الاستدلال لا يُنفَّذ والأوزان "
+                    "المدرَّبة لا تُحمَّل — إشارة الرؤية تأتي من إرشاديات CV فقط."
+                )
+        except Exception as e:  # noqa: BLE001
+            vision_cnn["error"] = str(e)
+        out["vision_cnn"] = vision_cnn
+
+        # ── 2) ML Deep CNN (Conv1d) ────────────────────────────
+        ml_cnn: dict = {"name": "ML Deep CNN", "kind": "sequence_conv1d"}
+        try:
+            ml_cfg = cfg.get("ml_engine", {})
+            deep_models = ml_cfg.get("deep_models", [])
+            ml_cnn["enabled"] = "cnn" in deep_models
+            model_dir = Path(ml_cfg.get("model_dir", "./data/ml_models"))
+            cnn_meta_path = model_dir / "cnn.json"
+            if cnn_meta_path.exists():
+                import json as _json
+                ml_cnn["model"] = _json.loads(cnn_meta_path.read_text(encoding="utf-8"))
+            train_meta_path = model_dir / "training_meta.json"
+            if train_meta_path.exists():
+                import json as _json
+                tm = _json.loads(train_meta_path.read_text(encoding="utf-8"))
+                ml_cnn["training_meta"] = {
+                    "trained_at": tm.get("trained_at"),
+                    "deep_metrics": (tm.get("deep_metrics") or {}).get("cnn"),
+                }
+            ml_cnn["ensemble_mode"] = ml_cfg.get("ensemble_mode", "majority_vote")
+            ml_cnn["decision_weight"] = (
+                cfg.get("decision_engine", {}).get("weights", {}).get("ml")
+                or cfg.get("zcte", {}).get("base_weights", {}).get("ml")
+            )
+
+            # تنبؤ حي (إن كان MT5 متصلاً) لاستخراج تصويت الـ CNN الفعلي
+            ok, _err = _ensure_mt5()
+            if ok:
+                from src.indicators import get_closed_candle_row, prepare_live_market_frame
+                from src.ml_predictor import MLPredictorEngine
+                from src.ml_features import apply_ml_feature_pipeline
+                symbol = cfg.get("trading", {}).get("symbol", "XAUUSD")
+                tf = cfg.get("trading", {}).get("timeframe", "H1")
+                df = prepare_live_market_frame(symbol, tf)
+                df = apply_ml_feature_pipeline(df, config=cfg, symbol=symbol, timeframe=tf)
+                row = get_closed_candle_row(df)
+                eng = MLPredictorEngine.get(cfg)
+                eng.load_models()
+                _t0 = _t.perf_counter()
+                pred = eng.predict(row, df)
+                inference_ms = round((_t.perf_counter() - _t0) * 1000, 1)
+                votes = pred.get("votes", [])
+                cnn_vote = next((v for v in votes if v.get("model") == "cnn"), None)
+                ml_cnn["live_inference_ms"] = inference_ms
+                ml_cnn["last_prediction"] = cnn_vote
+                ml_cnn["ensemble_signal"] = {
+                    "signal": pred.get("signal"),
+                    "confidence": pred.get("confidence"),
+                    "models_count": pred.get("models_count"),
+                }
+                ml_cnn["all_votes"] = votes
+                if cnn_vote:
+                    agree = cnn_vote.get("signal") == pred.get("signal")
+                    ml_cnn["agreement"] = {
+                        "with_ml_ensemble": agree,
+                        "cnn_signal": cnn_vote.get("signal"),
+                        "ensemble_signal": pred.get("signal"),
+                        "outvoted": (not agree),
+                    }
+            else:
+                ml_cnn["live_note"] = _err or "MT5 غير متصل — لا تنبؤ حي"
+            if not ml_cnn["enabled"]:
+                ml_cnn["note"] = "CNN غير مُدرَج في ml_engine.deep_models."
+        except Exception as e:  # noqa: BLE001
+            ml_cnn["error"] = str(e)
+        out["ml_cnn"] = ml_cnn
+
+        # ── 3) ملخّص التأثير على القرار ─────────────────────────
+        zcte_cfg = cfg.get("zcte", {})
+        cnn_expert_enabled = (
+            zcte_cfg.get("enabled")
+            and zcte_cfg.get("experts", {}).get("cnn", {}).get("enabled", True)
+        )
+        out["summary"] = {
+            "vision_cnn_active": vision_cnn.get("enabled", False),
+            "ml_cnn_active": ml_cnn.get("enabled", False),
+            "decision_path": "ZCTE" if zcte_cfg.get("enabled") else "classic",
+            "cnn_expert_enabled": bool(cnn_expert_enabled),
+            "cnn_expert_weight": zcte_cfg.get("base_weights", {}).get("cnn"),
+            "note": (
+                "خبير CNN مستقل مُفعَّل في إجماع ZCTE بوزن أساس خاص وموثوقية ديناميكية — "
+                "يجمع صوت ML Deep CNN (Conv1d) و Chart-Vision CNN (عند use_cnn=true). "
+                "Chart-Vision CNN لا يزال يحتاج إعادة تدريب (النموذج منحاز BUY 93%)."
+            ),
+        }
+        return jsonify(out)
 
     @app.route("/api/vision/refresh", methods=["POST"])
     def api_vision_refresh():
@@ -1809,11 +2335,13 @@ def create_app(config_path: str = "config.yaml") -> Flask:
         try:
             from src.anomaly_detector import MarketAnomalyDetector
             from src.chart_vision_engine import ChartVisionEngine
+            from src.spread_utils import resolve_spread_from_row
             cfg = _state["config"]
             st = _analysis_job.get_status()
             engine = ChartVisionEngine.get(cfg)
             df, row = engine.fetch_mt5_frame(sym_msg)
-            anomaly_report = MarketAnomalyDetector(cfg).detect(df, float(row.get("spread", 0) or 0))
+            spread_pts = resolve_spread_from_row(sym_msg, row)
+            anomaly_report = MarketAnomalyDetector(cfg).detect(df, spread_pts, symbol=sym_msg)
             crowd_ctx = {
                 "llm_signal": st.get("llm_signal"),
                 "atie_report": st.get("atie_report"),
@@ -1905,16 +2433,9 @@ def create_app(config_path: str = "config.yaml") -> Flask:
         from src.vision_cnn_trainer import VisionCNNTrainer
         cfg = _state["config"]
         if request.method == "GET":
-            last = VisionCNNTrainer.get_last()
-            if last:
-                return jsonify(last)
-            meta_path = Path(cfg.get("chart_vision_engine", {}).get("model_dir", "./data/vision_models")) / "chart_cnn.json"
-            if meta_path.is_file():
-                try:
-                    with open(meta_path, "r", encoding="utf-8") as f:
-                        return jsonify({"enabled": True, **json.load(f)})
-                except (json.JSONDecodeError, OSError):
-                    pass
+            meta = VisionCNNTrainer.get_meta(cfg)
+            if meta:
+                return jsonify(meta)
             return jsonify({"enabled": False, "message": "لم يُدرَّب CNN بعد — POST للتدريب"})
         ok, err = _ensure_mt5()
         if not ok:
@@ -1924,11 +2445,22 @@ def create_app(config_path: str = "config.yaml") -> Flask:
             if result.get("enabled"):
                 from src.chart_vision_engine import ChartVisionEngine
                 engine = ChartVisionEngine.get(cfg)
-                engine._cnn = None
-                engine._load_cnn()
+                engine.reload_cnn_weights()
             return jsonify(result)
         except Exception as e:
             logger.error(f"vision train-cnn: {e}")
+            return jsonify({"error": str(e)}), 500
+
+    @app.route("/api/cnn/experiments")
+    def api_cnn_experiments():
+        """سجل تجارب تدريب Vision CNN."""
+        try:
+            from src.vision_cnn_trainer import VisionCNNTrainer
+            limit = min(int(request.args.get("limit", 20)), 100)
+            return jsonify({
+                "experiments": VisionCNNTrainer.list_experiments(_state["config"], limit=limit),
+            })
+        except Exception as e:
             return jsonify({"error": str(e)}), 500
 
     @app.route("/api/vision/feedback")
@@ -1988,7 +2520,7 @@ def create_app(config_path: str = "config.yaml") -> Flask:
             cfg = _state["config"]
             model_dir = Path(cfg.get("ml_engine", {}).get("model_dir", "./data/ml_models"))
             status["deploy_status"] = status.get("deploy_status") or load_deploy_status(model_dir)
-            status["experiments"] = list_experiments(model_dir, limit=5)
+            status["experiments"] = list_experiments(model_dir, limit=20)
             status["hpo_available"] = is_optuna_available()
             mon = get_drift_monitor()
             if mon:
@@ -2163,7 +2695,7 @@ def create_app(config_path: str = "config.yaml") -> Flask:
             return jsonify({"success": False, "error": err}), 503
         try:
             from src.data_fetcher import fetch_historical_data
-            from src.indicators import add_technical_indicators, enrich_advanced_indicators
+            from src.indicators import add_technical_indicators, enrich_advanced_indicators, dedupe_columns
             from src.ml_features import apply_ml_feature_pipeline
             from src.ml_trainer import MLTrainer
             from src.external_data import ExternalDataFetcher
@@ -2175,15 +2707,14 @@ def create_app(config_path: str = "config.yaml") -> Flask:
             symbol = cfg.get("trading", {}).get("symbol", "XAUUSD")
             tf = cfg.get("trading", {}).get("timeframe", "H1")
             df = fetch_historical_data(symbol, tf, bars=max(bars + 200, 1000))
-            df = add_technical_indicators(df)
-            df = enrich_advanced_indicators(df)
             ext = ExternalDataFetcher(cfg)
             dxy = ext.fetch_dxy_series(len(df))
             gc_series = ext.fetch_gc_spread_series(len(df), df["close"])
-            df = apply_ml_feature_pipeline(
-                df, config=cfg, dxy_series=dxy, gc_spread_series=gc_series,
+            df = dedupe_columns(apply_ml_feature_pipeline(
+                enrich_advanced_indicators(add_technical_indicators(df)),
+                config=cfg, dxy_series=dxy, gc_spread_series=gc_series,
                 symbol=symbol, timeframe=tf,
-            )
+            ))
             result = MLTrainer(cfg).incremental_update(df, dxy_series=dxy, gc_spread_series=gc_series, bars=bars)
             MLPredictorEngine.get(cfg).load_models(force=True)
             return jsonify({"success": True, **result})
@@ -2202,22 +2733,21 @@ def create_app(config_path: str = "config.yaml") -> Flask:
             from src.anomaly_detector import MarketAnomalyDetector
             from src.data_fetcher import fetch_live_tick
             from src.indicators import get_closed_candle_row, prepare_live_market_frame
+            from src.spread_utils import resolve_spread_from_row, resolve_spread_from_tick_dict
 
             cfg = _state["config"]
             symbol = cfg.get("trading", {}).get("symbol", "XAUUSD")
             tf = cfg.get("trading", {}).get("timeframe", "H1")
             df = prepare_live_market_frame(symbol, tf)
             row = get_closed_candle_row(df)
-            spread_pips = 0.0
-            if "spread" in row.index:
-                spread_pips = float(row.get("spread", 0) or 0)
-            else:
+            spread_pts = resolve_spread_from_row(symbol, row)
+            if spread_pts <= 0:
                 try:
                     tick = fetch_live_tick(symbol)
-                    spread_pips = float(tick.get("ask", 0) or 0) - float(tick.get("bid", 0) or 0)
+                    spread_pts = resolve_spread_from_tick_dict(symbol, tick)
                 except Exception:  # noqa: BLE001
-                    spread_pips = 0.0
-            report = MarketAnomalyDetector(cfg).detect(df, spread_pips)
+                    spread_pts = 0.0
+            report = MarketAnomalyDetector(cfg).detect(df, spread_pts, symbol=symbol)
             return jsonify(report)
         except Exception as e:  # noqa: BLE001
             return jsonify({
@@ -2357,7 +2887,7 @@ def create_app(config_path: str = "config.yaml") -> Flask:
 
     @app.route("/api/analyze", methods=["POST"])
     def api_analyze():
-        """تحليل فوري — يبدأ المسار المتقدم وينتظر الاكتمال."""
+        """تحليل فوري — يبدأ المسار المتقدم وينتظر الاكتمال. (مُهمَل: يُفضَّل /api/analyze/start)"""
         global _chart_overlays
         if _analysis_job.is_running():
             return jsonify({"error": "تحليل قيد التشغيل"}), 409
@@ -2691,7 +3221,9 @@ def create_app(config_path: str = "config.yaml") -> Flask:
             }), 400
         # مشاركة نموذج اللوحة مع البوت لتفادي تحميل نسخة ثانية (سبب نفاد الذاكرة)
         shared_model, _merr = _get_model()
-        ok, msg = _trading_bot.start(_state["config"], dry_run=(mode != "live"), model=shared_model)
+        bot_cfg = dict(_state["config"])
+        bot_cfg["_config_path"] = _state.get("config_path", "config.yaml")
+        ok, msg = _trading_bot.start(bot_cfg, dry_run=(mode != "live"), model=shared_model)
         if ok:
             return jsonify({"success": True, "message": msg, "mode": mode})
         return jsonify({"success": False, "message": msg}), 400
@@ -2704,6 +3236,25 @@ def create_app(config_path: str = "config.yaml") -> Flask:
     @app.route("/api/system/health")
     def api_system_health():
         return jsonify(_get_system_health())
+
+    @app.route("/api/system/services")
+    def api_system_services():
+        return jsonify(_get_runtime_services())
+
+    @app.route("/api/system/services/restart", methods=["POST"])
+    def api_system_services_restart():
+        body = request.get_json(silent=True) or {}
+        service_id = body.get("service") or body.get("id") or ""
+        ok, msg = _restart_runtime_service(service_id)
+        status = _get_runtime_services()
+        svc = next((s for s in status["services"] if s["id"] == service_id), None)
+        return jsonify({
+            "success": ok,
+            "message": msg,
+            "service": service_id,
+            "running": bool(svc and svc["running"]),
+            "services": status["services"],
+        }), (200 if ok else 503)
 
     @app.route("/api/monitoring/overview")
     def api_monitoring_overview():
@@ -3110,60 +3661,52 @@ def create_app(config_path: str = "config.yaml") -> Flask:
     @app.route("/api/performance/report")
     def api_performance_report():
         from src.trade_memory import TradeMemoryEngine
+        from src.performance_analytics import build_performance_report
+
+        days_arg = request.args.get("days")
+        days = int(days_arg) if days_arg and days_arg != "all" else None
+        limit = min(500, max(20, int(request.args.get("limit", 200))))
+
         mem = TradeMemoryEngine()
-        stats = mem.get_performance_stats(100)
-        trades = mem.get_recent_trades(50)
+        trades = mem.get_recent_trades(limit)
+        stats = mem.get_performance_stats(limit)
         open_trades = mem.get_all_open_trades()
-        equity = []
-        equity_note = ""
-        cum = 0
-        if trades:
-            for t in reversed(trades):
-                cum += t.get("profit_money", 0)
-                equity.append(cum)
-            equity_note = f"من {len(trades)} صفقة مغلقة"
-        else:
+        lessons = mem.generate_dynamic_lessons()
+
+        account_balance = None
+        if not trades:
             try:
                 from src.data_fetcher import get_account_info
-                bal = float(get_account_info().get("balance", 0) or 0)
-                equity = [bal, bal] if bal > 0 else [0, 0]
-                equity_note = (
-                    f"رصيد الحساب الحالي ({bal:.2f}) — لا صفقات مغلقة بعد"
-                    if bal > 0
-                    else "لا توجد صفقات مغلقة — شغّل تحليلاً مع التداول الآلي"
-                )
+                account_balance = float(get_account_info().get("balance", 0) or 0) or None
             except Exception:
-                equity = [0, 0]
-                equity_note = "لا توجد صفقات مغلقة بعد"
-        if open_trades:
-            equity_note += f" | {len(open_trades)} صفقة مفتوحة"
+                pass
 
-        profits = [t.get("profit_money", 0) for t in trades]
-        hist_bins = [(-float("inf"), -50), (-50, -20), (-20, 0), (0, 20), (20, 50), (50, float("inf"))]
-        hist_labels = ["< -50", "-50..-20", "-20..0", "0..20", "20..50", "> 50"]
-        profit_histogram = {lbl: 0 for lbl in hist_labels}
-        for p in profits:
-            for (lo, hi), lbl in zip(hist_bins, hist_labels):
-                if lo <= p < hi:
-                    profit_histogram[lbl] += 1
-                    break
+        projection = {}
+        try:
+            from src.projection_tracker import get_projection_tracker
+            tracker = get_projection_tracker(_state["config"])
+            pstatus = tracker.get_status()
+            pchart = tracker.get_performance_chart(days=days or 60)
+            projection = {
+                "accuracy": pstatus.get("historical_accuracy"),
+                "total_predictions": pstatus.get("total_predictions", 0),
+                "evaluated": pstatus.get("evaluated", 0),
+                "pending": pstatus.get("pending", 0),
+                "chart_series": pchart.get("series", []),
+            }
+        except Exception:
+            pass
 
-        hour_histogram = stats.get("hour_win_rates", {})
-
-        return jsonify({
-            "stats": stats,
-            "lessons": mem.generate_dynamic_lessons(),
-            "equity_curve": equity,
-            "equity_note": equity_note,
-            "open_trades_count": len(open_trades),
-            "recent_trades": trades[:20],
-            "session_win_rates": stats.get("session_win_rates", {}),
-            "best_hour": stats.get("best_hour"),
-            "worst_hour": stats.get("worst_hour"),
-            "profit_histogram": profit_histogram,
-            "hour_histogram": hour_histogram,
-            "monthly_breakdown": stats.get("monthly_breakdown", {}),
-        })
+        report = build_performance_report(
+            trades,
+            days=days,
+            base_stats=stats,
+            lessons=lessons,
+            open_trades_count=len(open_trades),
+            account_balance=account_balance,
+            projection=projection,
+        )
+        return jsonify(report)
 
     @app.route("/api/health/detailed")
     def api_health_detailed():
@@ -3320,6 +3863,7 @@ def create_app(config_path: str = "config.yaml") -> Flask:
         trading = cfg.get("trading", {})
         symbol = request.args.get("symbol", trading.get("symbol", "XAUUSD"))
         tf = request.args.get("timeframe", trading.get("timeframe", "H1"))
+        record_new = request.args.get("record", "1").lower() not in ("0", "false", "no")
 
         try:
             df = prepare_live_market_frame(symbol, tf, bars=120)
@@ -3351,9 +3895,11 @@ def create_app(config_path: str = "config.yaml") -> Flask:
             if not price_projection.get("enabled"):
                 return jsonify(price_projection), 400
 
-            rec = tracker.record_prediction(
-                symbol, tf, price_projection, prediction_type="refresh",
-            )
+            rec = {"skipped": True, "reason": "chart_only"}
+            if record_new:
+                rec = tracker.record_prediction(
+                    symbol, tf, price_projection, prediction_type="refresh",
+                )
             price_projection["tracker"] = rec
             price_projection["evaluated_pending"] = len(evaluated)
 
@@ -3365,6 +3911,7 @@ def create_app(config_path: str = "config.yaml") -> Flask:
                 "projection": price_projection,
                 "tracker": rec,
                 "evaluated_pending": len(evaluated),
+                "recorded": not rec.get("skipped"),
                 "tracker_status": tracker.get_status(),
             })
         except Exception as e:

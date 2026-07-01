@@ -171,9 +171,9 @@ def build_extracted_info(row: pd.Series, df: pd.DataFrame, symbol: str, tf: str)
     highlights = [
         f"الرمز: {symbol} | الإطار: {tf}",
         f"السعر: {row_scalar(row, 'close'):.2f} | الشمعة: {'صاعدة' if row_scalar_bool(row, 'Is_Bullish') else 'هابطة'}",
-        f"RSI: {row['RSI']:.1f} | MACD Hist: {row['MACD_Hist']:.4f}",
-        f"ATR: {row['ATR']:.4f} | حجم نسبي: {row.get('Volume_Ratio', 1):.2f}",
-        f"دعم: {row.get('Support', 0):.2f} | مقاومة: {row.get('Resistance', 0):.2f}",
+        f"RSI: {row_scalar(row, 'RSI'):.1f} | MACD Hist: {row_scalar(row, 'MACD_Hist'):.4f}",
+        f"ATR: {row_scalar(row, 'ATR'):.4f} | حجم نسبي: {row_scalar(row, 'Volume_Ratio', 1.0):.2f}",
+        f"دعم: {row_scalar(row, 'Support'):.2f} | مقاومة: {row_scalar(row, 'Resistance'):.2f}",
     ]
     return {
         "symbol": symbol,
@@ -182,17 +182,17 @@ def build_extracted_info(row: pd.Series, df: pd.DataFrame, symbol: str, tf: str)
         "bars_analyzed": len(df),
         "highlights": highlights,
         "ohlc": {
-            "open": float(row["open"]),
-            "high": float(row["high"]),
-            "low": float(row["low"]),
-            "close": float(row["close"]),
+            "open": row_scalar(row, "open"),
+            "high": row_scalar(row, "high"),
+            "low": row_scalar(row, "low"),
+            "close": row_scalar(row, "close"),
         },
     }
 
 
 def build_model_understanding(row: pd.Series, df: pd.DataFrame, condition: str) -> dict:
     steps = []
-    rsi = float(row["RSI"])
+    rsi = row_scalar(row, "RSI", 50.0)
     if rsi >= 70:
         steps.append({"step": "RSI", "detail": f"ذروة شراء ({rsi:.1f}) — ضغط بيع محتمل"})
     elif rsi <= 30:
@@ -200,20 +200,20 @@ def build_model_understanding(row: pd.Series, df: pd.DataFrame, condition: str) 
     else:
         steps.append({"step": "RSI", "detail": f"زخم محايد ({rsi:.1f})"})
 
-    macd_h = float(row["MACD_Hist"])
+    macd_h = row_scalar(row, "MACD_Hist")
     steps.append({"step": "MACD", "detail": f"هيستوغرام {'إيجابي' if macd_h > 0 else 'سلبي'} ({macd_h:.4f})"})
 
-    trend = int(row.get("Trend", 0))
+    trend = int(row_scalar(row, "Trend"))
     trend_ar = {1: "صاعد", -1: "هابط", 0: "محايد"}[trend]
     steps.append({"step": "الاتجاه", "detail": f"EMA9/21: {trend_ar}"})
 
     steps.append({"step": "حالة السوق", "detail": CONDITION_AR.get(condition, condition)})
 
-    bb = float(row.get("BB_Pos", 0.5))
+    bb = row_scalar(row, "BB_Pos", 0.5)
     steps.append({"step": "بولنجر", "detail": f"السعر عند {bb*100:.0f}% من النطاق"})
 
-    if "Liquidity_Flow" in row:
-        lf = float(row["Liquidity_Flow"])
+    if "Liquidity_Flow" in row.index:
+        lf = row_scalar(row, "Liquidity_Flow")
         steps.append({"step": "تدفق السيولة", "detail": f"{'شرائي' if lf > 0 else 'بيعي' if lf < 0 else 'متوازن'} ({lf:.3f})"})
 
     summary = f"السوق {CONDITION_AR.get(condition, condition)} — RSI {rsi:.0f} — اتجاه {trend_ar}"
@@ -223,8 +223,8 @@ def build_model_understanding(row: pd.Series, df: pd.DataFrame, condition: str) 
 def build_decision_logic(signal: dict, row: pd.Series, condition: str, summary: str) -> list[dict]:
     logic = [
         {"rule": "حالة السوق", "value": CONDITION_AR.get(condition, condition), "weight": 0.2},
-        {"rule": "RSI", "value": f"{row['RSI']:.1f}", "weight": 0.15},
-        {"rule": "MACD Hist", "value": f"{row['MACD_Hist']:.4f}", "weight": 0.15},
+        {"rule": "RSI", "value": f"{row_scalar(row, 'RSI'):.1f}", "weight": 0.15},
+        {"rule": "MACD Hist", "value": f"{row_scalar(row, 'MACD_Hist'):.4f}", "weight": 0.15},
         {"rule": "إشارة النموذج", "value": signal.get("signal", "HOLD"), "weight": 0.35},
         {"rule": "ثقة النموذج", "value": f"{signal.get('confidence', 0)}/10", "weight": 0.15},
     ]

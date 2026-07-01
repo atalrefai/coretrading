@@ -24,17 +24,11 @@ from src.data_fetcher import (
     shutdown_mt5,
     validate_data_quality,
 )
-from src.indicators import add_technical_indicators, get_market_condition, enrich_advanced_indicators, get_market_session
+from src.indicators import add_technical_indicators, enrich_advanced_indicators
 from src.trading_llm import TradingLLM
-from src.prompt_builder import convert_to_text_prompt
-from src.risk_manager import RiskManager, RiskConfig
-from src.executor import MT5TradeExecutor
 from src.backtester import LLMBacktester
 from src.web_app import run_dashboard
 from src.credentials import get_mt5_password
-from src.mtf_analyzer import MTFAnalyzer
-from src.trade_memory import TradeMemoryEngine
-from src.economic_calendar import EconomicCalendar
 
 
 def configure_stdio_utf8() -> None:
@@ -69,12 +63,6 @@ def setup_logging(config: dict) -> None:
         trading_log=log_cfg.get("trading_log", "./logs/trading.log"),
         errors_log=log_cfg.get("errors_log", "./logs/errors.log"),
     )
-
-
-def build_risk_manager(config: dict) -> RiskManager:
-    """بناء RiskManager من الإعدادات."""
-    from src.risk_manager import build_risk_manager_from_config
-    return build_risk_manager_from_config(config)
 
 
 def build_model(config: dict, model_path: str = None, gpu_layers: int = None) -> TradingLLM:
@@ -198,6 +186,8 @@ def run_backtest(
             use_few_shot    = config.get("model", {}).get("use_few_shot", False),
         )
         backtester.config = config
+        if config.get("zcte", {}).get("enabled"):
+            logger.info("ZCTE مفعّل — بوابات القرار تُطبَّق على الاختبار الخلفي")
         backtester.run(df)
 
     finally:
@@ -320,104 +310,37 @@ def run_trading(
     config: dict, symbol: str, model_path: str,
     gpu_layers: int, risk: float, dry_run: bool,
 ) -> None:
-    """تشغيل حلقة تداول (demo أو live)."""
-    trading  = config.get("trading", {})
-    tf       = trading.get("timeframe", "H1")
+    """تشغيل حلقة تداول (demo أو live) — نفس مسار TradingBot في اللوحة."""
+    from src.trading_bot import TradingBot
+
+    cfg = dict(config)
+    cfg.setdefault("trading", {})
+    cfg["_config_path"] = "config.yaml"
+    if symbol:
+        cfg["trading"]["symbol"] = symbol
+    if risk is not None:
+        cfg["trading"]["risk_percent"] = risk
+
+    trading = cfg.get("trading", {})
     interval = trading.get("check_interval", 3600)
-    risk_pct = risk or trading.get("risk_percent", 0.5)
-    mt5_cfg  = config.get("mt5", {})
+    sym = trading.get("symbol", "XAUUSD")
 
-    if not initialize_mt5(
-        login=mt5_cfg.get("login", 0),
-        password=get_mt5_password(mt5_cfg.get("password", ""), use_keyring=config.get("security", {}).get("use_keyring", True)),
-        server=mt5_cfg.get("server", ""),
-    ):
-        raise SystemExit(1)
-
-    model = build_model(config, model_path, gpu_layers)
-    risk_mgr = build_risk_manager(config)
-    memory = TradeMemoryEngine()
-    notifier_cfg = config.get("notifications", {})
-    from src.notifier import TradingNotifier
-    notifier = TradingNotifier(notifier_cfg)
-
-    executor = MT5TradeExecutor(
-        symbol=symbol,
-        magic_number=mt5_cfg.get("magic_number", 98765),
-        risk_manager=risk_mgr,
-        dry_run=dry_run,
-        trade_memory=memory,
-        notifier=notifier,
-        performance_stats=memory.get_performance_stats(),
-    )
+    model = build_model(cfg, model_path, gpu_layers)
+    bot = TradingBot()
+    ok, msg = bot.start(cfg, dry_run=dry_run, model=model)
+    if not ok:
+        raise SystemExit(msg)
 
     mode_label = "DRY RUN" if dry_run else "LIVE"
-    logger.info(f"🚀 بدء التداول [{mode_label}] — {symbol} | فاصل: {interval}s")
-
-    calendar = EconomicCalendar()
+    logger.info(f"🚀 بدء التداول [{mode_label}] — {sym} | فاصل: {interval}s")
+    logger.info(msg)
 
     try:
-        while True:
-            from src.mtf_analyzer import MTFAnalyzer
-            from src.parallel_utils import run_parallel, is_threading_enabled
-
-            session = get_market_session()
-
-            def _load_primary_df():
-                _df = fetch_historical_data(symbol, tf, bars=500)
-                _df = add_technical_indicators(_df)
-                return enrich_advanced_indicators(_df)
-
-            if is_threading_enabled(config):
-                parallel = run_parallel({
-                    "mtf": lambda: MTFAnalyzer(symbol).analyze_all_timeframes(),
-                    "df": _load_primary_df,
-                }, config=config, prefix="TradingLoop")
-                mtf = parallel["mtf"]
-                df = parallel["df"]
-            else:
-                mtf = MTFAnalyzer(symbol).analyze_all_timeframes()
-                df = _load_primary_df()
-
-            row = df.iloc[-2]
-            atr_avg = float(df["ATR"].rolling(50).mean().iloc[-1])
-            condition = get_market_condition(df)
-
-            from src.learning_bridge import build_unified_prompt_context
-            unified = build_unified_prompt_context(row, condition, memory)
-
-            prompt = convert_to_text_prompt(
-                row, df, symbol=symbol,
-                mtf_data=mtf,
-                trade_memory_context=unified or memory.format_for_prompt(),
-                calendar_context=calendar.format_for_prompt(),
-                use_few_shot=config.get("model", {}).get("use_few_shot", False),
-            )
-            signal = model.analyze_market(prompt, entry_price=float(row["close"]))
-
-            executor.manage_open_positions(float(row["ATR"]))
-
-            if signal["signal"] != "HOLD":
-                snap = {c: float(row[c]) for c in row.index if isinstance(row[c], (int, float))}
-                executor.execute_signal(
-                    signal,
-                    risk_percent=risk_pct,
-                    atr=row["ATR"],
-                    atr_avg=atr_avg,
-                    session=session,
-                    market_context={"mtf": mtf, "session": session, "condition": condition},
-                    indicators_snapshot=snap,
-                    market_condition=condition,
-                    mtf_data=mtf,
-                )
-
-            logger.info(f"⏳ انتظار {interval} ثانية...")
-            time.sleep(interval)
-
+        while bot.is_running():
+            time.sleep(1)
     except KeyboardInterrupt:
         logger.info("⏹️ إيقاف التداول بواسطة المستخدم")
-    finally:
-        shutdown_mt5()
+        bot.stop()
 
 
 @click.command()

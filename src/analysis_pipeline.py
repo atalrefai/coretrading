@@ -13,6 +13,37 @@ ROOT = Path(__file__).parent.parent
 LAST_ANALYZE_PATH = ROOT / "data" / "last_analyze.json"
 
 
+class JobCancelled(Exception):
+    """طُلب إيقاف المهمة من الخارج (مثلاً عند تسجيل الخروج)."""
+
+
+def _reconcile_trade_memory(config: dict) -> int:
+    """مزامنة صفقات أُغلقت على MT5 (SL/TP) مع trade_memory والتعلم."""
+    try:
+        import MetaTrader5 as mt5
+        if mt5.terminal_info() is None:
+            return 0
+        from src.executor import MT5TradeExecutor
+        from src.risk_manager import build_risk_manager_from_config
+        from src.trade_memory import TradeMemoryEngine
+
+        trading = config.get("trading", {})
+        mt5_cfg = config.get("mt5", {})
+        executor = MT5TradeExecutor(
+            symbol=trading.get("symbol", "XAUUSD"),
+            magic_number=mt5_cfg.get("magic_number", 98765),
+            risk_manager=build_risk_manager_from_config(config),
+            dry_run=False,
+            trade_memory=TradeMemoryEngine(),
+        )
+        actions = executor.reconcile_closed_positions()
+        return len(actions)
+    except Exception as exc:  # noqa: BLE001
+        from loguru import logger
+        logger.debug(f"trade memory reconcile: {exc}")
+        return 0
+
+
 STAGES = [
     ("connect", "الاتصال بمصدر البيانات", "التحقق من اتصال MT5"),
     ("fetch", "جلب البيانات", "قراءة الشموع التاريخية والتيك الحي"),
@@ -54,6 +85,7 @@ class AnalysisJob:
         self._atie_stage_started: dict[str, float] = {}
         self._heartbeat_stop: Optional[threading.Event] = None
         self._heartbeat_thread: Optional[threading.Thread] = None
+        self._cancel = threading.Event()
         self.state: dict[str, Any] = self._empty_state()
 
     def _empty_state(self) -> dict[str, Any]:
@@ -118,6 +150,13 @@ class AnalysisJob:
     def is_running(self) -> bool:
         return bool(self.state["running"])
 
+    def stop(self) -> tuple[bool, str]:
+        if not self.state["running"]:
+            return False, "لا يوجد تحليل قيد التشغيل"
+        self._cancel.set()
+        self._stop_heartbeat()
+        return True, "طُلب إيقاف التحليل"
+
     def start(
         self,
         config: dict,
@@ -130,6 +169,7 @@ class AnalysisJob:
         if self.state["running"]:
             return False, "تحليل قيد التشغيل"
 
+        self._cancel.clear()
         self.state = self._empty_state()
         self.state["running"] = True
         self.state["mode"] = mode if mode in ("full", "atie", "parallel") else "full"
@@ -203,6 +243,8 @@ class AnalysisJob:
     def _set_stage(
         self, stage_id: str, status: str = "active", detail: str = "", *, exclusive: bool = True,
     ) -> None:
+        if self._cancel.is_set():
+            raise JobCancelled("تم إيقاف التحليل")
         now = time.time()
         with self._lock:
             for i, s in enumerate(self.state["stages"]):
@@ -259,6 +301,8 @@ class AnalysisJob:
         self, stage_id: str, status: str = "active", detail: str = "", *, exclusive: bool = True,
     ) -> None:
         """تحديث مراحل مسار ATIE للعرض في لوحة الذكاء."""
+        if self._cancel.is_set():
+            raise JobCancelled("تم إيقاف التحليل")
         now = time.time()
         with self._lock:
             for s in self.state["atie_stages"]:
@@ -540,6 +584,10 @@ class AnalysisJob:
             auto_execute = auto_trade_cfg or bool(should_auto_execute and should_auto_execute())
             trade_result = None
             allowed, block_reason = should_allow_auto_trade(signal, decision_meta, config)
+            reconciled = _reconcile_trade_memory(config)
+            if reconciled:
+                with self._lock:
+                    self.state["trade_memory_reconciled"] = reconciled
 
             if auto_execute and signal.get("signal") not in (None, "HOLD"):
                 if not allowed:
@@ -582,6 +630,9 @@ class AnalysisJob:
                 _save_last_analyze(self.state)
             _seal_completed_workflow(self.state)
 
+        except JobCancelled:
+            with self._lock:
+                self.state["message"] = "تم إيقاف التحليل"
         except Exception as e:
             with self._lock:
                 self.state["error"] = str(e)
@@ -794,7 +845,8 @@ class AnalysisJob:
                             upgrades = config.get("upgrades", {})
                             if upgrades.get("ensemble", False):
                                 return EnsembleEngine(model).get_consensus_signal(prompt)
-                            return model.analyze_market(prompt, entry_price=float(row["close"]))
+                            from src.indicators import row_scalar
+                            return model.analyze_market(prompt, entry_price=row_scalar(row, "close"))
 
                         self._set_stage("inference", "active", "استدلال النموذج...")
                         with self._lock:
@@ -881,41 +933,31 @@ class AnalysisJob:
             )
             summary = build_market_summary(row, df, symbol, condition)
 
-            quant_report = None
-            historical_accuracy = None
-            try:
-                from src.quant_analysis import QuantAnalysisEngine
-                knowledge_stats = None
-                try:
-                    perf = TradeMemoryEngine().get_performance_stats(50)
-                    if perf.get("total_trades", 0) >= 5:
-                        wr = perf.get("win_rate", 0) / 100.0
-                        tot = perf["total_trades"]
-                        knowledge_stats = {"wins": round(wr * tot), "losses": tot - round(wr * tot)}
-                        historical_accuracy = wr
-                except Exception:  # noqa: BLE001
-                    knowledge_stats = None
-                quant_report = QuantAnalysisEngine().analyze(
-                    df, signal=llm_signal, atie_report=atie_report if atie_report.get("enabled") else None,
-                    knowledge=knowledge_stats,
-                )
-            except Exception as qe:  # noqa: BLE001
-                from loguru import logger as _qlog
-                _qlog.debug(f"Quant analysis تجاوُز: {qe}")
-
-            news_dir = _latest_news_for_decision()
-
             self._set_stage(
                 "conclude", "active", "تشغيل ML/RL/Vision ودمج المصادر...",
                 exclusive=False,
             )
-            aux = run_auxiliary_engines(config, snapshot, llm_signal=llm_signal, atie_report=atie_report)
-            ml_signal = aux.get("ml_signal")
-            rl_signal = aux.get("rl_signal")
-            anomaly_report = aux.get("anomaly_report")
-            external_ctx = aux.get("external_data")
-            vision_signal = aux.get("vision_signal")
-            anomaly_pause = aux.get("anomaly_pause", False)
+            signal, decision_meta, aux_bundle = build_fused_market_decision(
+                config=config,
+                df=df,
+                row=row,
+                symbol=symbol,
+                timeframe=timeframe,
+                condition=condition,
+                session=session,
+                mtf_data=mtf_data,
+                llm_signal=llm_signal,
+                atie_report=atie_report,
+                snapshot=snapshot,
+                llm_model=model_holder.get("model"),
+            )
+            quant_report = aux_bundle.get("quant_report")
+            news_dir = aux_bundle.get("news_context")
+            ml_signal = aux_bundle.get("ml_signal")
+            rl_signal = aux_bundle.get("rl_signal")
+            anomaly_report = aux_bundle.get("anomaly_report")
+            external_ctx = aux_bundle.get("external_data")
+            vision_signal = aux_bundle.get("vision_signal")
 
             with self._lock:
                 self.state["ml_signal"] = ml_signal
@@ -924,34 +966,7 @@ class AnalysisJob:
                 self.state["external_data"] = external_ctx
                 self.state["vision_signal"] = vision_signal
                 if vision_signal and vision_signal.get("overlays"):
-                    existing = self.state.get("chart_overlays") or []
-                    self.state["chart_overlays"] = existing + vision_signal["overlays"]
-
-            signal, decision_meta = finalize_decision(
-                llm_signal=llm_signal,
-                atie_report=atie_report,
-                snapshot=snapshot,
-                config=config,
-                quant_report=quant_report,
-                news_context=news_dir,
-                historical_accuracy=historical_accuracy,
-                ml_signal=ml_signal,
-                rl_signal=rl_signal,
-                vision_signal=vision_signal,
-                anomaly_report=anomaly_report,
-                external_ctx=external_ctx,
-                anomaly_pause=anomaly_pause,
-                row=row,
-                df=df,
-                condition=condition,
-                session=session,
-                mtf_data=mtf_data,
-                llm_model=model_holder.get("model"),
-            )
-
-            if atie_report.get("enabled"):
-                signal = _enrich_signal_from_atie(signal, atie_report)
-                signal["_atie_report"] = atie_report
+                    pass  # تُدمج مع overlays النهائية بعد بناء إشارة التحليل
 
             logic = build_decision_logic(signal, row, condition, summary)
             if atie_report.get("enabled"):
@@ -1003,7 +1018,7 @@ class AnalysisJob:
                     })
             self._set_stage("knowledge", "done", f"{len(kb_patterns)} نمط مطابق")
 
-            overlays = _build_chart_overlays(signal, row, df)
+            overlays = _build_chart_overlays(signal, row, df, vision_signal=vision_signal)
 
             # ─── توقعات الأسعار المستقبلية ───
             price_projection = None
@@ -1052,6 +1067,11 @@ class AnalysisJob:
             with self._lock:
                 self.state["price_projection"] = price_projection
                 self.state["chart_overlays"] = overlays
+
+            reconciled = _reconcile_trade_memory(config)
+            if reconciled:
+                with self._lock:
+                    self.state["trade_memory_reconciled"] = reconciled
 
             # ─── تنفيذ الصفقة (عند تفعيل التداول الآلي) ───────
             from src.decision_engine import should_allow_auto_trade
@@ -1124,6 +1144,9 @@ class AnalysisJob:
                     pass
             _seal_completed_workflow(self.state)
 
+        except JobCancelled:
+            with self._lock:
+                self.state["message"] = "تم إيقاف التحليل"
         except UnicodeEncodeError:
             with self._lock:
                 self.state["error"] = (
@@ -1177,8 +1200,9 @@ class AnalysisJob:
             notifier=notifier,
             performance_stats=memory.get_performance_stats(),
         )
+        from src.indicators import row_scalar
         atr_avg = float(df["ATR"].rolling(50).mean().iloc[-1])
-        snap = {c: float(row[c]) for c in row.index if isinstance(row[c], (int, float))}
+        snap = {str(c): row_scalar(row, str(c)) for c in dict.fromkeys(row.index)}
         from src.atie_runner import enrich_market_context
         ctx = enrich_market_context(
             {"mtf": mtf_data, "session": session, "condition": condition},
@@ -1187,7 +1211,7 @@ class AnalysisJob:
         return executor.execute_signal(
             signal,
             risk_percent=risk_pct,
-            atr=float(row["ATR"]),
+            atr=row_scalar(row, "ATR"),
             atr_avg=atr_avg,
             session=session,
             market_context=ctx,
@@ -1228,6 +1252,112 @@ def _present_fused_signal(
                 job.state["explanation_loading"] = False
 
     threading.Thread(target=_explain_async, daemon=True, name="SignalExplain").start()
+
+
+def build_fused_market_decision(
+    *,
+    config: dict,
+    df: Any,
+    row: Any,
+    symbol: str,
+    timeframe: str,
+    condition: str,
+    session: str,
+    mtf_data: dict,
+    llm_signal: dict,
+    atie_report: Optional[dict],
+    snapshot: Any = None,
+    llm_model: Any = None,
+) -> tuple[dict, dict, dict]:
+    """
+    مسار دمج موحّد: Quant + News + Aux Engines + finalize_decision.
+    يُستخدم من AnalysisJob و TradingBot لضمان نفس منطق القرار.
+    """
+    from src.market_snapshot import MarketSnapshot, run_auxiliary_engines
+    from src.decision_engine import finalize_decision
+    from src.trade_memory import TradeMemoryEngine
+
+    if snapshot is None:
+        snapshot = MarketSnapshot(
+            df=df,
+            row=row,
+            condition=condition,
+            session=session,
+            symbol=symbol,
+            timeframe=timeframe,
+            tick={},
+            mtf_data=mtf_data,
+            precomputed={},
+            quality_ok=True,
+            data_sources=[],
+            bar_time=str(df.index[-2]) if len(df) > 1 else "",
+            fetched_at=datetime.now().isoformat(),
+        )
+
+    quant_report = None
+    historical_accuracy = None
+    try:
+        from src.quant_analysis import QuantAnalysisEngine
+
+        knowledge_stats = None
+        try:
+            perf = TradeMemoryEngine().get_performance_stats(50)
+            if perf.get("total_trades", 0) >= 5:
+                wr = perf.get("win_rate", 0) / 100.0
+                tot = perf["total_trades"]
+                knowledge_stats = {
+                    "wins": round(wr * tot),
+                    "losses": tot - round(wr * tot),
+                }
+                historical_accuracy = wr
+        except Exception:  # noqa: BLE001
+            knowledge_stats = None
+        quant_report = QuantAnalysisEngine().analyze(
+            df,
+            signal=llm_signal,
+            atie_report=atie_report if atie_report and atie_report.get("enabled") else None,
+            knowledge=knowledge_stats,
+        )
+    except Exception:  # noqa: BLE001
+        quant_report = None
+
+    news_dir = _latest_news_for_decision()
+    aux = run_auxiliary_engines(
+        config, snapshot, llm_signal=llm_signal, atie_report=atie_report,
+    )
+
+    signal, decision_meta = finalize_decision(
+        llm_signal=llm_signal,
+        atie_report=atie_report,
+        snapshot=snapshot,
+        config=config,
+        quant_report=quant_report,
+        news_context=news_dir,
+        historical_accuracy=historical_accuracy,
+        ml_signal=aux.get("ml_signal"),
+        rl_signal=aux.get("rl_signal"),
+        vision_signal=aux.get("vision_signal"),
+        anomaly_report=aux.get("anomaly_report"),
+        external_ctx=aux.get("external_data"),
+        anomaly_pause=aux.get("anomaly_pause", False),
+        row=row,
+        df=df,
+        condition=condition,
+        session=session,
+        mtf_data=mtf_data,
+        llm_model=llm_model,
+    )
+
+    if atie_report and atie_report.get("enabled"):
+        signal = _enrich_signal_from_atie(signal, atie_report)
+        signal["_atie_report"] = atie_report
+
+    aux_bundle = {
+        **aux,
+        "quant_report": quant_report,
+        "news_context": news_dir,
+    }
+    return signal, decision_meta, aux_bundle
 
 
 def _latest_news_for_decision() -> Optional[dict]:
@@ -1556,10 +1686,14 @@ def _merge_saved_analyze_status(st: dict, saved: dict, *, running: bool) -> None
             st[key] = saved[key]
 
 
-def _build_chart_overlays(signal: dict, row, df) -> list:
-    """إشارات بصرية للمخطط."""
+def _build_chart_overlays(signal: dict, row, df, vision_signal: dict | None = None) -> list:
+    """إشارات وخطوط دعم/مقاومة للمخطط حسب المصدر."""
+    from src.chart_sr_styles import build_sr_overlays
+    from src.chart_vision_cv import detect_support_resistance_for_source
+    from src.indicators import row_scalar
+
     overlays = []
-    price = float(row["close"])
+    price = row_scalar(row, "close")
     sig = signal.get("signal", "HOLD")
     color = {"BUY": "#22c55e", "SELL": "#ef4444"}.get(sig, "#eab308")
     overlays.append({
@@ -1574,9 +1708,14 @@ def _build_chart_overlays(signal: dict, row, df) -> list:
         overlays.append({"type": "sl", "price": signal["stop_loss"], "color": "#ef4444", "label": "SL"})
     if signal.get("take_profit"):
         overlays.append({"type": "tp", "price": signal["take_profit"], "color": "#22c55e", "label": "TP"})
-    if "Support" in row and "Resistance" in row:
-        overlays.append({"type": "support", "price": float(row["Support"]), "color": "#3b82f6", "label": "دعم"})
-        overlays.append({"type": "resistance", "price": float(row["Resistance"]), "color": "#a78bfa", "label": "مقاومة"})
+
+    overlays.extend(build_sr_overlays(detect_support_resistance_for_source(df, "analysis"), "analysis"))
+
+    if vision_signal and vision_signal.get("overlays"):
+        for ov in vision_signal["overlays"]:
+            if ov.get("type") in ("support", "resistance"):
+                overlays.append(ov)
+
     return overlays
 
 

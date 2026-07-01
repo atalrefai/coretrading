@@ -26,7 +26,7 @@ from src.atie_decision import (
 from src.atie_plugins import run_registered_layers
 from src.atie_calibration import build_reliability_diagram, calibrate_confidence
 from src.atie_pattern_fast import discover_patterns_fast, discover_patterns_legacy, pattern_layer_config
-from src.indicators import detect_candle_patterns, find_support_resistance
+from src.indicators import column_series, dedupe_columns, detect_candle_patterns, find_support_resistance, row_scalar
 
 
 class AdvancedTradingIntelligenceEngine:
@@ -81,6 +81,14 @@ class AdvancedTradingIntelligenceEngine:
         """تشغيل التحليل الكامل وإرجاع التقرير."""
         if not self.enabled:
             return {"enabled": False}
+
+        df = dedupe_columns(df)
+        if row.name in df.index:
+            row = df.loc[row.name]
+        elif len(df) >= 2:
+            row = df.iloc[-2]
+        else:
+            row = df.iloc[-1]
 
         precomputed = precomputed or {}
         mtf_data = mtf_data or {}
@@ -138,7 +146,7 @@ class AdvancedTradingIntelligenceEngine:
             )
         decision["confidence"]["calibration"] = cal_result
 
-        entry_price = float(row["close"]) if "close" in row else 0.0
+        entry_price = row_scalar(row, "close") if "close" in row.index else 0.0
         mgmt_preview = _trade_management_plan(
             decision, row, statistical,
         )
@@ -225,7 +233,7 @@ class AdvancedTradingIntelligenceEngine:
                 "confidence": decision.get("confidence", {}).get("overall", 0),
                 "scenario": decision.get("decision", {}).get("primary_scenario", ""),
                 "layers_used": list(layer_scores.keys()),
-                "price": float(row["close"]) if "close" in row else None,
+                "price": row_scalar(row, "close") if "close" in row.index else None,
                 "horizon_hours": self.prediction_horizon_hours,
             })
             report["prediction_id"] = pred_id
@@ -341,13 +349,14 @@ class AdvancedTradingIntelligenceEngine:
 # ─── Candlestick Intelligence ────────────────────────────────────────────────
 
 def _analyze_candlestick(df: pd.DataFrame, row: pd.Series) -> dict:
-    c = row
-    body = abs(c["close"] - c["open"])
-    full_range = c["high"] - c["low"]
+    c_open, c_close = row_scalar(row, "open"), row_scalar(row, "close")
+    c_high, c_low = row_scalar(row, "high"), row_scalar(row, "low")
+    body = abs(c_close - c_open)
+    full_range = c_high - c_low
     body_ratio = body / full_range if full_range > 0 else 0
-    upper_wick = c["high"] - max(c["open"], c["close"])
-    lower_wick = min(c["open"], c["close"]) - c["low"]
-    is_bullish = c["close"] > c["open"]
+    upper_wick = c_high - max(c_open, c_close)
+    lower_wick = min(c_open, c_close) - c_low
+    is_bullish = c_close > c_open
 
     buyer_strength = lower_wick / full_range if full_range > 0 else 0
     seller_strength = upper_wick / full_range if full_range > 0 else 0
@@ -368,24 +377,34 @@ def _analyze_candlestick(df: pd.DataFrame, row: pd.Series) -> dict:
         if abs(i) > len(df):
             continue
         bar = df.iloc[i]
-        br = abs(bar["close"] - bar["open"])
-        rng = bar["high"] - bar["low"]
+        b_open, b_close = row_scalar(bar, "open"), row_scalar(bar, "close")
+        b_high, b_low = row_scalar(bar, "high"), row_scalar(bar, "low")
+        br = abs(b_close - b_open)
+        rng = b_high - b_low
         if rng > 0:
-            uw = bar["high"] - max(bar["open"], bar["close"])
-            lw = min(bar["open"], bar["close"]) - bar["low"]
+            uw = b_high - max(b_open, b_close)
+            lw = min(b_open, b_close) - b_low
             if uw / rng > 0.45:
                 rejections.append(str(df.index[i]))
             if lw / rng > 0.45:
                 acceptances.append(str(df.index[i]))
-            sequence.append("صاعد" if bar["close"] > bar["open"] else "هابط")
+            sequence.append("صاعد" if b_close > b_open else "هابط")
 
     patterns = detect_candle_patterns(df)
     formations = []
     if len(df) >= 3:
         a, b, c3 = df.iloc[-3], df.iloc[-2], df.iloc[-1]
-        if a["close"] > a["open"] and b["close"] > b["open"] and c3["close"] > c3["open"]:
+        if (
+            row_scalar(a, "close") > row_scalar(a, "open")
+            and row_scalar(b, "close") > row_scalar(b, "open")
+            and row_scalar(c3, "close") > row_scalar(c3, "open")
+        ):
             formations.append("ثلاث صاعدة متتالية")
-        if a["close"] < a["open"] and b["close"] < b["open"] and c3["close"] < c3["open"]:
+        if (
+            row_scalar(a, "close") < row_scalar(a, "open")
+            and row_scalar(b, "close") < row_scalar(b, "open")
+            and row_scalar(c3, "close") < row_scalar(c3, "open")
+        ):
             formations.append("ثلاث هابطة متتالية")
 
     behavior_shift = "زخم صاعد" if sequence.count("صاعد") >= 3 else "زخم هابط" if sequence.count("هابط") >= 3 else "مختلط"
@@ -413,10 +432,10 @@ def _analyze_statistical(df: pd.DataFrame, row: pd.Series, lookback: int = 350) 
     hist_vol = float(np.std(returns)) if len(returns) > 0 else volatility
     vol_ratio = volatility / hist_vol if hist_vol > 0 else 1.0
 
-    trend = int(row.get("Trend", 0))
-    rsi = float(row.get("RSI", 50))
-    atr = float(row.get("ATR", 0))
-    price = float(row["close"])
+    trend = int(row_scalar(row, "Trend"))
+    rsi = row_scalar(row, "RSI", 50.0)
+    atr = row_scalar(row, "ATR")
+    price = row_scalar(row, "close")
 
     trend_continuation = _calc_trend_continuation_prob(work, trend)
     reversal_prob = _calc_reversal_prob(work, rsi, trend)
@@ -607,11 +626,11 @@ def _move_strength_vs_history(df: pd.DataFrame) -> dict:
 # ─── Behavioral Analysis ───────────────────────────────────────────────────
 
 def _analyze_behavioral(df: pd.DataFrame, row: pd.Series, condition: str) -> dict:
-    vol_ratio = float(row.get("Volume_Ratio", 1))
-    rsi = float(row.get("RSI", 50))
-    mfi = float(row.get("MFI", 50))
+    vol_ratio = row_scalar(row, "Volume_Ratio", 1.0)
+    rsi = row_scalar(row, "RSI", 50.0)
+    mfi = row_scalar(row, "MFI", 50.0)
     obv_trend = "صاعد" if len(df) > 5 and df["OBV"].iloc[-1] > df["OBV"].iloc[-5] else "هابط"
-    momentum = float(row.get("Momentum", 0))
+    momentum = row_scalar(row, "Momentum")
 
     market_behavior = _classify_market_behavior(df, condition)
     buyer_behavior = _classify_participant("buyer", rsi, mfi, vol_ratio, momentum)
@@ -959,17 +978,17 @@ def _analyze_patterns(
 
 
 def _extract_candle_features(df: pd.DataFrame, row: pd.Series) -> dict:
-    body = abs(row["close"] - row["open"])
-    rng = row["high"] - row["low"]
+    body = abs(row_scalar(row, "close") - row_scalar(row, "open"))
+    rng = row_scalar(row, "high") - row_scalar(row, "low")
     return {
         "body_ratio": round(body / rng, 3) if rng > 0 else 0,
-        "rsi": round(float(row.get("RSI", 50)), 1),
-        "trend": int(row.get("Trend", 0)),
-        "volume_ratio": round(float(row.get("Volume_Ratio", 1)), 2),
-        "bb_pos": round(float(row.get("BB_Pos", 0.5)), 2),
-        "momentum": round(float(row.get("Momentum", 0)), 4),
-        "volatility": round(float(row.get("Volatility", 0)), 4),
-        "macd_hist_sign": 1 if float(row.get("MACD_Hist", 0)) > 0 else -1,
+        "rsi": round(row_scalar(row, "RSI", 50.0), 1),
+        "trend": int(row_scalar(row, "Trend")),
+        "volume_ratio": round(row_scalar(row, "Volume_Ratio", 1.0), 2),
+        "bb_pos": round(row_scalar(row, "BB_Pos", 0.5), 2),
+        "momentum": round(row_scalar(row, "Momentum"), 4),
+        "volatility": round(row_scalar(row, "Volatility"), 4),
+        "macd_hist_sign": 1 if row_scalar(row, "MACD_Hist") > 0 else -1,
         "consecutive_bull": _count_consecutive(df, bullish=True),
         "consecutive_bear": _count_consecutive(df, bullish=False),
     }
@@ -1336,8 +1355,8 @@ def _executive_summary(decision, condition, candle, statistical) -> dict:
 
 
 def _risk_assessment(df, row, decision, statistical) -> dict:
-    atr = float(row.get("ATR", 0))
-    price = float(row["close"])
+    atr = row_scalar(row, "ATR")
+    price = row_scalar(row, "close")
     vol = statistical.get("volatility_vs_history", 1)
     sl_prob = statistical.get("stop_loss_hit_probability", 0.3)
     rr = statistical.get("risk_reward_ratio", 2)
@@ -1357,8 +1376,8 @@ def _risk_assessment(df, row, decision, statistical) -> dict:
 
 def _trade_management_plan(decision, row, statistical) -> dict:
     action = decision.get("decision", {}).get("action", "HOLD")
-    atr = float(row.get("ATR", 0))
-    price = float(row["close"])
+    atr = row_scalar(row, "ATR")
+    price = row_scalar(row, "close")
     if action == "HOLD" or atr <= 0:
         return {"action": "HOLD", "summary": "لا خطة تنفيذ — إشارة انتظار"}
 

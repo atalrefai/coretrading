@@ -200,6 +200,16 @@ def dedupe_columns(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def column_series(df: pd.DataFrame, key: str) -> pd.Series:
+    """عمود واحد كـ Series حتى مع أسماء أعمدة مكررة."""
+    if df is None or key not in df.columns:
+        return pd.Series(dtype=float)
+    col = df[key]
+    if isinstance(col, pd.DataFrame):
+        return col.iloc[:, -1]
+    return col
+
+
 def row_scalar(row: pd.Series, key: str, default: float = 0.0) -> float:
     """قيمة عددية واحدة من صف DataFrame (آمن مع أعمدة مكررة)."""
     try:
@@ -337,6 +347,10 @@ def calculate_fibonacci_levels(high: float, low: float) -> dict:
 
 def detect_rsi_divergence(price: pd.Series, rsi: pd.Series, lookback: int = 14) -> str:
     """كشف تباين RSI باستخدام مقارنة نصفين من النافذة."""
+    if isinstance(price, pd.DataFrame):
+        price = price.iloc[:, -1]
+    if isinstance(rsi, pd.DataFrame):
+        rsi = rsi.iloc[:, -1]
     if len(price) < lookback + 1:
         return "None"
 
@@ -393,11 +407,11 @@ def is_tradable_session(allowed: Optional[list] = None) -> bool:
 
 def enrich_advanced_indicators(df: pd.DataFrame) -> pd.DataFrame:
     """إضافة VWAP وإيشيموكو للـ DataFrame."""
-    df = df.copy()
+    df = dedupe_columns(df.copy())
     df["VWAP"] = calculate_vwap(df)
     ich = calculate_ichimoku(df)
     df["Ichimoku_Cloud"] = ich["cloud_signal"]
-    return df
+    return dedupe_columns(df)
 
 
 # الحد الأدنى لجلب الشموع — SMA_200 يحتاج ~200 صفاً صالحاً بعد dropna
@@ -409,6 +423,7 @@ def get_closed_candle_row(df: pd.DataFrame) -> pd.Series:
     """آخر شمعة مغلقة (قبل الشمعة الجارية) مع fallback آمن."""
     if df is None or len(df) == 0:
         raise ValueError("لا توجد بيانات سوق")
+    df = dedupe_columns(df)
     return df.iloc[-2] if len(df) >= 2 else df.iloc[-1]
 
 
@@ -429,7 +444,7 @@ def prepare_live_market_frame(
         df = add_technical_indicators(df)
         df = enrich_advanced_indicators(df)
         from src.ml_features import apply_ml_feature_pipeline
-        df = apply_ml_feature_pipeline(df)
+        df = dedupe_columns(apply_ml_feature_pipeline(df))
         last_len = len(df)
         if last_len >= 2:
             return df

@@ -16,6 +16,7 @@ from src.indicators import (
     get_market_session,
     row_scalar,
     row_scalar_bool,
+    column_series,
 )
 
 
@@ -78,6 +79,24 @@ def _pip_distance(price_a: float, price_b: float, pip_size: float = 0.1) -> floa
     return abs(price_a - price_b) / pip_size
 
 
+def _volume_trend_symbol(row: pd.Series) -> str:
+    vr = row_scalar(row, "Volume_Ratio", 1.0)
+    if vr > 1.2:
+        return "↑"
+    if vr < 0.8:
+        return "↓"
+    return "="
+
+
+def _volume_trend_label(row: pd.Series) -> str:
+    vr = row_scalar(row, "Volume_Ratio", 1.0)
+    if vr > 1.2:
+        return "Increasing"
+    if vr < 0.8:
+        return "Decreasing"
+    return "Neutral"
+
+
 def build_enhanced_prompt(
     row: pd.Series,
     df: pd.DataFrame,
@@ -92,7 +111,11 @@ def build_enhanced_prompt(
     precomputed: Optional[dict] = None,
 ) -> str:
     """بناء Prompt احترافي كامل."""
+    from src.indicators import dedupe_columns
+
+    df = dedupe_columns(df)
     idx = df.index.get_loc(row.name)
+    row = df.iloc[idx]
     prev_row = df.iloc[idx - 1] if idx > 0 else row
     condition = get_market_condition(df.loc[:row.name])
     session = get_market_session()
@@ -100,16 +123,16 @@ def build_enhanced_prompt(
     if precomputed:
         levels = precomputed.get("levels") or find_support_resistance(df)
         patterns = precomputed.get("patterns") or detect_candle_patterns(df)
-        rsi_div = precomputed.get("rsi_div") or detect_rsi_divergence(df["close"], df["RSI"])
-        daily_high = precomputed.get("daily_high", df["high"].tail(24).max() if len(df) >= 24 else row["high"])
-        daily_low = precomputed.get("daily_low", df["low"].tail(24).min() if len(df) >= 24 else row["low"])
+        rsi_div = precomputed.get("rsi_div") or detect_rsi_divergence(column_series(df, "close"), column_series(df, "RSI"))
+        daily_high = precomputed.get("daily_high", df["high"].tail(24).max() if len(df) >= 24 else row_scalar(row, "high"))
+        daily_low = precomputed.get("daily_low", df["low"].tail(24).min() if len(df) >= 24 else row_scalar(row, "low"))
         fib = precomputed.get("fib") or calculate_fibonacci_levels(float(daily_high), float(daily_low))
     else:
         levels = find_support_resistance(df)
         patterns = detect_candle_patterns(df)
-        rsi_div = detect_rsi_divergence(df["close"], df["RSI"])
-        daily_high = df["high"].tail(24).max() if len(df) >= 24 else row["high"]
-        daily_low = df["low"].tail(24).min() if len(df) >= 24 else row["low"]
+        rsi_div = detect_rsi_divergence(column_series(df, "close"), column_series(df, "RSI"))
+        daily_high = df["high"].tail(24).max() if len(df) >= 24 else row_scalar(row, "high")
+        daily_low = df["low"].tail(24).min() if len(df) >= 24 else row_scalar(row, "low")
         fib = calculate_fibonacci_levels(float(daily_high), float(daily_low))
 
     mtf = mtf_data or {}
@@ -130,7 +153,7 @@ def build_enhanced_prompt(
 H4/H1/M15: {TREND_AR.get(h4_trend, h4_trend)}/{TREND_AR.get(h1_trend, h1_trend)}/{TREND_AR.get(m15_trend, m15_trend)} | MTF {mtf.get('confluence_score', 0)}% → {mtf.get('recommended_action', 'N/A')}
 دعم: {sup} | مقاومة: {res} | جلسة: {session}
 أنماط: {pat} | RSI div: {rsi_div} | Fib0.618: {fib.get('0.618', 0):.2f}
-ADX: {row.get('ADX', 0):.1f} | حجم: {'↑' if row['Volume_Ratio'] > 1.2 else '↓' if row['Volume_Ratio'] < 0.8 else '='}"""
+ADX: {row_scalar(row, 'ADX'):.1f} | حجم: {_volume_trend_symbol(row)}"""
         system_rules = "قواعد: لا تعاكس H4 | RR≥1.5 | SL خلف هيكل | عدم اليقين=HOLD"
         output_format = """أجب JSON فقط:
 {"signal":"BUY|SELL|HOLD","confidence":0-100,"stop_loss":0,"take_profit_1":0,"take_profit_2":0,"risk_reward":0,"timeframe_confluence":["M15","H1","H4"],"reason":"عربي","invalidation":"عربي","trade_type":"scalp|swing"}"""
@@ -148,16 +171,16 @@ Current Session: {session}
 
 === PRICE ACTION ===
 Last Candle Patterns: {pat}
-Distance to 200 SMA: {_pip_distance(row['close'], row['SMA_200']):.1f} pips
-Distance to Daily High: {_pip_distance(row['close'], daily_high):.1f} pips
-Distance to Daily Low: {_pip_distance(row['close'], daily_low):.1f} pips
+Distance to 200 SMA: {_pip_distance(row_scalar(row, 'close'), row_scalar(row, 'SMA_200')):.1f} pips
+Distance to Daily High: {_pip_distance(row_scalar(row, 'close'), float(daily_high)):.1f} pips
+Distance to Daily Low: {_pip_distance(row_scalar(row, 'close'), float(daily_low)):.1f} pips
 Fib 0.618: {fib.get('0.618', 0):.2f}
 
 === MOMENTUM CONFLUENCE ===
 RSI Divergence: {rsi_div}
-MACD Cross: {'Bullish' if row['MACD_Hist'] > 0 else 'Bearish'}
-ADX (trend strength): {row.get('ADX', 0):.1f}
-Volume Trend: {'Increasing' if row['Volume_Ratio'] > 1.2 else 'Decreasing' if row['Volume_Ratio'] < 0.8 else 'Neutral'}
+MACD Cross: {'Bullish' if row_scalar(row, 'MACD_Hist') > 0 else 'Bearish'}
+ADX (trend strength): {row_scalar(row, 'ADX'):.1f}
+Volume Trend: {_volume_trend_label(row)}
 """
         system_rules = """
 RULES YOU MUST FOLLOW:
@@ -191,19 +214,19 @@ OUTPUT FORMAT (strictly JSON):
     ml_block = _trim_context(ml_context, compact) if ml_context else ""
 
     candle_block = (
-        f"إغلاق {row['close']:.2f} | {CONDITION_LABELS.get(condition, condition)} | "
-        f"RSI {row['RSI']:.1f} ({_rsi_description(row['RSI'])}) | "
-        f"MACD {_macd_description(row['MACD_Hist'], prev_row['MACD_Hist'])} | "
-        f"EMA {row['EMA_9']:.2f}/{row['EMA_21']:.2f}/{row['EMA_50']:.2f} | "
-        f"ATR {row['ATR']:.2f} | BB {_bb_description(row['BB_Pos'])} | {_candle_description(row)}"
+        f"إغلاق {row_scalar(row, 'close'):.2f} | {CONDITION_LABELS.get(condition, condition)} | "
+        f"RSI {row_scalar(row, 'RSI'):.1f} ({_rsi_description(row_scalar(row, 'RSI'))}) | "
+        f"MACD {_macd_description(row_scalar(row, 'MACD_Hist'), row_scalar(prev_row, 'MACD_Hist'))} | "
+        f"EMA {row_scalar(row, 'EMA_9'):.2f}/{row_scalar(row, 'EMA_21'):.2f}/{row_scalar(row, 'EMA_50'):.2f} | "
+        f"ATR {row_scalar(row, 'ATR'):.2f} | BB {_bb_description(row_scalar(row, 'BB_Pos', 0.5))} | {_candle_description(row)}"
         if compact else
         f"""═══ بيانات الشمعة الحالية ({timestamp}) ═══
-الإغلاق: {row['close']:.2f} | حالة السوق: {CONDITION_LABELS.get(condition, condition)}
-RSI(14): {row['RSI']:.1f} — {_rsi_description(row['RSI'])}
-MACD: {_macd_description(row['MACD_Hist'], prev_row['MACD_Hist'])}
-EMA 9/21/50: {row['EMA_9']:.2f} / {row['EMA_21']:.2f} / {row['EMA_50']:.2f}
-SMA 200: {row['SMA_200']:.2f} | ATR: {row['ATR']:.2f}
-Bollinger: {_bb_description(row['BB_Pos'])}
+الإغلاق: {row_scalar(row, 'close'):.2f} | حالة السوق: {CONDITION_LABELS.get(condition, condition)}
+RSI(14): {row_scalar(row, 'RSI'):.1f} — {_rsi_description(row_scalar(row, 'RSI'))}
+MACD: {_macd_description(row_scalar(row, 'MACD_Hist'), row_scalar(prev_row, 'MACD_Hist'))}
+EMA 9/21/50: {row_scalar(row, 'EMA_9'):.2f} / {row_scalar(row, 'EMA_21'):.2f} / {row_scalar(row, 'EMA_50'):.2f}
+SMA 200: {row_scalar(row, 'SMA_200'):.2f} | ATR: {row_scalar(row, 'ATR'):.2f}
+Bollinger: {_bb_description(row_scalar(row, 'BB_Pos', 0.5))}
 Price Action: {_candle_description(row)}"""
     )
 
@@ -272,8 +295,8 @@ def convert_to_text_prompt(
 {few_shot}
 الرمز: {symbol} | الوقت: {timestamp}
 حالة السوق: {CONDITION_LABELS.get(condition, condition)}
-RSI: {row['RSI']:.1f} | MACD: {_macd_description(row['MACD_Hist'], prev_row['MACD_Hist'])}
-الإغلاق: {row['close']:.2f} | ATR: {row['ATR']:.2f}
+RSI: {row_scalar(row, 'RSI'):.1f} | MACD: {_macd_description(row_scalar(row, 'MACD_Hist'), row_scalar(prev_row, 'MACD_Hist'))}
+الإغلاق: {row_scalar(row, 'close'):.2f} | ATR: {row_scalar(row, 'ATR'):.2f}
 
 SIGNAL: BUY أو SELL أو HOLD
 CONFIDENCE: 1-10
@@ -286,6 +309,6 @@ REASON: سبب
 def build_market_summary(row: pd.Series, df: pd.DataFrame, symbol: str, condition: str) -> str:
     session = get_market_session()
     return (
-        f"{symbol}: {row['close']:.2f} | {CONDITION_LABELS.get(condition, condition)} | "
-        f"RSI {row['RSI']:.0f} | ADX {row.get('ADX', 0):.0f} | {session}"
+        f"{symbol}: {row_scalar(row, 'close'):.2f} | {CONDITION_LABELS.get(condition, condition)} | "
+        f"RSI {row_scalar(row, 'RSI'):.0f} | ADX {row_scalar(row, 'ADX'):.0f} | {session}"
     )

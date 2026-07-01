@@ -18,10 +18,13 @@ class LiveFeedManager:
         self._symbol = "XAUUSD"
         self._timeframe = "H1"
         self._is_connected: Callable[[], bool] = lambda: False
+        self._ensure_connected: Optional[Callable[[], bool]] = None
         self._account_thread: Optional[threading.Thread] = None
         self._chart_thread: Optional[threading.Thread] = None
         self._account_interval = 1.0
         self._chart_interval = 1.0
+        self._reconnect_interval = 5.0
+        self._last_reconnect_attempt = 0.0
         self._last_bar_time: Optional[int] = None
         self._account_state: dict[str, Any] = _empty_account_state()
         self._chart_state: dict[str, Any] = _empty_chart_state()
@@ -33,13 +36,18 @@ class LiveFeedManager:
         is_connected: Callable[[], bool],
         account_interval: float = 1.0,
         chart_interval: float = 1.0,
+        ensure_connected: Optional[Callable[[], bool]] = None,
+        reconnect_interval: float = 5.0,
     ) -> None:
         with self._lock:
             self._symbol = symbol or self._symbol
             self._timeframe = timeframe or self._timeframe
             self._is_connected = is_connected
+            self._ensure_connected = ensure_connected
             self._account_interval = max(0.5, float(account_interval))
             self._chart_interval = max(0.5, float(chart_interval))
+            self._reconnect_interval = max(1.0, float(reconnect_interval))
+            self._last_reconnect_attempt = 0.0
             self._last_bar_time = None
 
     def start(self) -> None:
@@ -67,6 +75,10 @@ class LiveFeedManager:
             self._account_state = _empty_account_state()
             self._chart_state = _empty_chart_state()
 
+    def is_running(self) -> bool:
+        with self._lock:
+            return bool(self._running)
+
     def get_account_snapshot(self) -> dict[str, Any]:
         with self._lock:
             return dict(self._account_state)
@@ -83,16 +95,33 @@ class LiveFeedManager:
             if requested_tf == configured_tf.upper():
                 return dict(self._chart_state)
 
+            # لا نستدعي MT5 من خيط طلب HTTP — يُسبّب تجمّد اللوحة تحت الضغط.
+            cached = dict(self._chart_state)
+            cached["timeframe"] = requested_tf
+            cached["stale"] = True
+            cached["note"] = f"البيانات الحية للإطار {configured_tf} — انتظر التحديث الخلفي"
+            return cached
+
+    def _maybe_reconnect(self) -> bool:
+        """يحاول إعادة الاتصال بـ MT5 تلقائياً عند انقطاعه (مع تقييد معدّل المحاولات).
+
+        يحلّ مشكلة تجمّد التحديث الحي: إذا انقطع الاتصال (مثلاً لفشل عابر في
+        قراءة الحساب) كانت الخيوط تظل خاملة حتى يضغط المستخدم «اتصال». الآن
+        تتعافى تلقائياً دون أي تدخّل يدوي.
+        """
+        ensure = self._ensure_connected
+        if ensure is None:
+            return False
+        now = time.monotonic()
+        with self._lock:
+            if now - self._last_reconnect_attempt < self._reconnect_interval:
+                return False
+            self._last_reconnect_attempt = now
         try:
-            payload, _ = self._fetch_chart(symbol, requested_tf, None)
-            return payload
-        except Exception as e:
-            return {
-                **_empty_chart_state(),
-                "symbol": symbol,
-                "timeframe": requested_tf,
-                "error": str(e),
-            }
+            with self._mt5_lock:
+                return bool(ensure())
+        except Exception:
+            return False
 
     def _account_loop(self) -> None:
         while True:
@@ -103,6 +132,7 @@ class LiveFeedManager:
                 connected = self._is_connected()
 
             if not connected:
+                self._maybe_reconnect()
                 with self._lock:
                     self._account_state = _empty_account_state()
                 time.sleep(interval)
@@ -131,6 +161,7 @@ class LiveFeedManager:
                 timeframe = self._timeframe
 
             if not connected:
+                self._maybe_reconnect()
                 with self._lock:
                     self._chart_state = _empty_chart_state()
                     self._last_bar_time = None

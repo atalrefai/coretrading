@@ -669,6 +669,8 @@ class MT5TradeExecutor:
             "profit": profit, "profit_money": profit,
             "confidence": float(rec.get("confidence", 0)),
             "market_condition": rec.get("market_condition", "ranging"),
+            "entry_price": entry,
+            "close_price": close_price,
         }
         try:
             learn_from_closed_trade(trade_data, rec.get("indicators_snapshot", {}) or {}, rec)
@@ -760,6 +762,8 @@ class MT5TradeExecutor:
             "ticket": pos.ticket, "symbol": pos.symbol, "signal": sig,
             "profit": profit, "profit_money": profit, "confidence": confidence,
             "market_condition": condition,
+            "entry_price": float(pos.price_open),
+            "close_price": float(close_price),
         }
         learn_from_closed_trade(trade_data, indicators, open_ctx)
 

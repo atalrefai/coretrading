@@ -3,6 +3,7 @@ ops_log.py — سجل الرسائل والأحداث التشغيلية الد�
 """
 
 import json
+import logging
 import os
 import threading
 import time
@@ -14,6 +15,7 @@ from typing import Any, Optional
 ROOT = Path(__file__).parent.parent
 OPS_LOG_PATH = ROOT / "data" / "ops_messages.json"
 MAX_MESSAGES = 10000
+logger = logging.getLogger(__name__)
 
 CATEGORIES = frozenset({
     "information", "analysis", "signal", "trading", "warning", "error", "system",
@@ -95,7 +97,10 @@ class OpsLog:
             self._data["messages"].append(entry)
             if len(self._data["messages"]) > MAX_MESSAGES:
                 self._data["messages"] = self._data["messages"][-MAX_MESSAGES:]
-            self._save()
+            try:
+                self._save()
+            except OSError as e:
+                logger.warning("تعذّر حفظ رسالة ops على القرص (تبقى في الذاكرة): %s", e)
         return entry
 
     def log_analysis(self, analysis_id: str, mode: str, summary: dict) -> dict:

@@ -65,14 +65,18 @@ class LLMBacktester:
 
     @staticmethod
     def _pseudo_mtf(row, df_slice: pd.DataFrame) -> dict:
-        if row.get("EMA_9", 0) > row.get("EMA_21", 0) > row.get("EMA_50", 0):
+        from src.indicators import row_scalar
+
+        ema9, ema21, ema50 = row_scalar(row, "EMA_9"), row_scalar(row, "EMA_21"), row_scalar(row, "EMA_50")
+        if ema9 > ema21 > ema50:
             h4 = h1 = m15 = "BULLISH"
-        elif row.get("EMA_9", 0) < row.get("EMA_21", 0) < row.get("EMA_50", 0):
+        elif ema9 < ema21 < ema50:
             h4 = h1 = m15 = "BEARISH"
         else:
-            h4 = "BULLISH" if row.get("Trend", 0) > 0 else "BEARISH" if row.get("Trend", 0) < 0 else "NEUTRAL"
+            trend = row_scalar(row, "Trend")
+            h4 = "BULLISH" if trend > 0 else "BEARISH" if trend < 0 else "NEUTRAL"
             h1 = h4
-            m15 = "BULLISH" if row.get("MACD_Hist", 0) > 0 else "BEARISH"
+            m15 = "BULLISH" if row_scalar(row, "MACD_Hist") > 0 else "BEARISH"
         trends = [t for t in (h4, h1, m15) if t != "NEUTRAL"]
         bullish, bearish = trends.count("BULLISH"), trends.count("BEARISH")
         confluence = (max(bullish, bearish) / 3) * 100 if trends else 0
@@ -169,6 +173,26 @@ class LLMBacktester:
         if self._backtest_max_tokens and orig_max_tokens:
             self.model.analysis_max_tokens = min(orig_max_tokens, self._backtest_max_tokens)
 
+        ml_batch_preds: dict[int, dict] = {}
+        bt_cfg = self.config.get("backtesting", {})
+        if (
+            self.config.get("zcte", {}).get("enabled")
+            and bt_cfg.get("full_pipeline", True)
+            and bt_cfg.get("use_ml_in_backtest", True)
+            and self.config.get("ml_engine", {}).get("enabled", True)
+        ):
+            fast_prof = bt_cfg.get("fast", {})
+            use_batch = fast_prof.get("batch_ml", True) if self.fast_mode else bt_cfg.get("batch_ml", True)
+            if use_batch:
+                try:
+                    from src.ml_predictor import MLPredictorEngine
+                    predictor = MLPredictorEngine.get(self.config)
+                    predictor.load_models()
+                    ml_batch_preds = predictor.predict_batch(df, list(indices))
+                    diag["ml_batch_preds"] = len(ml_batch_preds)
+                except Exception as ml_err:  # noqa: BLE001
+                    logger.debug(f"Backtest ML batch: {ml_err}")
+
         try:
             for n, i in enumerate(tqdm(indices, desc="Backtesting")):
                 row = df.iloc[i]
@@ -199,13 +223,20 @@ class LLMBacktester:
                 if self.config.get("zcte", {}).get("enabled"):
                     try:
                         from src.indicators import get_market_condition
-                        from src.decision.zcte_backtest import evaluate_bar_decision, zcte_allows_trade
+                        from src.decision.zcte_backtest import gate_backtest_bar
                         cond = get_market_condition(slice_df)
-                        signal_data = evaluate_bar_decision(
-                            llm_signal=signal_data, atie_report=None, row=row, df=slice_df,
-                            condition=cond, config=self.config, mtf_data=bar_mtf,
+                        ml_pred = ml_batch_preds.get(i)
+                        signal_data, skip_reason = gate_backtest_bar(
+                            signal_data,
+                            atie_report=None,
+                            row=row,
+                            df=slice_df,
+                            condition=cond,
+                            config=self.config,
+                            ml_signal=ml_pred,
+                            mtf_data=bar_mtf,
                         )
-                        if not zcte_allows_trade(signal_data, self.config):
+                        if skip_reason:
                             diag["skipped_signal"] += 1
                             continue
                     except Exception as zcte_err:  # noqa: BLE001

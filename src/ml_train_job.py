@@ -43,11 +43,20 @@ class MLTrainJob:
     def is_running(self) -> bool:
         return bool(self.state["running"])
 
+    def stop(self) -> tuple[bool, str]:
+        if not self.state["running"]:
+            return False, "التدريب متوقف"
+        self.state["_stop_requested"] = True
+        self.state["running"] = False
+        self.state["message"] = "تم إيقاف التدريب"
+        return True, "تم إيقاف التدريب"
+
     def start(self, config_path: str = "config.yaml", bars: Optional[int] = None) -> tuple[bool, str]:
         if self.state["running"]:
             return False, "التدريب قيد التشغيل"
 
         self.state.update({
+            "_stop_requested": False,
             "running": True,
             "progress": 5,
             "message": "جاري بدء التدريب...",
@@ -82,6 +91,11 @@ class MLTrainJob:
             self.state["progress"] = 100
             self.state["message"] = "اكتمل التدريب"
             self.state["result"] = self._load_training_meta()
+            try:
+                from src.inference_reload import reload_all_inference_engines
+                self.state["inference_reload"] = reload_all_inference_engines(cfg)
+            except Exception as reload_exc:  # noqa: BLE001
+                self.state["inference_reload"] = {"error": str(reload_exc)}
             logger.info("✅ اكتمل تدريب ML")
         except SystemExit as exc:
             self.state["error"] = str(exc) or "فشل التدريب"

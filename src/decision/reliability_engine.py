@@ -15,13 +15,14 @@ RELIABILITY_PATH = ROOT / "data" / "reliability_store.json"
 
 DEFAULT_BASE_WEIGHTS = {
     "analyze": 0.20,
-    "atie": 0.25,
-    "ml": 0.14,
+    "atie": 0.24,
+    "ml": 0.12,
+    "cnn": 0.08,
     "rl": 0.06,
-    "vision": 0.12,
-    "indicators": 0.13,
-    "quant": 0.06,
-    "news": 0.04,
+    "vision": 0.10,
+    "indicators": 0.12,
+    "quant": 0.05,
+    "news": 0.03,
 }
 
 PRIOR_RELIABILITY = 0.55

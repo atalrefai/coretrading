@@ -127,6 +127,8 @@ class MLDriftMonitor:
             self._retraining = False
 
     def _loop(self) -> None:
+        # انتظار الدورة الأولى حتى لا يُثقّل الإقلاع ويُجمّد اللوحة
+        self._stop.wait(self.check_interval_sec)
         while not self._stop.is_set():
             try:
                 report = self.check_once()

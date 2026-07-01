@@ -318,4 +318,5 @@ class MLPredictorEngine:
             "feature_importance": meta.get("feature_importance") or load_explain_artifact(self.model_dir),
             "drift_baseline": bool(load_baseline(self.model_dir)),
             "rl": meta.get("rl"),
+            "meta_model_loaded": self._meta_model_data is not None,
         }

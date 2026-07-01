@@ -68,7 +68,8 @@ def collect_votes(
 ) -> list[dict]:
     """جمع أصوات المصادر كتوزيعات احتمالية."""
     cfg = config or {}
-    weights = {**DEFAULT_WEIGHTS, **cfg.get("decision_engine", {}).get("weights", {})}
+    dec = cfg.get("decision_engine", {})
+    weights = {**DEFAULT_WEIGHTS, **dec.get("engine_weights", dec.get("weights", {}))}
     votes: list[dict] = []
 
     if llm_signal:
@@ -655,8 +656,8 @@ def finalize_atie_decision(
         vision_signal=vision_signal,
         anomaly_report=anomaly_report,
         anomaly_pause=anomaly_pause,
-        row=row or getattr(snapshot, "row", None),
-        df=df or getattr(snapshot, "df", None),
+        row=row if row is not None else getattr(snapshot, "row", None),
+        df=df if df is not None else getattr(snapshot, "df", None),
         condition=condition or getattr(snapshot, "condition", "ranging"),
         session=session or getattr(snapshot, "session", ""),
         mtf_data=mtf_data or getattr(snapshot, "mtf_data", None),

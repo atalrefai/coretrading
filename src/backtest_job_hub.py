@@ -108,6 +108,17 @@ class BacktestJobHub:
             config, bars=bars, walk_forward=walk_forward, config_path=config_path,
         )
 
+    def stop_all(self, config: Optional[dict] = None) -> None:
+        """طلب إيقاف كل اختبارات Backtest الجارية."""
+        for eng in self._ENGINE_META:
+            try:
+                if self._terminal_mode(config):
+                    self._terminals[eng].request_stop()
+                elif self._threads[eng].is_running():
+                    self._threads[eng].state["_stop_requested"] = True
+            except Exception:
+                pass
+
     def combined_status(self, config: Optional[dict] = None) -> dict:
         llm = self.get_status("llm", config)
         ml = self.get_status("ml", config)

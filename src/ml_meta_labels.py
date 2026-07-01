@@ -34,12 +34,14 @@ def create_meta_labels(
         if side not in (-1, 1):
             continue
         row = df.iloc[i]
-        atr = row.get("ATR")
-        if pd.isna(atr) or float(atr) <= 0:
+        atr_val = row["ATR"] if "ATR" in row.index else None
+        if isinstance(atr_val, pd.Series):
+            atr_val = atr_val.iloc[0] if len(atr_val) else None
+        if pd.isna(atr_val) or float(atr_val) <= 0:
             continue
-        entry = float(row["close"])
-        sl_dist = float(atr) * atr_sl_mult
-        tp_dist = float(atr) * atr_tp_mult
+        entry = float(row["close"] if "close" in row.index else row.get("Close", 0))
+        sl_dist = float(atr_val) * atr_sl_mult
+        tp_dist = float(atr_val) * atr_tp_mult
         end = min(i + 1 + future_bars, len(df))
         future = df.iloc[i + 1: end]
         if future.empty:
